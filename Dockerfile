@@ -1,7 +1,7 @@
 FROM rust:1.95-bookworm AS build
 
 WORKDIR /src
-COPY agent-runtime/Cargo.toml agent-runtime/Cargo.lock ./
+COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src \
     && printf 'pub fn _dummy() {}\n' > src/lib.rs \
     && printf 'fn main() {}\n' > src/main.rs \
@@ -9,7 +9,7 @@ RUN mkdir -p src \
     && cargo clean --locked --release -p agent-runtime \
     && rm -rf src
 
-COPY agent-runtime/src ./src
+COPY src ./src
 RUN cargo build --locked --release --bins
 
 FROM debian:bookworm-slim AS runtime-base

@@ -1,0 +1,5 @@
+/target/
+/workspaces/
+.env
+.env.*
+*.log

@@ -1,0 +1,6 @@
+/target/
+/workspaces/
+/.git/
+.env
+.env.*
+*.log
