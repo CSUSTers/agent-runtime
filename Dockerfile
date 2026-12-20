@@ -14,6 +14,8 @@ RUN cargo build --locked --release --bins
 
 FROM debian:bookworm-slim AS runtime-base
 
+LABEL org.opencontainers.image.source="https://github.com/CSUSTers/agent-runtime"
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         bash \
@@ -54,6 +56,8 @@ EXPOSE 8080
 CMD ["agent-runtime"]
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS broker
+
+LABEL org.opencontainers.image.source="https://github.com/CSUSTers/agent-runtime"
 
 COPY --from=build /src/target/release/agent-fetch-broker /usr/local/bin/agent-fetch-broker
 
