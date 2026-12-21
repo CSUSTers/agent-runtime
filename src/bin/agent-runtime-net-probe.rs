@@ -161,6 +161,11 @@ fn syscall_probe(syscall: Option<&str>, trailing: Option<String>) -> anyhow::Res
             Some("setpgid") => libc::syscall(libc::SYS_setpgid, 0, 0),
             Some("unshare") => libc::syscall(libc::SYS_unshare, libc::CLONE_NEWNET),
             Some("setns") => libc::syscall(libc::SYS_setns, -1, libc::CLONE_NEWNET),
+            Some("ptrace") => libc::syscall(libc::SYS_ptrace, libc::PTRACE_TRACEME, 0, 0, 0),
+            Some("process_vm_readv") => {
+                libc::syscall(libc::SYS_process_vm_readv, libc::getpid(), 0, 0, 0, 0, 0)
+            }
+            Some("mount") => libc::syscall(libc::SYS_mount, 0, 0, 0, 0, 0),
             Some("io_uring_setup") => {
                 let mut parameters = [0_u64; 32];
                 libc::syscall(libc::SYS_io_uring_setup, 1, parameters.as_mut_ptr())
