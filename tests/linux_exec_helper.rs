@@ -78,7 +78,6 @@ mod linux_exec_helper {
                 assert!(row.local_descriptors_released, "{}", row.stage);
                 assert!(row.subsequent_bash_rejected, "{}", row.stage);
             }
-            return;
         }
         #[cfg(not(feature = "c7-test-support"))]
         run_child(|| {

@@ -199,12 +199,12 @@ impl CommandSupervisor {
             let deferred = self.inner.deferred.clone();
             let result = tokio::spawn(async move {
                 let _active_command = active_command;
-                supervision::supervise_command(
+                supervision::supervise_command(supervision::SuperviseCommand {
                     child,
                     cgroup,
                     cgroup_name,
-                    cancel_rx,
-                    timeout,
+                    cancel: cancel_rx,
+                    wall_timeout: timeout,
                     cpu_budget,
                     cpu_read_failure,
                     startup_status,
@@ -216,7 +216,7 @@ impl CommandSupervisor {
                     health,
                     deferred,
                     cleanup_probe,
-                )
+                })
                 .await
             });
             Ok(CommandHandle {

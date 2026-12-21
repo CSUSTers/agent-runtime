@@ -18,7 +18,6 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use tokio::fs;
 
 const MAX_SKILLS_DOTENV_SCAN_DEPTH: usize = 16;
 
@@ -78,6 +77,12 @@ async fn run_bash_owner(
     if req.command.trim().is_empty() {
         return Err(RuntimeError::bad_request("command is empty"));
     }
+    let requested_timeout = parse_timeout(&req.timeout);
+    if requested_timeout == Some(Duration::ZERO) {
+        return Err(RuntimeError::bad_request(
+            "command timeout must be positive",
+        ));
+    }
     let environment = runtime_env::resolve_environment(
         req.bash_env_version,
         &req.env,
@@ -98,7 +103,7 @@ async fn run_bash_owner(
         return Err(RuntimeError::bad_request("command canceled"));
     }
 
-    let timeout_duration = parse_timeout(&req.timeout)
+    let timeout_duration = requested_timeout
         .unwrap_or(state.command_timeout)
         .min(state.command_timeout);
     let started = Instant::now();
@@ -158,7 +163,7 @@ async fn run_bash_owner(
             if !error.preserves_cleanup_state()
                 && let Some(directory) = failed_start_cleanup
             {
-                let _ = fs::remove_dir_all(directory).await;
+                let _ = cleanup_bash_directory(Some(&directory)).await;
             }
             return Err(supervisor_runtime_error(error));
         }
@@ -257,18 +262,37 @@ fn caller_dropped(caller_drop: &tokio::sync::watch::Receiver<bool>) -> bool {
 }
 
 async fn cleanup_unstarted_bash(cleanup_dir: Option<PathBuf>) -> Result<(), RuntimeError> {
-    if let Some(directory) = cleanup_dir {
-        fs::remove_dir_all(directory).await.map_err(|error| {
+    cleanup_bash_directory(cleanup_dir.as_deref())
+        .await
+        .map_err(|error| {
             RuntimeError::internal(format!("cleanup canceled command failed: {error}"))
-        })?;
+        })
+}
+
+async fn cleanup_bash_directory(directory: Option<&Path>) -> io::Result<()> {
+    #[cfg(any(test, target_os = "linux", feature = "c7-test-support"))]
+    {
+        crate::exec::cleanup_directory(directory).await
     }
-    Ok(())
+    #[cfg(all(not(test), not(target_os = "linux"), not(feature = "c7-test-support")))]
+    {
+        let Some(directory) = directory else {
+            return Ok(());
+        };
+        match tokio::fs::remove_dir_all(directory).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 fn supervisor_runtime_error(error: SupervisorError) -> RuntimeError {
     if matches!(&error, SupervisorError::Spawn(message) if message == "runtime_env_exec_spec_limit")
     {
         RuntimeError::bad_request("runtime_env_exec_spec_limit")
+    } else if matches!(&error, SupervisorError::CpuBudgetExceeded) {
+        RuntimeError::bad_request(error.to_string())
     } else if error.is_timeout() {
         RuntimeError::bad_request("command timed out")
     } else if error.is_canceled() {

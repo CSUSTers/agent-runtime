@@ -36,10 +36,16 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Clippy (c7 test support)
+        run: cargo clippy --locked --all-targets --features c7-test-support -- -D warnings
+
       - name: Test
         run: |
           sudo install -d -o "$USER" /workspace
           cargo test --locked --no-fail-fast
+
+      - name: Compile tests (c7 test support)
+        run: cargo test --locked --no-run --features c7-test-support
 
   build:
     name: Build and Push (${{ matrix.target }})

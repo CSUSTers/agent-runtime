@@ -76,11 +76,17 @@ impl DeferredCommandCleanup {
 
     async fn recover(&mut self) -> Result<bool, String> {
         if !self.cgroup_recovered {
-            self.cgroup.take();
-            self.cgroup_recovered = true;
             if let Some(probe) = &self.probe {
                 probe.cgroup_calls.fetch_add(1, Ordering::SeqCst);
             }
+            if let Some(group) = self.cgroup.as_ref() {
+                group
+                    .kill_wait_remove_in_place()
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            self.cgroup.take();
+            self.cgroup_recovered = true;
         }
         if !self.process_group_cleaned {
             if let Some(probe) = &self.probe {

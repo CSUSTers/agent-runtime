@@ -657,3 +657,43 @@ fn non_linux_production_constructor_is_rejected() {
         "agent runtime production execution requires Linux"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cleanup_directory_repairs_owner_permissions_before_removal() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().unwrap().keep();
+    let nested = directory.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join("file"), b"data").unwrap();
+    std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    super::supervision::cleanup_directory(Some(&directory))
+        .await
+        .unwrap();
+
+    assert!(!directory.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cgroup_cleanup_failure_bounds_output_collector_join() {
+    let started = tokio::time::Instant::now();
+    let (supervisor, _trace) = CommandSupervisor::test_direct_with_trace(true);
+    let error = supervisor
+        .start(
+            shell_target("sleep 5 & exit 0"),
+            Vec::new(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, SupervisorError::Cleanup(_)));
+    assert!(started.elapsed() < Duration::from_secs(3));
+}

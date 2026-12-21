@@ -5,9 +5,10 @@ use std::sync::Mutex;
 mod cleanup;
 mod output;
 
-pub(super) use cleanup::{cleanup_command_process_group, cleanup_directory};
+pub(super) use cleanup::cleanup_command_process_group;
+pub(crate) use cleanup::cleanup_directory;
 pub(super) use output::CollectedOutput;
-use output::{collect_output, join_collector};
+use output::{collect_output, join_collector, join_collector_bounded};
 
 enum CommandEnd {
     Exited(io::Result<ExitStatus>),
@@ -18,25 +19,46 @@ enum CommandEnd {
     Enforcement,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct SuperviseCommand {
+    pub(super) child: Child,
+    pub(super) cgroup: Option<CommandCgroup>,
+    pub(super) cgroup_name: String,
+    pub(super) cancel: watch::Receiver<bool>,
+    pub(super) wall_timeout: Duration,
+    pub(super) cpu_budget: Option<Duration>,
+    pub(super) cpu_read_failure: bool,
+    pub(super) startup_status: ExecStartupStatusReader,
+    pub(super) supervision_trace: Option<Arc<Mutex<Vec<&'static str>>>>,
+    pub(super) cgroup_cleanup_failure: bool,
+    pub(super) max_output_chars: usize,
+    pub(super) cleanup_dir: Option<PathBuf>,
+    pub(super) lifecycle: CommandLifecycleLease,
+    pub(super) health: BashHealth,
+    pub(super) deferred: DeferredCleanupRegistry,
+    pub(super) cleanup_probe: Option<Arc<CleanupProbe>>,
+}
+
 pub(super) async fn supervise_command(
-    mut child: Child,
-    mut cgroup: Option<CommandCgroup>,
-    cgroup_name: String,
-    mut cancel: watch::Receiver<bool>,
-    wall_timeout: Duration,
-    cpu_budget: Option<Duration>,
-    cpu_read_failure: bool,
-    mut startup_status: ExecStartupStatusReader,
-    supervision_trace: Option<Arc<Mutex<Vec<&'static str>>>>,
-    cgroup_cleanup_failure: bool,
-    max_output_chars: usize,
-    cleanup_dir: Option<PathBuf>,
-    lifecycle: CommandLifecycleLease,
-    health: BashHealth,
-    deferred: DeferredCleanupRegistry,
-    cleanup_probe: Option<Arc<CleanupProbe>>,
+    command: SuperviseCommand,
 ) -> Result<CommandOutput, SupervisorError> {
+    let SuperviseCommand {
+        mut child,
+        mut cgroup,
+        cgroup_name,
+        mut cancel,
+        wall_timeout,
+        cpu_budget,
+        cpu_read_failure,
+        mut startup_status,
+        supervision_trace,
+        cgroup_cleanup_failure,
+        max_output_chars,
+        cleanup_dir,
+        lifecycle,
+        health,
+        deferred,
+        cleanup_probe,
+    } = command;
     let child_id = child.id();
     let stdout = child
         .stdout
@@ -176,8 +198,17 @@ pub(super) async fn supervise_command(
         );
         record_supervision_marker(&supervision_trace, "command_cgroup_cleanup_complete");
     }
-    let stdout = join_collector(stdout_task, "stdout").await;
-    let stderr = join_collector(stderr_task, "stderr").await;
+    let (stdout, stderr) = if cgroup_cleanup.is_err() || process_group_cleanup.is_err() {
+        tokio::join!(
+            join_collector_bounded(stdout_task, "stdout"),
+            join_collector_bounded(stderr_task, "stderr"),
+        )
+    } else {
+        tokio::join!(
+            join_collector(stdout_task, "stdout"),
+            join_collector(stderr_task, "stderr"),
+        )
+    };
     if let Some(probe) = &cleanup_probe {
         probe.record_jail();
     }

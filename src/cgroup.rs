@@ -439,10 +439,15 @@ impl CommandCgroup {
     }
 
     pub async fn kill_wait_remove(self) -> Result<(), CgroupError> {
-        self.kill_wait_remove_inner().await
+        self.kill_wait_remove_in_place().await
     }
 
-    async fn kill_wait_remove_inner(self) -> Result<(), CgroupError> {
+    pub async fn kill_wait_remove_in_place(&self) -> Result<(), CgroupError> {
+        match fs::symlink_metadata(&self.path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(CgroupError::io("inspect command cgroup", &self.path, error)),
+        }
         #[cfg(any(test, feature = "c7-test-support"))]
         if self.fixture {
             write_existing_control(&self.path.join("cgroup.kill"), "1")?;
@@ -451,8 +456,11 @@ impl CommandCgroup {
                 .unwrap()
                 .push(self.path.clone());
             wait_until_empty_async(&self.path, self.cleanup_timeout).await?;
-            return fs::remove_dir_all(&self.path)
-                .map_err(|error| CgroupError::io("remove command cgroup", &self.path, error));
+            return match fs::remove_dir_all(&self.path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(CgroupError::io("remove command cgroup", &self.path, error)),
+            };
         }
         kill_wait_remove_path_async(&self.path, self.cleanup_timeout).await
     }
@@ -782,7 +790,8 @@ mod tests {
         fs::write(path.join("cgroup.kill"), "0").unwrap();
         fs::write(path.join("cgroup.events"), "populated 0\n").unwrap();
 
-        group.kill_wait_remove().await.unwrap();
+        group.kill_wait_remove_in_place().await.unwrap();
+        group.kill_wait_remove_in_place().await.unwrap();
 
         assert!(!path.exists());
         assert_eq!(manager.fixture_kill_log().len(), 1);

@@ -44,3 +44,39 @@ pub(super) async fn join_collector(
         .map_err(|error| SupervisorError::Command(format!("{stream} collector failed: {error}")))?
         .map_err(|error| SupervisorError::Command(format!("{stream} collection failed: {error}")))
 }
+
+pub(super) async fn join_collector_bounded(
+    mut task: JoinHandle<io::Result<CollectedOutput>>,
+    stream: &str,
+) -> Result<CollectedOutput, SupervisorError> {
+    match tokio::time::timeout(Duration::from_secs(1), &mut task).await {
+        Ok(result) => result
+            .map_err(|error| {
+                SupervisorError::Command(format!("{stream} collector failed: {error}"))
+            })?
+            .map_err(|error| {
+                SupervisorError::Command(format!("{stream} collection failed: {error}"))
+            }),
+        Err(_) => {
+            task.abort();
+            Err(SupervisorError::Command(format!(
+                "{stream} collector did not finish during cleanup"
+            )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn join_collector_bounded_aborts_stalled_collector() {
+        let task = tokio::spawn(std::future::pending::<io::Result<CollectedOutput>>());
+        let error = join_collector_bounded(task, "stdout")
+            .await
+            .err()
+            .expect("stalled collector must time out");
+        assert!(matches!(error, SupervisorError::Command(_)));
+    }
+}

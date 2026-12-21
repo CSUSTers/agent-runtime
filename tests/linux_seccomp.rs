@@ -213,6 +213,12 @@ mod linux_seccomp {
             "pidfd_send_signal",
             "tkill",
             "tgkill_nonpositive",
+            "rt_sigqueueinfo_nonpositive",
+            "rt_sigqueueinfo_zero",
+            "rt_tgsigqueueinfo_nonpositive_tgid",
+            "rt_tgsigqueueinfo_nonpositive_tid",
+            "rt_tgsigqueueinfo_zero_tgid",
+            "rt_tgsigqueueinfo_zero_tid",
         ] {
             assert_probe_errno(&["syscall", syscall], EPERM);
         }

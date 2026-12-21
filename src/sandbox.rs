@@ -261,12 +261,21 @@ fn untrusted_seccomp_rules() -> anyhow::Result<BTreeMap<i64, Vec<seccompiler::Se
     let kill_rules = nonpositive_pid_rules(0)?;
     let mut tgkill_rules = nonpositive_pid_rules(0)?;
     tgkill_rules.extend(nonpositive_pid_rules(1)?);
+    let sigqueueinfo_rules = nonpositive_pid_rules(0)?;
+    let mut tgsigqueueinfo_rules = nonpositive_pid_rules(0)?;
+    tgsigqueueinfo_rules.extend(nonpositive_pid_rules(1)?);
 
     let mut rules = BTreeMap::new();
     insert_syscall(&mut rules, libc::SYS_socket, vec![socket_rule]);
     insert_syscall(&mut rules, libc::SYS_clone, clone_rules);
     insert_syscall(&mut rules, libc::SYS_kill, kill_rules);
     insert_syscall(&mut rules, libc::SYS_tgkill, tgkill_rules);
+    insert_syscall(&mut rules, libc::SYS_rt_sigqueueinfo, sigqueueinfo_rules);
+    insert_syscall(
+        &mut rules,
+        libc::SYS_rt_tgsigqueueinfo,
+        tgsigqueueinfo_rules,
+    );
     for syscall in [
         libc::SYS_setsid,
         libc::SYS_setpgid,
@@ -395,6 +404,8 @@ mod tests {
             libc::SYS_clone,
             libc::SYS_kill,
             libc::SYS_tgkill,
+            libc::SYS_rt_sigqueueinfo,
+            libc::SYS_rt_tgsigqueueinfo,
             libc::SYS_tkill,
             libc::SYS_setsid,
             libc::SYS_setpgid,
@@ -413,6 +424,8 @@ mod tests {
         assert_eq!(rules[&libc::SYS_clone].len(), 8);
         assert_eq!(rules[&libc::SYS_kill].len(), 2);
         assert_eq!(rules[&libc::SYS_tgkill].len(), 4);
+        assert_eq!(rules[&libc::SYS_rt_sigqueueinfo].len(), 2);
+        assert_eq!(rules[&libc::SYS_rt_tgsigqueueinfo].len(), 4);
         assert!(rules[&libc::SYS_tkill].is_empty());
         assert!(rules[&libc::SYS_pidfd_send_signal].is_empty());
         assert!(!rules.contains_key(&libc::SYS_ptrace));

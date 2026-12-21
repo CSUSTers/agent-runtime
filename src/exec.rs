@@ -50,6 +50,8 @@ mod status;
 mod status_reader;
 #[cfg(any(test, target_os = "linux", feature = "c7-test-support"))]
 mod supervision;
+#[cfg(any(test, target_os = "linux", feature = "c7-test-support"))]
+pub(crate) use supervision::cleanup_directory;
 mod supervisor;
 
 pub use health::BashHealth;
