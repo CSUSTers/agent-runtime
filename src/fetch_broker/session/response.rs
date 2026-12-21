@@ -49,6 +49,7 @@ where
     tokio::pin!(forward);
     let streamed = timeout_remaining(deadline, async {
         tokio::select! {
+            _ = state.shutdown.cancelled() => Err(Failure::Canceled(crate::audit::AuditCancellationReason::BrokerShutdown)),
             result = &mut forward => result.map_err(stream_failure),
             frame = read_client_frame(reader) => match frame {
                 Ok(ClientFrame::Cancel) => Err(Failure::Canceled(crate::audit::AuditCancellationReason::ClientCancel)),
@@ -75,21 +76,40 @@ fn review_response_headers<R, C, A>(
     let mut headers = Vec::new();
     let mut encoding = None;
     for (name, value) in &response.headers {
-        let value = value.to_str().map_err(|_| Failure::Network)?;
-        budgets
-            .record_response_header(name.as_str(), value)
-            .map_err(|_| Failure::Policy)?;
-        if name == header::CONTENT_ENCODING {
-            encoding = Some(value.to_ascii_lowercase());
-        }
-        if matches!(
+        let stripped = matches!(
             name.as_str(),
             "set-cookie"
                 | "content-encoding"
                 | "content-length"
                 | "transfer-encoding"
                 | "connection"
-        ) {
+        );
+        let value = match value.to_str() {
+            Ok(value) => value,
+            Err(_) => {
+                let placeholder = "x".repeat(value.as_bytes().len());
+                budgets
+                    .record_response_header(name.as_str(), &placeholder)
+                    .map_err(|_| Failure::Policy)?;
+                if name == header::CONTENT_ENCODING {
+                    return Err(Failure::Policy);
+                }
+                if stripped {
+                    continue;
+                }
+                return Err(Failure::Network);
+            }
+        };
+        budgets
+            .record_response_header(name.as_str(), value)
+            .map_err(|_| Failure::Policy)?;
+        if name == header::CONTENT_ENCODING {
+            if encoding.is_some() {
+                return Err(Failure::Policy);
+            }
+            encoding = Some(value.to_ascii_lowercase());
+        }
+        if stripped {
             continue;
         }
         headers.push((name.as_str().to_string(), value.to_string()));

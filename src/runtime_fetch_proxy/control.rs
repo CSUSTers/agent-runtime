@@ -233,6 +233,22 @@ fn recv_control_packet(endpoint: &std::os::fd::OwnedFd) -> io::Result<RawControl
             "control descriptor must be a SOCK_STREAM socket",
         ));
     }
+    let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut address_length = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockname(
+            stream.as_raw_fd(),
+            (&mut address as *mut libc::sockaddr_storage).cast(),
+            &mut address_length,
+        )
+    } != 0
+        || i32::from(address.ss_family) != libc::AF_UNIX
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "control descriptor must be an AF_UNIX socket",
+        ));
+    }
     Ok(RawControlPacket {
         payload: payload[..received].to_vec(),
         stream,

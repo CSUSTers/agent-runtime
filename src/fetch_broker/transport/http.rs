@@ -7,7 +7,12 @@ use http_body_util::{BodyExt as _, StreamBody, combinators::BoxBody};
 use hyper::{body::Frame, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
-use std::{fmt, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -50,39 +55,57 @@ impl PinnedConnector for PinnedHttpClient {
         body: BodyStream,
     ) -> Result<UpstreamResponse, ConnectError> {
         let request = build_request(request, body)?;
-        let address = *target.addresses.first().ok_or(ConnectError::Failed)?;
-        if target.reviewed.origin.scheme == "https" {
-            let host = target
-                .reviewed
-                .url
-                .host_str()
-                .ok_or(ConnectError::Failed)?
-                .to_string();
-            let server_name = ServerName::try_from(host).map_err(|_| ConnectError::Failed)?;
-            let stream = timeout(self.connect_timeout, async {
-                let stream = TcpStream::connect(address)
-                    .await
-                    .map_err(|_| ConnectError::Failed)?;
-                verify_peer(&stream, address)?;
-                self.tls
-                    .connect(server_name, stream)
-                    .await
-                    .map_err(|_| ConnectError::Failed)
+        let server_name = if target.reviewed.origin.scheme == "https" {
+            Some(match &target.reviewed.host {
+                TargetHost::Name(name) => {
+                    ServerName::try_from(name.clone()).map_err(|_| ConnectError::Failed)?
+                }
+                TargetHost::Address(address) => ServerName::IpAddress((*address).into()),
             })
-            .await
-            .map_err(|_| ConnectError::Timeout)??;
-            return execute_http(stream, request).await;
+        } else {
+            None
+        };
+        let deadline = Instant::now() + self.connect_timeout;
+        let mut last_error = ConnectError::Failed;
+        for address in target.addresses {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ConnectError::Timeout);
+            }
+            if let Some(server_name) = server_name.clone() {
+                let connected = timeout(remaining, async {
+                    let stream = TcpStream::connect(address)
+                        .await
+                        .map_err(|_| ConnectError::Failed)?;
+                    verify_peer(&stream, address)?;
+                    self.tls
+                        .connect(server_name, stream)
+                        .await
+                        .map_err(|_| ConnectError::Failed)
+                })
+                .await;
+                match connected {
+                    Ok(Ok(stream)) => return execute_http(stream, request).await,
+                    Ok(Err(error)) => last_error = error,
+                    Err(_) => return Err(ConnectError::Timeout),
+                }
+            } else {
+                let connected = timeout(remaining, async {
+                    let stream = TcpStream::connect(address)
+                        .await
+                        .map_err(|_| ConnectError::Failed)?;
+                    verify_peer(&stream, address)?;
+                    Ok::<_, ConnectError>(stream)
+                })
+                .await;
+                match connected {
+                    Ok(Ok(stream)) => return execute_http(stream, request).await,
+                    Ok(Err(error)) => last_error = error,
+                    Err(_) => return Err(ConnectError::Timeout),
+                }
+            }
         }
-        let stream = timeout(self.connect_timeout, async {
-            let stream = TcpStream::connect(address)
-                .await
-                .map_err(|_| ConnectError::Failed)?;
-            verify_peer(&stream, address)?;
-            Ok::<_, ConnectError>(stream)
-        })
-        .await
-        .map_err(|_| ConnectError::Timeout)??;
-        execute_http(stream, request).await
+        Err(last_error)
     }
 }
 
@@ -112,6 +135,7 @@ fn build_request(
             format!("[{address}]:{port}")
         }
         (TargetHost::Address(address), Some(port)) => format!("{address}:{port}"),
+        (TargetHost::Address(std::net::IpAddr::V6(address)), None) => format!("[{address}]"),
         (TargetHost::Address(address), None) => address.to_string(),
         (TargetHost::Name(host), Some(port)) => format!("{host}:{port}"),
         (TargetHost::Name(host), None) => host.clone(),

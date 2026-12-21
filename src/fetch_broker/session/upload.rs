@@ -47,9 +47,14 @@ where
     }));
     let mut attempt_result = None;
     let mut bytes = 0_u64;
+    let mut sender_closed = false;
     loop {
         let frame_result = if let Some(handle) = attempt.as_mut() {
             tokio::select! {
+                _ = state.shutdown.cancelled() => {
+                    abort_attempt(&mut attempt);
+                    return Err(Failure::Canceled(AuditCancellationReason::BrokerShutdown));
+                }
                 result = handle => {
                     attempt_result = Some(join_attempt(result));
                     attempt = None;
@@ -69,9 +74,14 @@ where
                 },
             }
         } else {
-            match timeout_remaining(deadline, read_client_frame(reader)).await {
-                Ok(frame) => frame,
-                Err(failure) => return Err(failure),
+            tokio::select! {
+                _ = state.shutdown.cancelled() => {
+                    return Err(Failure::Canceled(AuditCancellationReason::BrokerShutdown));
+                }
+                frame = timeout_remaining(deadline, read_client_frame(reader)) => match frame {
+                    Ok(frame) => frame,
+                    Err(failure) => return Err(failure),
+                },
             }
         };
         let frame = match frame_result {
@@ -99,17 +109,20 @@ where
                     return Err(Failure::Policy);
                 }
                 digest_record(&digest, &chunk)?;
-                match timeout_remaining(deadline, sender.send(chunk)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(())) => {
-                        abort_attempt(&mut attempt);
-                        return Err(attempt_result
-                            .and_then(Result::err)
-                            .unwrap_or(Failure::Network));
-                    }
-                    Err(failure) => {
-                        abort_attempt(&mut attempt);
-                        return Err(failure);
+                if !sender_closed {
+                    match timeout_remaining(deadline, sender.send(chunk)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(())) => {
+                            sender_closed = true;
+                            if let Some(Err(failure)) = &attempt_result {
+                                abort_attempt(&mut attempt);
+                                return Err(failure.clone());
+                            }
+                        }
+                        Err(failure) => {
+                            abort_attempt(&mut attempt);
+                            return Err(failure);
+                        }
                     }
                 }
             }
@@ -137,7 +150,15 @@ where
     }
     let attempt_result = match attempt_result {
         Some(result) => result,
-        None => wait_attempt(reader, attempt.expect("attempt is pending"), deadline).await,
+        None => {
+            wait_attempt(
+                reader,
+                attempt.expect("attempt is pending"),
+                deadline,
+                state.shutdown.clone(),
+            )
+            .await
+        }
     };
     Ok((attempt_result, UploadFinished { bytes }))
 }
@@ -156,11 +177,16 @@ async fn wait_attempt<Reader>(
     reader: &mut Reader,
     mut attempt: tokio::task::JoinHandle<AttemptResult>,
     deadline: Instant,
+    shutdown: tokio_util::sync::CancellationToken,
 ) -> AttemptResult
 where
     Reader: AsyncRead + Unpin,
 {
     tokio::select! {
+        _ = shutdown.cancelled() => {
+            attempt.abort();
+            Err(Failure::Canceled(AuditCancellationReason::BrokerShutdown))
+        }
         result = &mut attempt => join_attempt(result),
         frame = timeout_remaining(deadline, read_client_frame(reader)) => {
             attempt.abort();

@@ -121,7 +121,13 @@ where
     O: AsyncWrite + Unpin,
     E: AsyncWrite + Unpin,
 {
-    let body = PreparedBody::prepare(cli.body.clone())?;
+    let multipart_boundary = cli
+        .headers
+        .iter()
+        .find(|(name, _)| name == http::header::CONTENT_TYPE)
+        .and_then(|(_, value)| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("multipart/form-data; boundary="));
+    let body = PreparedBody::prepare(cli.body.clone(), multipart_boundary)?;
     let packet = session::control_packet(&cli, body.declared_len())?;
     let total_timeout = cli.timeout.unwrap_or(Duration::from_secs(30));
     let started = Instant::now();

@@ -36,11 +36,13 @@ where
     A: AuditSink + 'static,
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let pre_auth = tokio::time::timeout_at(
-        admission.deadline(),
-        handshake::authenticate(&mut reader, &mut writer, peer, &state),
-    )
-    .await;
+    let pre_auth = tokio::select! {
+        _ = state.shutdown.cancelled() => return Ok(()),
+        result = tokio::time::timeout_at(
+            admission.deadline(),
+            handshake::authenticate(&mut reader, &mut writer, peer, &state),
+        ) => result,
+    };
     let outcome = match pre_auth {
         Ok(result) => result?,
         Err(_) => {
@@ -54,18 +56,20 @@ where
     let handshake::PreAuthOutcome::Authenticated(claims) = outcome else {
         return Ok(());
     };
-    let head =
-        match tokio::time::timeout_at(admission.deadline(), read_client_frame(&mut reader)).await {
-            Ok(Ok(ClientFrame::Request(head))) => head,
-            Ok(_) => return reject(&mut writer, Failure::Protocol).await,
-            Err(_) => {
-                state
-                    .metrics
-                    .handshake_timeouts
-                    .fetch_add(1, Ordering::Relaxed);
-                return Ok(());
-            }
-        };
+    let head = match tokio::select! {
+        _ = state.shutdown.cancelled() => return Ok(()),
+        result = tokio::time::timeout_at(admission.deadline(), read_client_frame(&mut reader)) => result,
+    } {
+        Ok(Ok(ClientFrame::Request(head))) => head,
+        Ok(_) => return reject(&mut writer, Failure::Protocol).await,
+        Err(_) => {
+            state
+                .metrics
+                .handshake_timeouts
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+    };
     drop(admission);
     let request = match review_request(&state, &claims, head) {
         Ok(request) => request,
@@ -149,6 +153,9 @@ where
     Reader: AsyncRead + Unpin,
     Writer: AsyncWrite + Unpin,
 {
+    if state.shutdown.is_cancelled() {
+        return Err(Failure::Canceled(AuditCancellationReason::BrokerShutdown));
+    }
     let (initial_response, upload) = upload::stream_initial(
         Arc::clone(&state),
         reader,
@@ -158,37 +165,61 @@ where
         audit_progress.clone(),
     )
     .await?;
+    if state.shutdown.is_cancelled() {
+        return Err(Failure::Canceled(AuditCancellationReason::BrokerShutdown));
+    }
     let (response, approved_ip) = match initial_response {
         Ok(response) => response,
-        Err(Failure::Network) if upload.bytes == 0 => {
-            attempt::attempt_with_cancel(
-                &state,
-                reader,
-                &request.request,
-                super::transport::BodyStream::empty(),
-                deadline,
-                audit_progress,
-            )
-            .await?
+        Err(Failure::Network)
+            if upload.bytes == 0 && is_idempotent_method(&request.request.method) =>
+        {
+            tokio::select! {
+                _ = state.shutdown.cancelled() => {
+                    return Err(Failure::Canceled(AuditCancellationReason::BrokerShutdown));
+                }
+                result = attempt::attempt_with_cancel(
+                    &state,
+                    reader,
+                    &request.request,
+                    super::transport::BodyStream::empty(),
+                    deadline,
+                    audit_progress,
+                ) => result?,
+            }
         }
         Err(failure) => return Err(failure),
     };
-    let response = attempt::follow_redirects(
-        &state,
-        reader,
-        &request,
-        response,
-        approved_ip,
-        upload.bytes,
-        deadline,
-        audit_progress,
-    )
-    .await?;
+    let response = tokio::select! {
+        _ = state.shutdown.cancelled() => {
+            return Err(Failure::Canceled(AuditCancellationReason::BrokerShutdown));
+        }
+        response = attempt::follow_redirects(
+            &state,
+            reader,
+            &request,
+            response,
+            approved_ip,
+            upload.bytes,
+            deadline,
+            audit_progress,
+        ) => response?,
+    };
     let mut completed =
         response::forward_response(&state, reader, writer, response, deadline, audit_progress)
             .await?;
     completed.request_bytes = upload.bytes;
     Ok(completed)
+}
+
+fn is_idempotent_method(method: &http::Method) -> bool {
+    matches!(
+        method,
+        &http::Method::GET
+            | &http::Method::HEAD
+            | &http::Method::OPTIONS
+            | &http::Method::PUT
+            | &http::Method::DELETE
+    )
 }
 
 async fn reject<W: AsyncWrite + Unpin>(

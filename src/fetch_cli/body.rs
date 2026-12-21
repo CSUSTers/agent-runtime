@@ -9,8 +9,6 @@ use std::io::Read as _;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 const FILE_BUFFER_BYTES: usize = 32 * 1024;
-const MULTIPART_BOUNDARY: &str = "agent-runtime-fetch-v1";
-
 pub(crate) struct PreparedBody {
     kind: PreparedKind,
     declared_len: Option<u64>,
@@ -30,7 +28,10 @@ enum PreparedPart {
 }
 
 impl PreparedBody {
-    pub fn prepare(source: BodySource) -> Result<Self, FetchError> {
+    pub fn prepare(
+        source: BodySource,
+        multipart_boundary: Option<&str>,
+    ) -> Result<Self, FetchError> {
         let kind = match source {
             BodySource::Empty => PreparedKind::Empty,
             BodySource::Json(fields) => {
@@ -60,7 +61,10 @@ impl PreparedBody {
             }
             BodySource::RawFile(path) => PreparedKind::RawFile(open_input(&path)?),
             BodySource::RawStdin => PreparedKind::RawStdin,
-            BodySource::Multipart(parts) => PreparedKind::Multipart(prepare_multipart(parts)?),
+            BodySource::Multipart(parts) => PreparedKind::Multipart(prepare_multipart(
+                parts,
+                multipart_boundary.ok_or_else(|| policy("multipart boundary is missing"))?,
+            )?),
         };
         let declared_len = match &kind {
             PreparedKind::Empty => Some(0),
@@ -115,13 +119,16 @@ impl PreparedBody {
     }
 }
 
-fn prepare_multipart(parts: Vec<FormPart>) -> Result<Vec<PreparedPart>, FetchError> {
+fn prepare_multipart(
+    parts: Vec<FormPart>,
+    boundary: &str,
+) -> Result<Vec<PreparedPart>, FetchError> {
     let mut prepared = Vec::new();
     for part in parts {
         match part {
             FormPart::Field(field) => prepared.push(PreparedPart::Bytes(
                 format!(
-                    "--{MULTIPART_BOUNDARY}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n",
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n",
                     field.name, field.value
                 )
                 .into_bytes(),
@@ -133,7 +140,7 @@ fn prepare_multipart(parts: Vec<FormPart>) -> Result<Vec<PreparedPart>, FetchErr
                 }
                 prepared.push(PreparedPart::Bytes(
                     format!(
-                        "--{MULTIPART_BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{}\"\r\nContent-Type: application/octet-stream\r\n\r\n",
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{}\"\r\nContent-Type: application/octet-stream\r\n\r\n",
                         file.name
                     )
                     .into_bytes(),
@@ -144,7 +151,7 @@ fn prepare_multipart(parts: Vec<FormPart>) -> Result<Vec<PreparedPart>, FetchErr
         }
     }
     prepared.push(PreparedPart::Bytes(
-        format!("--{MULTIPART_BOUNDARY}--\r\n").into_bytes(),
+        format!("--{boundary}--\r\n").into_bytes(),
     ));
     Ok(prepared)
 }

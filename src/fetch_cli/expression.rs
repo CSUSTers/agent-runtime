@@ -149,7 +149,13 @@ fn add_content_type(
         BodySource::Empty => return Ok(()),
         BodySource::Json(_) => "application/json",
         BodySource::Form(_) => "application/x-www-form-urlencoded",
-        BodySource::Multipart(_) => "multipart/form-data; boundary=agent-runtime-fetch-v1",
+        BodySource::Multipart(_) => {
+            let boundary = multipart_boundary()?;
+            return add_generated_content_type(
+                headers,
+                format!("multipart/form-data; boundary={boundary}"),
+            );
+        }
         BodySource::RawFile(_) | BodySource::RawStdin => "application/octet-stream",
     };
     if let Some((_, value)) = headers
@@ -170,6 +176,37 @@ fn add_content_type(
         HeaderValue::from_static(generated),
     ));
     Ok(())
+}
+
+fn add_generated_content_type(
+    headers: &mut Vec<(HeaderName, HeaderValue)>,
+    generated: String,
+) -> Result<(), FetchError> {
+    if let Some((_, value)) = headers
+        .iter()
+        .find(|(name, _)| name == http::header::CONTENT_TYPE)
+    {
+        if value.as_bytes() == generated.as_bytes() {
+            return Ok(());
+        }
+        return Err(usage(
+            "Content-Type conflicts with the generated structured request body",
+        ));
+    }
+    headers.push((
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_str(&generated).map_err(|_| usage("invalid generated Content-Type"))?,
+    ));
+    Ok(())
+}
+
+fn multipart_boundary() -> Result<String, FetchError> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| usage("could not generate multipart boundary"))?;
+    Ok(format!(
+        "agent-runtime-fetch-v1-{}",
+        crate::hex_string(&bytes)
+    ))
 }
 
 fn parse_header(name: &str, value: &str) -> Result<(HeaderName, HeaderValue), FetchError> {
@@ -197,5 +234,40 @@ fn validate_field_name(name: &str) -> Result<(), FetchError> {
         Err(usage("invalid field name"))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multipart_generates_random_boundaries_and_rejects_conflicting_content_type() {
+        let expressions = vec!["file@README.md".to_string()];
+        let (first_headers, first_body) = parse_expressions(&expressions, None, true).unwrap();
+        let (second_headers, _) = parse_expressions(&expressions, None, true).unwrap();
+        assert!(matches!(first_body, BodySource::Multipart(_)));
+        let first_ct = first_headers
+            .iter()
+            .find(|(name, _)| name == http::header::CONTENT_TYPE)
+            .unwrap()
+            .1
+            .to_str()
+            .unwrap();
+        let second_ct = second_headers
+            .iter()
+            .find(|(name, _)| name == http::header::CONTENT_TYPE)
+            .unwrap()
+            .1
+            .to_str()
+            .unwrap();
+        assert!(first_ct.starts_with("multipart/form-data; boundary=agent-runtime-fetch-v1-"));
+        assert_ne!(first_ct, second_ct);
+
+        let conflicting = vec![
+            "Content-Type: multipart/form-data; boundary=fixed".to_string(),
+            "file@README.md".to_string(),
+        ];
+        assert!(parse_expressions(&conflicting, None, true).is_err());
     }
 }

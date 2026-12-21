@@ -20,6 +20,7 @@ use tokio::{
     sync::Semaphore,
     time::Instant,
 };
+use tokio_util::sync::CancellationToken;
 use zeroize::Zeroize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +80,7 @@ pub struct BrokerState<R, C, A> {
     pub(crate) redirects: RedirectPolicy,
     pub(crate) metrics: BrokerMetrics,
     pre_auth: Arc<Semaphore>,
+    pub(crate) shutdown: CancellationToken,
 }
 
 impl<R, C, A> BrokerState<R, C, A> {
@@ -109,6 +111,7 @@ impl<R, C, A> BrokerState<R, C, A> {
             redirects: RedirectPolicy::new(policy),
             metrics: BrokerMetrics::default(),
             pre_auth,
+            shutdown: CancellationToken::new(),
         })
     }
 
@@ -172,6 +175,7 @@ where
         use tokio::{
             net::UnixListener,
             signal::unix::{SignalKind, signal},
+            task::JoinSet,
         };
 
         prepare_socket_path(&self.state.config.socket_path)?;
@@ -181,10 +185,12 @@ where
         let _socket = OwnedSocket::capture(&self.state.config.socket_path)?;
         let mut terminate = signal(SignalKind::terminate()).map_err(BrokerError::Io)?;
         let mut interrupt = signal(SignalKind::interrupt()).map_err(BrokerError::Io)?;
+        let mut connections = JoinSet::new();
         loop {
             let mut stream = tokio::select! {
                 _ = terminate.recv() => break,
                 _ = interrupt.recv() => break,
+                Some(_) = connections.join_next(), if !connections.is_empty() => continue,
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => stream,
                     Err(error) => {
@@ -212,12 +218,23 @@ where
                 gid: raw_peer.gid(),
             };
             let state = Arc::clone(&self.state);
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 if let Err(error) = session::serve_connection(stream, peer, state, admission).await
                 {
                     eprintln!("agent-fetch-broker: connection failed: {error}");
                 }
             });
+        }
+        drop(listener);
+        self.state.shutdown.cancel();
+        if tokio::time::timeout(Duration::from_secs(5), async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            connections.abort_all();
+            while connections.join_next().await.is_some() {}
         }
         Ok(())
     }
