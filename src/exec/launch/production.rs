@@ -129,6 +129,7 @@ where
         return reject_launch_before_spawn(&mut guard, error.to_string()).await;
     }
     let spec = ExecSpec {
+        sandbox: launch.sandbox,
         cgroup_procs: guard
             .group
             .as_ref()

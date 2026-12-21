@@ -29,6 +29,7 @@ mod linux_seccomp {
         let cgroup_procs = fixture.path().join("cgroup.procs");
         fs::write(&cgroup_procs, b"").unwrap();
         let spec = ExecSpec {
+            sandbox: Default::default(),
             cgroup_procs,
             program: program.to_path_buf(),
             args: args.to_vec(),
@@ -102,10 +103,7 @@ mod linux_seccomp {
         let output = child.wait_with_output().unwrap();
         let mut status_payload = Vec::new();
         status_reader.read_to_end(&mut status_payload).unwrap();
-        assert!(
-            status_payload.is_empty(),
-            "helper enforcement status frame: {status_payload:?}"
-        );
+        assert_eq!(status_payload, [1, 2, 0, 0]);
         output
     }
 

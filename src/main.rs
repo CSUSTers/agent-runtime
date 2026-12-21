@@ -1,8 +1,9 @@
 use agent_runtime::{
-    AppState, BashSandboxMode, app,
+    AppState, ResolvedSandbox, app,
     config::{RuntimeConfig, RuntimeFetchConfig},
     exec::{BashHealth, CommandSupervisor},
     namespace_gate::NamespaceGate,
+    resolve_sandbox,
     runtime_fetch_proxy::RuntimeFetchProxy,
     runtime_security::RuntimeFetchSecurity,
     skills::FrozenSkillSnapshot,
@@ -48,7 +49,34 @@ async fn main() -> anyhow::Result<()> {
             )
         }
     };
-    let (command_supervisor, bash_readiness_error) = production_command_supervisor(&config).await;
+    #[cfg(target_os = "linux")]
+    let probe = agent_runtime::sandbox::namespace::probe_sandbox(
+        workspace_budget.root(),
+        &exec_helper_path(&config),
+        config.bash_landlock,
+    )
+    .await;
+    #[cfg(not(target_os = "linux"))]
+    let probe = agent_runtime::SandboxProbeResult::default();
+    let (bash_sandbox, command_supervisor, bash_readiness_error) =
+        match resolve_sandbox(config.bash_sandbox, config.bash_landlock, probe) {
+            Ok(sandbox) => {
+                if let Some(reason) = &sandbox.fallback_reason {
+                    tracing::warn!(%reason, "falling back to proot");
+                }
+                let (supervisor, error) = production_command_supervisor(&config).await;
+                (sandbox, supervisor, error)
+            }
+            Err(error) => {
+                tracing::error!(%error, "bash disabled: sandbox unavailable");
+                let sandbox = ResolvedSandbox {
+                    configured: config.bash_sandbox,
+                    landlock_policy: config.bash_landlock,
+                    ..Default::default()
+                };
+                (sandbox, None, format!("bash unavailable: {error}"))
+            }
+        };
     let bash_health = command_supervisor
         .as_ref()
         .map(CommandSupervisor::health)
@@ -62,7 +90,7 @@ async fn main() -> anyhow::Result<()> {
         max_output_chars: config.max_output_chars,
         command_timeout: config.command_timeout,
         trace_sink: JsonlTraceSink::new(config.trace_jsonl_path.clone()),
-        bash_sandbox: BashSandboxMode::Proot,
+        bash_sandbox,
         command_supervisor: command_supervisor.clone(),
         bash_health,
         fetch_proxy: fetch_proxy.clone(),
@@ -157,6 +185,15 @@ fn ensure_production_platform() -> anyhow::Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn exec_helper_path(config: &RuntimeConfig) -> PathBuf {
+    config.exec_helper.clone().unwrap_or_else(|| {
+        env::current_exe()
+            .unwrap_or_else(|_| PathBuf::from("agent-runtime"))
+            .with_file_name("agent-runtime-exec")
+    })
+}
+
 async fn production_command_supervisor(
     config: &RuntimeConfig,
 ) -> (Option<CommandSupervisor>, String) {
@@ -167,11 +204,7 @@ async fn production_command_supervisor(
             tracing::error!(%error, "bash disabled: runtime cgroup topology validation failed");
             return (None, message);
         }
-        let exec_helper = config.exec_helper.clone().unwrap_or_else(|| {
-            env::current_exe()
-                .unwrap_or_else(|_| PathBuf::from("agent-runtime"))
-                .with_file_name("agent-runtime-exec")
-        });
+        let exec_helper = exec_helper_path(config);
         match CommandSupervisor::production_with_rlimits(
             config.cgroup.clone(),
             config.rlimits.clone(),

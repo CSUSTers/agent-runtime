@@ -131,15 +131,16 @@ impl CommandSupervisor {
                             Some(DirectExecStatus::ReadError) => {
                                 ExecStartupStatusReader::from_stream(Box::pin(ErrorExecStatus))
                             }
-                            None => {
-                                ExecStartupStatusReader::from_stream(Box::pin(tokio::io::empty()))
-                            }
+                            None => ExecStartupStatusReader::from_stream(Box::pin(
+                                std::io::Cursor::new(status::EXEC_STATUS_READY),
+                            )),
                         };
                     }
                     #[cfg(all(feature = "c7-test-support", not(test)))]
                     {
-                        startup_status =
-                            ExecStartupStatusReader::from_stream(Box::pin(tokio::io::empty()));
+                        startup_status = ExecStartupStatusReader::from_stream(Box::pin(
+                            std::io::Cursor::new(status::EXEC_STATUS_READY),
+                        ));
                     }
                     let launch = launch_factory
                         .take()

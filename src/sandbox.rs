@@ -1,6 +1,11 @@
 #[cfg(target_os = "linux")]
 use std::{collections::BTreeMap, io};
 
+#[cfg(target_os = "linux")]
+pub mod landlock;
+#[cfg(target_os = "linux")]
+pub mod namespace;
+
 pub fn harden_runtime_supervisor() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
@@ -162,8 +167,20 @@ pub(crate) fn set_no_new_privs() -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub enum SeccompProfile {
+    ProotCompat,
+    StrictNamespace,
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn apply_untrusted_seccomp() -> anyhow::Result<()> {
-    let filters = build_untrusted_seccomp()?;
+    apply_untrusted_seccomp_with(SeccompProfile::ProotCompat)
+}
+
+#[cfg(target_os = "linux")]
+pub fn apply_untrusted_seccomp_with(profile: SeccompProfile) -> anyhow::Result<()> {
+    let filters = build_untrusted_seccomp(profile)?;
     apply_untrusted_seccomp_filters(&filters)
 }
 
@@ -174,14 +191,14 @@ pub(crate) struct UntrustedSeccomp {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn build_untrusted_seccomp() -> anyhow::Result<UntrustedSeccomp> {
+pub(crate) fn build_untrusted_seccomp(profile: SeccompProfile) -> anyhow::Result<UntrustedSeccomp> {
     Ok(UntrustedSeccomp {
         clone3: seccomp_filter(
             clone3_seccomp_rules(),
             seccompiler::SeccompAction::Errno(libc::ENOSYS as u32),
         )?,
         full: seccomp_filter(
-            untrusted_seccomp_rules()?,
+            untrusted_seccomp_rules(profile)?,
             seccompiler::SeccompAction::Errno(libc::EPERM as u32),
         )?,
     })
@@ -212,7 +229,9 @@ fn seccomp_filter(
 }
 
 #[cfg(target_os = "linux")]
-fn untrusted_seccomp_rules() -> anyhow::Result<BTreeMap<i64, Vec<seccompiler::SeccompRule>>> {
+fn untrusted_seccomp_rules(
+    profile: SeccompProfile,
+) -> anyhow::Result<BTreeMap<i64, Vec<seccompiler::SeccompRule>>> {
     use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompRule};
 
     let socket_rule = SeccompRule::new(vec![SeccompCondition::new(
@@ -288,6 +307,32 @@ fn untrusted_seccomp_rules() -> anyhow::Result<BTreeMap<i64, Vec<seccompiler::Se
         libc::SYS_tkill,
     ] {
         insert_syscall(&mut rules, syscall, Vec::new());
+    }
+    if matches!(profile, SeccompProfile::StrictNamespace) {
+        for syscall in [
+            libc::SYS_ptrace,
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+            libc::SYS_mount,
+            libc::SYS_umount2,
+            libc::SYS_pivot_root,
+            libc::SYS_chroot,
+            libc::SYS_open_tree,
+            libc::SYS_move_mount,
+            libc::SYS_fsopen,
+            libc::SYS_fsmount,
+            libc::SYS_fspick,
+            libc::SYS_mount_setattr,
+            libc::SYS_userfaultfd,
+            libc::SYS_keyctl,
+        ] {
+            insert_syscall(&mut rules, syscall, Vec::new());
+        }
+        // x32 assigns separate compat numbers to ptrace and process_vm_{readv,writev}.
+        #[cfg(target_arch = "x86_64")]
+        for compat in [521, 539, 540] {
+            rules.insert(compat | 0x4000_0000, Vec::new());
+        }
     }
     Ok(rules)
 }
@@ -398,7 +443,7 @@ mod tests {
 
     #[test]
     fn rules_cover_native_and_x32_without_blocking_proot_syscalls() {
-        let rules = untrusted_seccomp_rules().unwrap();
+        let rules = untrusted_seccomp_rules(super::SeccompProfile::ProotCompat).unwrap();
         for syscall in [
             libc::SYS_socket,
             libc::SYS_clone,

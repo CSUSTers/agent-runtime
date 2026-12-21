@@ -34,6 +34,7 @@ pub mod trace;
 pub mod workspace_budget;
 mod workspace_fs;
 
+use config::{ConfiguredSandboxMode, LandlockPolicy};
 use exec::{BashHealth, CommandSupervisor};
 use fetch_protocol::SecretString;
 use namespace_gate::NamespaceGate;
@@ -50,7 +51,7 @@ pub struct AppState {
     pub max_output_chars: usize,
     pub command_timeout: Duration,
     pub trace_sink: JsonlTraceSink,
-    pub bash_sandbox: BashSandboxMode,
+    pub bash_sandbox: ResolvedSandbox,
     pub command_supervisor: Option<CommandSupervisor>,
     pub bash_health: BashHealth,
     pub fetch_proxy: RuntimeFetchProxy,
@@ -62,11 +63,14 @@ pub struct AppState {
     pub(crate) namespace_use_test_hooks: namespace_gate::NamespaceUseTestHooks,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BashSandboxMode {
     #[cfg(test)]
     None,
+    Namespace,
     Proot,
+    #[default]
+    Unavailable,
 }
 
 impl BashSandboxMode {
@@ -74,9 +78,88 @@ impl BashSandboxMode {
         match self {
             #[cfg(test)]
             Self::None => "none",
+            Self::Namespace => "namespace",
             Self::Proot => "proot",
+            Self::Unavailable => "unavailable",
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ResolvedSandbox {
+    pub effective: BashSandboxMode,
+    pub configured: ConfiguredSandboxMode,
+    pub landlock_policy: LandlockPolicy,
+    pub fallback_reason: Option<String>,
+    pub landlock_abi: u32,
+    pub landlock_error: Option<String>,
+    pub ptrace_blocked: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct SandboxProbeResult {
+    pub namespace_ok: bool,
+    pub namespace_error: Option<String>,
+    pub landlock_abi: u32,
+    pub landlock_ok: bool,
+    pub landlock_error: Option<String>,
+    pub proot_ok: bool,
+    pub proot_error: Option<String>,
+}
+
+pub fn resolve_sandbox(
+    configured: ConfiguredSandboxMode,
+    landlock_policy: LandlockPolicy,
+    probe: SandboxProbeResult,
+) -> Result<ResolvedSandbox, String> {
+    let mut resolved = ResolvedSandbox {
+        configured,
+        landlock_policy,
+        ..Default::default()
+    };
+    match configured {
+        ConfiguredSandboxMode::Proot if landlock_policy == LandlockPolicy::Required => {
+            return Err("proot cannot enforce required Landlock".into());
+        }
+        ConfiguredSandboxMode::Proot => {}
+        _ if probe.namespace_ok => {
+            resolved.effective = BashSandboxMode::Namespace;
+            resolved.ptrace_blocked = true;
+            match landlock_policy {
+                LandlockPolicy::Off => {}
+                _ if probe.landlock_ok => resolved.landlock_abi = probe.landlock_abi,
+                LandlockPolicy::Required => {
+                    return Err(probe
+                        .landlock_error
+                        .unwrap_or_else(|| "Landlock unavailable".into()));
+                }
+                LandlockPolicy::Auto => resolved.landlock_error = probe.landlock_error,
+            }
+            return Ok(resolved);
+        }
+        _ => {
+            let reason = probe
+                .namespace_error
+                .unwrap_or_else(|| "namespace unavailable".into());
+            if configured == ConfiguredSandboxMode::Namespace
+                || landlock_policy == LandlockPolicy::Required
+            {
+                return Err(reason);
+            }
+            resolved.fallback_reason = Some(reason);
+        }
+    }
+    if !probe.proot_ok {
+        let error = probe
+            .proot_error
+            .unwrap_or_else(|| "proot unavailable".into());
+        return Err(match resolved.fallback_reason {
+            Some(reason) => format!("{reason}; {error}"),
+            None => error,
+        });
+    }
+    resolved.effective = BashSandboxMode::Proot;
+    Ok(resolved)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -194,6 +277,14 @@ pub struct StatusResponse {
     pub workspace_root: String,
     pub skills_root: String,
     pub bash_sandbox: String,
+    pub bash_sandbox_configured: String,
+    pub bash_sandbox_landlock_policy: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bash_sandbox_fallback_reason: Option<String>,
+    pub bash_sandbox_landlock_abi: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bash_sandbox_landlock_error: Option<String>,
+    pub bash_sandbox_ptrace_blocked: bool,
     pub bash_ready: bool,
     pub fetch_enabled: bool,
     pub fetch_ready: bool,

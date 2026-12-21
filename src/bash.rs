@@ -1,7 +1,7 @@
 use crate::{
     AppState, BashRequest, BashResponse, BashSandboxMode, RuntimeError,
     cgroup::CommandIdentity,
-    exec::{ExecTarget, SupervisorError},
+    exec::{DotenvMaskKind, DotenvMaskSpec, ExecSandboxSpec, ExecTarget, SupervisorError},
     identity::{RuntimeIdentity, command_jail_root},
     runtime_env,
     workspace_fs::{
@@ -13,7 +13,6 @@ use crate::{
 };
 use cap_fs_ext::DirExt as _;
 use std::{
-    ffi::OsString,
     io,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -91,12 +90,12 @@ async fn run_bash_owner(
         state.fetch_proxy.shell_environment(),
     )
     .map_err(|error| RuntimeError::bad_request(error.to_string()))?;
-    let supervisor = state.command_supervisor.as_ref().ok_or_else(|| {
-        RuntimeError::unavailable("bash unavailable: cgroup v2 delegation is not ready")
-    })?;
     if !state.bash_health.is_ready() {
         return Err(RuntimeError::unavailable(state.bash_health.reason()));
     }
+    let supervisor = state.command_supervisor.as_ref().ok_or_else(|| {
+        RuntimeError::unavailable("bash unavailable: cgroup v2 delegation is not ready")
+    })?;
 
     let (cwd, virtual_cwd) = prepare_bash_cwd(&state, &req, &runtime_identity).await?;
     if caller_dropped(&caller_drop) {
@@ -116,7 +115,7 @@ async fn run_bash_owner(
         runtime_identity.run_id(),
         &command_id,
     );
-    let (target, cleanup_dir) = shell_exec_target(
+    let (target, sandbox, cleanup_dir) = shell_exec_target(
         &state,
         &runtime_identity,
         &command_id,
@@ -148,9 +147,11 @@ async fn run_bash_owner(
                         fetch_health,
                     )
                     .map_err(|error| error.to_string())?;
-                binding
+                let mut launch = binding
                     .into_launch(environment)
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| error.to_string())?;
+                launch.sandbox = sandbox;
+                Ok(launch)
             },
             timeout_duration,
             state.max_output_chars,
@@ -311,21 +312,22 @@ pub(crate) async fn shell_exec_target(
     command: &str,
     real_cwd: &Path,
     virtual_cwd: &str,
-) -> Result<(ExecTarget, Option<PathBuf>), RuntimeError> {
-    if cfg!(windows) {
-        return Ok((
+) -> Result<(ExecTarget, ExecSandboxSpec, Option<PathBuf>), RuntimeError> {
+    match state.bash_sandbox.effective {
+        BashSandboxMode::Unavailable => Err(RuntimeError::unavailable("bash sandbox unavailable")),
+        #[cfg(not(target_os = "linux"))]
+        BashSandboxMode::Namespace => Err(RuntimeError::unavailable(
+            "namespace sandbox requires Linux",
+        )),
+        _ if cfg!(windows) => Ok((
             ExecTarget {
                 program: PathBuf::from("cmd"),
                 args: vec!["/C".to_string(), command.to_string()],
                 cwd: real_cwd.to_path_buf(),
             },
+            ExecSandboxSpec::Proot,
             None,
-        ));
-    }
-    match state.bash_sandbox {
-        BashSandboxMode::Proot => {
-            sandboxed_shell_command(state, identity, command_id, command, virtual_cwd).await
-        }
+        )),
         #[cfg(test)]
         BashSandboxMode::None => Ok((
             ExecTarget {
@@ -333,8 +335,16 @@ pub(crate) async fn shell_exec_target(
                 args: vec!["-lc".to_string(), command.to_string()],
                 cwd: real_cwd.to_path_buf(),
             },
+            ExecSandboxSpec::Proot,
             None,
         )),
+        #[cfg(target_os = "linux")]
+        BashSandboxMode::Namespace => {
+            sandboxed_shell_command(state, identity, command_id, command, virtual_cwd).await
+        }
+        BashSandboxMode::Proot => {
+            sandboxed_shell_command(state, identity, command_id, command, virtual_cwd).await
+        }
     }
 }
 
@@ -344,7 +354,7 @@ async fn sandboxed_shell_command(
     command_id: &str,
     command: &str,
     virtual_cwd: &str,
-) -> Result<(ExecTarget, Option<PathBuf>), RuntimeError> {
+) -> Result<(ExecTarget, ExecSandboxSpec, Option<PathBuf>), RuntimeError> {
     let jail_root = command_jail_root(&state.workspace_root, identity, command_id);
     let workspace_root = state.workspace_root.clone();
     let namespace_key = identity.namespace_key().to_string();
@@ -352,31 +362,86 @@ async fn sandboxed_shell_command(
     let skills_root = state.skills_root.clone();
     let command = command.to_string();
     let virtual_cwd = virtual_cwd.to_string();
+    #[cfg(target_os = "linux")]
+    let command_id = command_id.to_string();
+    #[cfg(target_os = "linux")]
+    let sandbox = state.bash_sandbox.clone();
 
     tokio::task::spawn_blocking(move || {
-        prepare_proot_target_blocking(
-            jail_root,
-            &workspace_root,
-            &namespace_key,
+        open_workspace_namespace_nofollow(&workspace_root, &namespace_key, true)?;
+        let skills_root = match skills_root {
+            Some(root) => match std::fs::symlink_metadata(&root) {
+                Ok(_) => Some(root),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(RuntimeError::internal(format!(
+                        "inspect skills root failed: {error}"
+                    )));
+                }
+            },
+            None => None,
+        };
+        let masks = skills_root
+            .as_deref()
+            .map(discover_skills_dotenv_paths)
+            .transpose()?
+            .unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        {
+            crate::sandbox::namespace::ensure_anchored_jail_dir(
+                &workspace_root,
+                &namespace_key,
+                &command_id,
+            )
+            .map_err(|error| {
+                RuntimeError::internal(format!("create sandbox root failed: {error}"))
+            })?;
+            if sandbox.effective == BashSandboxMode::Namespace {
+                let target = ExecTarget {
+                    program: "/bin/bash".into(),
+                    args: vec!["-lc".into(), command],
+                    cwd: virtual_cwd.into(),
+                };
+                let spec = crate::exec::NamespaceSandboxSpec {
+                    workspace_root_host: workspace_root,
+                    namespace_storage_key: namespace_key,
+                    command_id,
+                    workspace_host: workspace,
+                    skills_host: skills_root,
+                    skills_dotenv_masks: masks,
+                    landlock: if sandbox.landlock_policy == crate::config::LandlockPolicy::Auto
+                        && sandbox.landlock_error.is_some()
+                    {
+                        crate::config::LandlockPolicy::Off
+                    } else {
+                        sandbox.landlock_policy
+                    },
+                };
+                return Ok((target, ExecSandboxSpec::Namespace(spec), Some(jail_root)));
+            }
+        }
+        let target = prepare_proot_target_blocking(
+            &jail_root,
             &workspace,
             skills_root.as_deref(),
+            masks,
             command,
             virtual_cwd,
-        )
+        )?;
+        Ok((target, ExecSandboxSpec::Proot, Some(jail_root)))
     })
     .await
     .map_err(|error| RuntimeError::internal(format!("prepare sandbox task failed: {error}")))?
 }
 
 fn prepare_proot_target_blocking(
-    jail_root: PathBuf,
-    workspace_root: &Path,
-    namespace_key: &str,
+    jail_root: &Path,
     workspace: &Path,
     skills_root: Option<&Path>,
+    dotenv_masks: Vec<DotenvMaskSpec>,
     command: String,
     virtual_cwd: String,
-) -> Result<(ExecTarget, Option<PathBuf>), RuntimeError> {
+) -> Result<ExecTarget, RuntimeError> {
     for dir in [
         "bin",
         "usr",
@@ -397,8 +462,6 @@ fn prepare_proot_target_blocking(
             .map_err(|e| RuntimeError::internal(format!("create sandbox null failed: {e}")))?;
     }
 
-    open_workspace_namespace_nofollow(workspace_root, namespace_key, true)?;
-
     let mut target = ExecTarget {
         program: PathBuf::from("proot"),
         args: vec!["-r".to_string(), jail_root.to_string_lossy().into_owned()],
@@ -412,25 +475,14 @@ fn prepare_proot_target_blocking(
     }
     add_proot_bind_arg(&mut target, Path::new("/etc"), "/etc");
     add_proot_bind_arg(&mut target, workspace, "/workspace");
-    if let Some(skills_root) = skills_root
-        && match std::fs::symlink_metadata(skills_root) {
-            Ok(_) => true,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(error) => {
-                return Err(RuntimeError::internal(format!(
-                    "inspect skills root failed: {error}"
-                )));
-            }
-        }
-    {
+    if let Some(skills_root) = skills_root {
         add_proot_bind_arg(&mut target, skills_root, "/skills");
-        let dotenv_masks = discover_skills_dotenv_paths(skills_root)?;
         let empty_dir_mask = jail_root.join(".empty-dotenv-mask");
         let mut created_empty_dir = false;
         for mask in dotenv_masks {
-            let guest_path = join_virtual_path("/skills", &mask.rel);
-            let mountpoint = jail_root.join("skills").join(&mask.rel);
-            if mask.is_dir {
+            let guest_path = join_virtual_path("/skills", Path::new(&mask.relative_path));
+            let mountpoint = jail_root.join("skills").join(&mask.relative_path);
+            if mask.kind == DotenvMaskKind::Directory {
                 if !created_empty_dir {
                     std::fs::create_dir_all(&empty_dir_mask).map_err(|e| {
                         RuntimeError::internal(format!("create skill mask dir failed: {e}"))
@@ -467,7 +519,7 @@ fn prepare_proot_target_blocking(
         "-lc".to_string(),
         command,
     ]);
-    Ok((target, Some(jail_root)))
+    Ok(target)
 }
 
 fn add_proot_bind_arg(target: &mut ExecTarget, host: &Path, guest: &str) {
@@ -476,88 +528,67 @@ fn add_proot_bind_arg(target: &mut ExecTarget, host: &Path, guest: &str) {
         .extend(["-b".to_string(), format!("{}:{guest}", host.display())]);
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct SkillDotenvMask {
-    rel: PathBuf,
-    is_dir: bool,
-}
-
-fn discover_skills_dotenv_paths(skills_root: &Path) -> Result<Vec<SkillDotenvMask>, RuntimeError> {
-    let root_dir = open_skills_root_nofollow(skills_root)?;
-    struct Frame {
+fn discover_skills_dotenv_paths(skills_root: &Path) -> Result<Vec<DotenvMaskSpec>, RuntimeError> {
+    fn scan(
         dir: cap_std::fs::Dir,
-        rel: PathBuf,
+        rel: &Path,
         depth: usize,
-        subdirs: Vec<OsString>,
+        found: &mut Vec<DotenvMaskSpec>,
+    ) -> Result<(), RuntimeError> {
+        let scan_error = |error| RuntimeError::internal(format!("scan skills failed: {error}"));
+        for entry in dir.entries().map_err(scan_error)? {
+            let entry = entry.map_err(scan_error)?;
+            let file_type = entry.file_type().map_err(scan_error)?;
+            if file_type.is_symlink() {
+                return Err(RuntimeError::forbidden(
+                    "symbolic links are forbidden in skills",
+                ));
+            }
+            let name = entry.file_name();
+            let child = rel.join(&name);
+            if is_dotenv_component(&name) && !rel.iter().any(is_dotenv_component) {
+                let relative_path = child
+                    .to_str()
+                    .ok_or_else(|| RuntimeError::bad_request("invalid skills dotenv path"))?;
+                if found.len() == 256 || relative_path.len() > 1024 {
+                    return Err(RuntimeError::bad_request(
+                        "skills dotenv mask limit exceeded",
+                    ));
+                }
+                found.push(DotenvMaskSpec {
+                    relative_path: relative_path.to_string(),
+                    kind: if file_type.is_dir() {
+                        DotenvMaskKind::Directory
+                    } else {
+                        DotenvMaskKind::File
+                    },
+                });
+            }
+            if file_type.is_dir() {
+                if depth == MAX_SKILLS_DOTENV_SCAN_DEPTH {
+                    return Err(RuntimeError::bad_request(
+                        "skills directory depth exceeds 16",
+                    ));
+                }
+                scan(
+                    dir.open_dir_nofollow(Path::new(&name))
+                        .map_err(scan_error)?,
+                    &child,
+                    depth + 1,
+                    found,
+                )?;
+            }
+        }
+        Ok(())
     }
     let mut found = Vec::new();
-    let mut stack: Vec<Frame> = Vec::new();
-    let mut current: Option<Result<(cap_std::fs::Dir, PathBuf, usize), RuntimeError>> =
-        Some(Ok((root_dir, PathBuf::new(), 0_usize)));
-    while let Some(next) = current.take().or_else(|| {
-        while let Some(frame) = stack.last_mut() {
-            let Some(name) = frame.subdirs.pop() else {
-                stack.pop();
-                continue;
-            };
-            let child_rel = frame.rel.join(&name);
-            let child_depth = frame.depth + 1;
-            let opened = frame.dir.open_dir_nofollow(Path::new(&name));
-            if frame.subdirs.is_empty() {
-                stack.pop();
-            }
-            match opened {
-                Ok(child) => return Some(Ok((child, child_rel, child_depth))),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Some(Err(RuntimeError::internal(format!(
-                        "scan skills directory failed: {error}"
-                    ))));
-                }
-            }
-        }
-        None
-    }) {
-        let (dir, rel, depth) = next?;
-        let mut subdirs = Vec::new();
-        {
-            let entries = dir.entries().map_err(|error| {
-                RuntimeError::internal(format!("read skills directory failed: {error}"))
-            })?;
-            for entry in entries {
-                let entry = entry.map_err(|error| {
-                    RuntimeError::internal(format!("read skills entry failed: {error}"))
-                })?;
-                let file_type = entry.file_type().map_err(|error| {
-                    RuntimeError::internal(format!("inspect skills entry failed: {error}"))
-                })?;
-                let name = entry.file_name();
-                if is_dotenv_component(&name) {
-                    found.push(SkillDotenvMask {
-                        rel: rel.join(&name),
-                        is_dir: file_type.is_dir(),
-                    });
-                    continue;
-                }
-                if file_type.is_symlink() {
-                    continue;
-                }
-                if file_type.is_dir() && depth < MAX_SKILLS_DOTENV_SCAN_DEPTH {
-                    subdirs.push(name);
-                }
-            }
-        }
-        if !subdirs.is_empty() {
-            subdirs.reverse();
-            stack.push(Frame {
-                dir,
-                rel,
-                depth,
-                subdirs,
-            });
-        }
-    }
-    found.sort();
+    scan(
+        open_skills_root_nofollow(skills_root)?,
+        Path::new(""),
+        0,
+        &mut found,
+    )?;
+    found.sort_unstable_by(|a, b| a.relative_path.cmp(&b.relative_path));
     Ok(found)
 }
 

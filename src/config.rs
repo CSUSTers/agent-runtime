@@ -23,6 +23,43 @@ const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:8080";
 const DEFAULT_MAX_OUTPUT_CHARS: usize = 12_000;
 const MAX_OUTPUT_CHARS_LIMIT: usize = 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConfiguredSandboxMode {
+    #[default]
+    Auto,
+    Namespace,
+    Proot,
+}
+
+impl ConfiguredSandboxMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Namespace => "namespace",
+            Self::Proot => "proot",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LandlockPolicy {
+    #[default]
+    Auto,
+    Required,
+    Off,
+}
+
+impl LandlockPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Required => "required",
+            Self::Off => "off",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchClaimLimits {
     pub protocol_version: u16,
@@ -67,6 +104,8 @@ pub struct RuntimeConfig {
     pub cgroup: CgroupConfig,
     pub cgroup_topology: CgroupTopologyConfig,
     pub rlimits: RlimitSpec,
+    pub bash_sandbox: ConfiguredSandboxMode,
+    pub bash_landlock: LandlockPolicy,
     pub fetch: RuntimeFetchConfig,
     pub command_timeout: Duration,
     pub auth_token: SecretString,
@@ -95,10 +134,12 @@ impl RuntimeConfig {
             required_positive_number(&get, "AGENT_RUNTIME_WORKSPACE_MAX_BYTES")?;
         let auth_token = SecretString::new(required_string(&get, "AGENT_RUNTIME_TOKEN")?);
 
-        if let Some(mode) = get("AGENT_RUNTIME_BASH_SANDBOX")
-            && mode.trim() != "proot"
+        let (bash_sandbox, bash_landlock) = parse::sandbox_config(&get)?;
+        if bash_sandbox == ConfiguredSandboxMode::Proot && bash_landlock == LandlockPolicy::Required
         {
-            return Err(ConfigError::new("AGENT_RUNTIME_BASH_SANDBOX must be proot"));
+            return Err(ConfigError::new(
+                "AGENT_RUNTIME_BASH_SANDBOX=proot cannot enforce AGENT_RUNTIME_BASH_LANDLOCK=required",
+            ));
         }
 
         let command_timeout_secs = bounded_number(
@@ -220,6 +261,8 @@ impl RuntimeConfig {
                 commands_root: cgroup_root,
             },
             rlimits,
+            bash_sandbox,
+            bash_landlock,
             fetch,
             command_timeout,
             auth_token,
@@ -246,6 +289,8 @@ impl fmt::Debug for RuntimeConfig {
             .field("cgroup", &self.cgroup)
             .field("cgroup_topology", &self.cgroup_topology)
             .field("rlimits", &self.rlimits)
+            .field("bash_sandbox", &self.bash_sandbox)
+            .field("bash_landlock", &self.bash_landlock)
             .field("fetch", &self.fetch)
             .field("command_timeout", &self.command_timeout)
             .field("auth_token", &"[REDACTED]")

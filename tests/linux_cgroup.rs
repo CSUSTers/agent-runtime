@@ -222,7 +222,7 @@ fn c7_cpu_usage_read_and_parse_failure_latch() {
 #[tokio::test]
 async fn c7_enforcement_latch_is_irreversible_but_local_apis_remain() {
     use agent_runtime::{
-        AppState, BashSandboxMode, app, namespace_gate::NamespaceGate,
+        AppState, BashSandboxMode, ResolvedSandbox, app, namespace_gate::NamespaceGate,
         runtime_fetch_proxy::RuntimeFetchProxy, skills::FrozenSkillSnapshot, trace::JsonlTraceSink,
         workspace_budget::WorkspaceBudget,
     };
@@ -247,7 +247,10 @@ async fn c7_enforcement_latch_is_irreversible_but_local_apis_remain() {
         max_output_chars: 1024,
         command_timeout: Duration::from_secs(1),
         trace_sink: JsonlTraceSink::new(root.path().join("trace.jsonl")),
-        bash_sandbox: BashSandboxMode::Proot,
+        bash_sandbox: ResolvedSandbox {
+            effective: BashSandboxMode::Proot,
+            ..Default::default()
+        },
         command_supervisor: None,
         bash_health: health.clone(),
         fetch_proxy: RuntimeFetchProxy::disabled(budget.clone()),

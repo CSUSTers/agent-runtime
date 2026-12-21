@@ -1,5 +1,5 @@
 use agent_runtime::{
-    config::{RuntimeConfig, RuntimeFetchConfig},
+    config::{ConfiguredSandboxMode, LandlockPolicy, RuntimeConfig, RuntimeFetchConfig},
     fetch_broker::BrokerConfig,
     fetch_protocol::FETCH_PROTOCOL_VERSION,
 };
@@ -50,8 +50,64 @@ fn runtime_config_has_exact_approved_defaults() {
     assert_eq!(config.rlimits.nofile, 256);
     assert_eq!(config.rlimits.fsize_bytes, 64 * 1024 * 1024);
     assert_eq!(config.rlimits.core_bytes, 0);
+    assert_eq!(config.bash_sandbox, ConfiguredSandboxMode::Auto);
+    assert_eq!(config.bash_landlock, LandlockPolicy::Auto);
     assert_eq!(config.command_timeout, Duration::from_secs(120));
     assert!(matches!(config.fetch, RuntimeFetchConfig::Disabled));
+}
+
+#[test]
+fn sandbox_environment_overrides_file_before_policy_check() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        file.path(),
+        r#"{"bash_sandbox":"namespace","bash_landlock":"required"}"#,
+    )
+    .unwrap();
+    let mut values = runtime_env();
+    values.insert(
+        "AGENT_RUNTIME_CONFIG_FILE",
+        file.path().display().to_string(),
+    );
+    let config = parse_runtime(&values).unwrap();
+    assert_eq!(config.bash_sandbox, ConfiguredSandboxMode::Namespace);
+    assert_eq!(config.bash_landlock, LandlockPolicy::Required);
+    values.insert("AGENT_RUNTIME_BASH_SANDBOX", "proot".into());
+    assert!(parse_runtime(&values).is_err());
+    values.insert("AGENT_RUNTIME_BASH_LANDLOCK", "off".into());
+    let config = parse_runtime(&values).unwrap();
+    assert_eq!(config.bash_sandbox, ConfiguredSandboxMode::Proot);
+    assert_eq!(config.bash_landlock, LandlockPolicy::Off);
+}
+
+#[test]
+fn invalid_sandbox_file_fails_even_with_environment_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runtime.json");
+    let mut values = runtime_env();
+    values.insert("AGENT_RUNTIME_BASH_SANDBOX", "auto".into());
+    values.insert("AGENT_RUNTIME_BASH_LANDLOCK", "auto".into());
+    for invalid in [dir.path(), &path] {
+        values.insert("AGENT_RUNTIME_CONFIG_FILE", invalid.display().to_string());
+        assert!(parse_runtime(&values).is_err());
+    }
+    for invalid in [
+        "{",
+        r#"["proot","off"]"#,
+        r#"{"unknown":1}"#,
+        r#"{"bash_sandbox":""}"#,
+        r#"{"bash_landlock":"bad"}"#,
+    ] {
+        std::fs::write(&path, invalid).unwrap();
+        assert!(parse_runtime(&values).is_err(), "{invalid}");
+    }
+    let mut bytes = b"{}".to_vec();
+    bytes.resize(64 * 1024, b' ');
+    std::fs::write(&path, &bytes).unwrap();
+    parse_runtime(&values).unwrap();
+    bytes.push(b' ');
+    std::fs::write(&path, bytes).unwrap();
+    assert!(parse_runtime(&values).is_err());
 }
 
 #[test]
@@ -227,6 +283,11 @@ fn malformed_optional_runtime_values_never_fall_back_to_defaults() {
         ("AGENT_RUNTIME_MAX_OUTPUT_CHARS", "many"),
         ("AGENT_RUNTIME_COMMAND_TIMEOUT_SECS", "2.5"),
         ("AGENT_RUNTIME_FETCH_ENABLED", "TRUE"),
+        ("AGENT_RUNTIME_CONFIG_FILE", "relative.json"),
+        ("AGENT_RUNTIME_BASH_SANDBOX", ""),
+        ("AGENT_RUNTIME_BASH_SANDBOX", "none"),
+        ("AGENT_RUNTIME_BASH_LANDLOCK", ""),
+        ("AGENT_RUNTIME_BASH_LANDLOCK", "optional"),
     ] {
         let mut values = runtime_env();
         values.insert(name, invalid.to_string());

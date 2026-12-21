@@ -81,6 +81,7 @@ fn helper_environment_uses_final_environment_policy() {
 
 fn budget_spec() -> ExecSpec {
     ExecSpec {
+        sandbox: Default::default(),
         cgroup_procs: PathBuf::from("/sys/fs/cgroup/fixture/cgroup.procs"),
         program: PathBuf::from("/bin/bash"),
         args: vec!["-lc".to_string(), String::new()],
@@ -147,6 +148,23 @@ async fn direct_supervisor_reports_normal_exit() {
         .unwrap();
     assert_eq!(output.exit_code, 0);
     assert!(output.stdout.contains("supervised"));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn supervisor_reports_signal_as_negative_exit_code() {
+    let output = CommandSupervisor::test_direct()
+        .start(
+            shell_target("kill -9 $$"),
+            Vec::new(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(output.exit_code, -1);
 }
 
 #[tokio::test]
@@ -395,7 +413,7 @@ async fn malformed_multiple_and_timed_out_helper_status_latch_health() {
         super::encode_exec_status_failure(super::ExecInitFailureStage::TargetExec).as_slice(),
     ]
     .concat();
-    for payload in [malformed, truncated, multiple] {
+    for payload in [Vec::new(), malformed, truncated, multiple] {
         let supervisor = CommandSupervisor::test_direct_with_exec_status_payload(payload);
         let error = supervisor
             .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(2))
@@ -583,7 +601,7 @@ async fn c7_spawn_preexec_and_config_writer_failures_latch() {
 #[tokio::test]
 async fn c7_helper_status_clean_eof_accepts_target_exit_one_without_latch() {
     assert_eq!(super::EXEC_STARTUP_TIMEOUT, Duration::from_secs(2));
-    let outcome = super::read_exec_startup_for_test(Vec::new(), Duration::from_millis(20))
+    let outcome = super::read_exec_startup_for_test(vec![1, 2, 0, 0], Duration::from_millis(20))
         .await
         .unwrap();
     assert_eq!(outcome, super::ExecStartupOutcome::TargetExecSucceeded);
@@ -601,6 +619,24 @@ async fn c7_helper_status_clean_eof_accepts_target_exit_one_without_latch() {
 }
 
 #[tokio::test]
+async fn short_wall_timeout_during_startup_does_not_latch_health() {
+    let supervisor = CommandSupervisor::test_direct_with_exec_status_timeout();
+    let error = supervisor
+        .start(
+            shell_target(sleep_command()),
+            Vec::new(),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SupervisorError::TimedOut));
+    assert!(supervisor.health().is_ready());
+}
+
+#[tokio::test]
 async fn c7_helper_status_timeout_malformed_and_read_failure_latch() {
     assert_eq!(super::EXEC_STARTUP_TIMEOUT, Duration::from_secs(2));
     for payload in [
@@ -609,7 +645,7 @@ async fn c7_helper_status_timeout_malformed_and_read_failure_latch() {
         vec![1, 1, 1, 0, 0],
         vec![2, 1, 1, 0],
         vec![1, 2, 1, 0],
-        vec![1, 1, 11, 0],
+        vec![1, 1, 14, 0],
         vec![1, 1, 1, 1],
     ] {
         let supervisor = CommandSupervisor::test_direct_with_exec_status_payload(payload);
@@ -628,7 +664,7 @@ async fn c7_helper_status_timeout_malformed_and_read_failure_latch() {
         CommandSupervisor::test_direct_with_exec_status_read_error(),
     ] {
         let error = supervisor
-            .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1))
+            .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(3))
             .await
             .unwrap()
             .wait()
@@ -656,6 +692,21 @@ fn non_linux_production_constructor_is_rejected() {
         error.to_string(),
         "agent runtime production execution requires Linux"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cleanup_directory_refuses_symlink_at_leaf_and_ancestor() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let marker = outside.path().join("command");
+    std::fs::create_dir(&marker).unwrap();
+    let link = root.path().join("jail");
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    for path in [&link, &link.join("command")] {
+        assert!(super::cleanup_directory(Some(path)).await.is_err());
+        assert!(marker.is_dir());
+    }
 }
 
 #[cfg(unix)]

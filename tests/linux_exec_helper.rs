@@ -1,8 +1,8 @@
 #[cfg(target_os = "linux")]
 mod linux_exec_helper {
     use agent_runtime::exec::{
-        COMMAND_CONTROL_FD, EXEC_CONFIG_FD, EXEC_STATUS_FD, ExecSpec, ExecStartupOutcome,
-        RlimitSpec, install_exec_fds, spawn_exec_helper,
+        COMMAND_CONTROL_FD, EXEC_CONFIG_FD, EXEC_STATUS_FD, ExecInitStage, ExecSpec,
+        ExecStartupOutcome, ExecStatusRecord, RlimitSpec, install_exec_fds, spawn_exec_helper,
     };
     use std::{
         io,
@@ -109,16 +109,17 @@ mod linux_exec_helper {
     }
 
     #[tokio::test]
-    async fn successful_target_exec_closes_status_fd_and_preserves_exit_one() {
+    async fn helper_distinguishes_target_exit_one_from_failed_exec_after_ready() {
         let fixture = tempfile::tempdir().unwrap();
         let cgroup_procs = fixture.path().join("cgroup.procs");
         std::fs::write(&cgroup_procs, b"").unwrap();
-        let spec = ExecSpec {
+        let mut spec = ExecSpec {
             cgroup_procs,
             program: PathBuf::from("/bin/false"),
             args: Vec::new(),
             cwd: fixture.path().to_path_buf(),
             env: Vec::new(),
+            sandbox: Default::default(),
             rlimits: RlimitSpec::approved_defaults(),
         };
 
@@ -136,6 +137,23 @@ mod linux_exec_helper {
         );
         let status = spawned.child.wait().await.unwrap();
         assert_eq!(status.code(), Some(1));
+
+        spec.program = fixture.path().join("missing");
+        let mut spawned = spawn_exec_helper(
+            PathBuf::from(env!("CARGO_BIN_EXE_agent-runtime-exec")).as_path(),
+            &spec,
+        )
+        .unwrap();
+        assert_eq!(
+            spawned
+                .await_startup_status(Duration::from_secs(1))
+                .await
+                .unwrap(),
+            ExecStartupOutcome::HelperFailed(ExecStatusRecord {
+                stage: ExecInitStage::TargetExec
+            })
+        );
+        assert!(!spawned.child.wait().await.unwrap().success());
     }
 
     #[tokio::test]
@@ -165,6 +183,7 @@ mod linux_exec_helper {
                     "fixture-$HOME-$(false)".to_string(),
                 ),
             ],
+            sandbox: Default::default(),
             rlimits: RlimitSpec::approved_defaults(),
         };
         let mut spawned = spawn_exec_helper(
@@ -191,6 +210,7 @@ mod linux_exec_helper {
             args: Vec::new(),
             cwd: fixture.path().to_path_buf(),
             env: vec![("LD_PRELOAD".to_string(), "fixture-private".to_string())],
+            sandbox: Default::default(),
             rlimits: RlimitSpec::approved_defaults(),
         };
         let error = match spawn_exec_helper(
@@ -214,6 +234,7 @@ mod linux_exec_helper {
             args: vec![String::new()],
             cwd: fixture.path().to_path_buf(),
             env: vec![("APP_LITERAL".to_string(), "fixture-private".to_string())],
+            sandbox: Default::default(),
             rlimits: RlimitSpec::approved_defaults(),
         };
         let base = serde_json::to_vec(&spec).unwrap().len();
@@ -284,6 +305,7 @@ mod linux_exec_helper {
             args: vec!["-c".to_string(), "test ! -e /proc/self/fd/300".to_string()],
             cwd: fixture.path().to_path_buf(),
             env: vec![("PATH".to_string(), "/usr/bin:/bin".to_string())],
+            sandbox: Default::default(),
             rlimits: RlimitSpec::approved_defaults(),
         };
 

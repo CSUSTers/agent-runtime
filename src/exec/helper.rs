@@ -1,4 +1,8 @@
 use super::*;
+use crate::{
+    config::LandlockPolicy,
+    sandbox::{SeccompProfile, landlock, namespace},
+};
 use std::os::unix::process::CommandExt;
 
 #[cfg(test)]
@@ -12,9 +16,13 @@ trait ExecInitOps {
     fn cgroup_join(&mut self, spec: &ExecSpec) -> Result<(), ()>;
     fn capture_hard_nofile(&mut self) -> Result<libc::rlim_t, ()>;
     fn close_inherited_fds(&mut self, hard_nofile: libc::rlim_t) -> Result<(), ()>;
+    fn namespace_enter(&mut self) -> Result<(), ()>;
+    fn mount_root(&mut self, spec: &NamespaceSandboxSpec) -> Result<(), ()>;
     fn rlimit(&mut self, spec: &ExecSpec) -> Result<(), ()>;
     fn no_new_privs(&mut self) -> Result<(), ()>;
-    fn seccomp(&mut self) -> Result<(), ()>;
+    fn landlock(&mut self, policy: LandlockPolicy) -> Result<(), ()>;
+    fn seccomp(&mut self, profile: SeccompProfile) -> Result<(), ()>;
+    fn status_ready(&mut self) -> Result<(), ()>;
     fn target_exec(&mut self, spec: ExecSpec) -> Result<std::convert::Infallible, ()>;
 }
 
@@ -47,9 +55,23 @@ fn run_exec_init<O: ExecInitOps>(ops: &mut O) -> Result<std::convert::Infallible
         .map_err(|()| ExecInitStage::CloseInheritedFds)?;
     ops.close_inherited_fds(hard_nofile)
         .map_err(|()| ExecInitStage::CloseInheritedFds)?;
+    if let ExecSandboxSpec::Namespace(ns) = &spec.sandbox {
+        ops.namespace_enter()
+            .map_err(|()| ExecInitStage::NamespaceEnter)?;
+        ops.mount_root(ns).map_err(|()| ExecInitStage::MountRoot)?;
+    }
     ops.rlimit(&spec).map_err(|()| ExecInitStage::Rlimit)?;
     ops.no_new_privs().map_err(|()| ExecInitStage::NoNewPrivs)?;
-    ops.seccomp().map_err(|()| ExecInitStage::Seccomp)?;
+    let profile = match &spec.sandbox {
+        ExecSandboxSpec::Proot => SeccompProfile::ProotCompat,
+        ExecSandboxSpec::Namespace(ns) => {
+            ops.landlock(ns.landlock)
+                .map_err(|()| ExecInitStage::Landlock)?;
+            SeccompProfile::StrictNamespace
+        }
+    };
+    ops.seccomp(profile).map_err(|()| ExecInitStage::Seccomp)?;
+    ops.status_ready().map_err(|()| ExecInitStage::TargetExec)?;
     ops.target_exec(spec)
         .map_err(|()| ExecInitStage::TargetExec)
 }
@@ -92,6 +114,14 @@ impl ExecInitOps for RealExecInitOps {
             .map_err(|_| ())
     }
 
+    fn namespace_enter(&mut self) -> Result<(), ()> {
+        namespace::enter_namespaces_and_fork(&[EXEC_STATUS_FD, COMMAND_CONTROL_FD]).map_err(|_| ())
+    }
+
+    fn mount_root(&mut self, spec: &NamespaceSandboxSpec) -> Result<(), ()> {
+        namespace::setup_pivot_root(spec).map_err(|_| ())
+    }
+
     fn rlimit(&mut self, spec: &ExecSpec) -> Result<(), ()> {
         apply_rlimits(&spec.rlimits).map_err(|_| ())
     }
@@ -100,8 +130,22 @@ impl ExecInitOps for RealExecInitOps {
         sandbox::set_no_new_privs().map_err(|_| ())
     }
 
-    fn seccomp(&mut self) -> Result<(), ()> {
-        sandbox::apply_untrusted_seccomp().map_err(|_| ())
+    fn landlock(&mut self, policy: LandlockPolicy) -> Result<(), ()> {
+        landlock::apply_for_namespace(policy)
+            .map(|_| ())
+            .map_err(|_| ())
+    }
+
+    fn seccomp(&mut self, profile: SeccompProfile) -> Result<(), ()> {
+        match profile {
+            SeccompProfile::ProotCompat => sandbox::apply_untrusted_seccomp(),
+            SeccompProfile::StrictNamespace => sandbox::apply_untrusted_seccomp_with(profile),
+        }
+        .map_err(|_| ())
+    }
+
+    fn status_ready(&mut self) -> Result<(), ()> {
+        status::write_exec_status(EXEC_STATUS_FD, status::EXEC_STATUS_READY).map_err(|_| ())
     }
 
     fn target_exec(&mut self, spec: ExecSpec) -> Result<std::convert::Infallible, ()> {

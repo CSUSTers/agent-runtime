@@ -42,6 +42,7 @@ impl FaultExecInitOps {
 
     fn spec() -> ExecSpec {
         ExecSpec {
+            sandbox: ExecSandboxSpec::Proot,
             cgroup_procs: PathBuf::from("/test/cgroup.procs"),
             program: PathBuf::from("/test/target"),
             args: Vec::new(),
@@ -64,7 +65,22 @@ impl ExecInitOps for FaultExecInitOps {
 
     fn config_decode(&mut self, _payload: &[u8]) -> Result<ExecSpec, ()> {
         self.result(ExecInitStage::ConfigDecode)?;
-        Ok(Self::spec())
+        let mut spec = Self::spec();
+        if matches!(
+            self.failure,
+            ExecInitStage::NamespaceEnter | ExecInitStage::MountRoot | ExecInitStage::Landlock
+        ) {
+            spec.sandbox = ExecSandboxSpec::Namespace(NamespaceSandboxSpec {
+                workspace_root_host: "/test".into(),
+                namespace_storage_key: "workspace".into(),
+                command_id: "command".into(),
+                workspace_host: "/test/workspace".into(),
+                skills_host: None,
+                skills_dotenv_masks: vec![],
+                landlock: LandlockPolicy::Required,
+            });
+        }
+        Ok(spec)
     }
 
     fn config_close(&mut self) -> Result<(), ()> {
@@ -84,6 +100,14 @@ impl ExecInitOps for FaultExecInitOps {
         self.result(ExecInitStage::CloseInheritedFds)
     }
 
+    fn namespace_enter(&mut self) -> Result<(), ()> {
+        self.result(ExecInitStage::NamespaceEnter)
+    }
+
+    fn mount_root(&mut self, _: &NamespaceSandboxSpec) -> Result<(), ()> {
+        self.result(ExecInitStage::MountRoot)
+    }
+
     fn rlimit(&mut self, _spec: &ExecSpec) -> Result<(), ()> {
         self.result(ExecInitStage::Rlimit)
     }
@@ -92,8 +116,16 @@ impl ExecInitOps for FaultExecInitOps {
         self.result(ExecInitStage::NoNewPrivs)
     }
 
-    fn seccomp(&mut self) -> Result<(), ()> {
+    fn landlock(&mut self, _: LandlockPolicy) -> Result<(), ()> {
+        self.result(ExecInitStage::Landlock)
+    }
+
+    fn seccomp(&mut self, _: SeccompProfile) -> Result<(), ()> {
         self.result(ExecInitStage::Seccomp)
+    }
+
+    fn status_ready(&mut self) -> Result<(), ()> {
+        self.result(ExecInitStage::TargetExec)
     }
 
     fn target_exec(&mut self, _spec: ExecSpec) -> Result<std::convert::Infallible, ()> {
@@ -151,6 +183,14 @@ fn exec_initialization_captures_and_closes_fds_before_applying_rlimits() {
             Ok(())
         }
 
+        fn namespace_enter(&mut self) -> Result<(), ()> {
+            unreachable!()
+        }
+
+        fn mount_root(&mut self, _: &NamespaceSandboxSpec) -> Result<(), ()> {
+            unreachable!()
+        }
+
         fn rlimit(&mut self, _spec: &ExecSpec) -> Result<(), ()> {
             self.event("rlimit");
             Ok(())
@@ -161,8 +201,18 @@ fn exec_initialization_captures_and_closes_fds_before_applying_rlimits() {
             Ok(())
         }
 
-        fn seccomp(&mut self) -> Result<(), ()> {
+        fn landlock(&mut self, _: LandlockPolicy) -> Result<(), ()> {
+            unreachable!()
+        }
+
+        fn seccomp(&mut self, profile: SeccompProfile) -> Result<(), ()> {
+            assert!(matches!(profile, SeccompProfile::ProotCompat));
             self.event("seccomp");
+            Ok(())
+        }
+
+        fn status_ready(&mut self) -> Result<(), ()> {
+            self.event("status_ready");
             Ok(())
         }
 
@@ -191,6 +241,7 @@ fn exec_initialization_captures_and_closes_fds_before_applying_rlimits() {
             "rlimit",
             "no_new_privs",
             "seccomp",
+            "status_ready",
             "target_exec",
         ]
     );

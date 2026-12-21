@@ -5,7 +5,7 @@ use super::{
     lifecycle::CommandBindingPhase,
     registry::{BindingContext, BindingEntry},
 };
-use crate::exec::BashHealth;
+use crate::exec::{BashHealth, ExecSandboxSpec};
 #[cfg(target_os = "linux")]
 use crate::identity::namespace_storage_key;
 #[cfg(target_os = "linux")]
@@ -23,6 +23,7 @@ pub struct CommandBindingLease {
 }
 
 pub struct CommandLaunch {
+    pub(crate) sandbox: ExecSandboxSpec,
     pub environment: Vec<(String, String)>,
     pub lifecycle: CommandLifecycleLease,
     #[cfg(target_os = "linux")]
@@ -169,6 +170,7 @@ impl CommandBindingLease {
                 RuntimeFetchProxyError::new("command-control descriptor is unavailable")
             })?;
             Ok(CommandLaunch {
+                sandbox: ExecSandboxSpec::Proot,
                 environment,
                 lifecycle: self.lifecycle.clone(),
                 control_source,
@@ -177,6 +179,7 @@ impl CommandBindingLease {
         #[cfg(not(target_os = "linux"))]
         {
             Ok(CommandLaunch {
+                sandbox: ExecSandboxSpec::Proot,
                 environment,
                 lifecycle: self.lifecycle.clone(),
             })
@@ -195,6 +198,7 @@ impl CommandLaunch {
             let (runtime, control_source) = super::socket::command_control_socket_pair()?;
             drop(runtime);
             Ok(Self {
+                sandbox: ExecSandboxSpec::Proot,
                 environment,
                 lifecycle,
                 control_source,
@@ -203,6 +207,7 @@ impl CommandLaunch {
         #[cfg(not(target_os = "linux"))]
         {
             Ok(Self {
+                sandbox: ExecSandboxSpec::Proot,
                 environment,
                 lifecycle,
             })
@@ -215,6 +220,7 @@ impl CommandLaunch {
             let (runtime, control_source) = super::socket::command_control_socket_pair()?;
             drop(runtime);
             Ok(Self {
+                sandbox: ExecSandboxSpec::Proot,
                 environment,
                 lifecycle: CommandLifecycleLease::detached_for_tests(),
                 control_source,
@@ -223,6 +229,7 @@ impl CommandLaunch {
         #[cfg(not(target_os = "linux"))]
         {
             Ok(Self {
+                sandbox: ExecSandboxSpec::Proot,
                 environment,
                 lifecycle: CommandLifecycleLease::detached_for_tests(),
             })

@@ -30,6 +30,7 @@ pub(super) fn spawn_direct(
 ) -> Result<Child, SupervisorError> {
     validate_environment(&env).map_err(|error| SupervisorError::Spawn(error.to_string()))?;
     let spec = ExecSpec {
+        sandbox: ExecSandboxSpec::Proot,
         cgroup_procs: PathBuf::new(),
         program: target.program,
         args: target.args,
@@ -51,7 +52,7 @@ pub(super) fn spawn_direct(
     command.process_group(0);
     #[cfg(target_os = "linux")]
     {
-        let filters = sandbox::build_untrusted_seccomp()
+        let filters = sandbox::build_untrusted_seccomp(sandbox::SeccompProfile::ProotCompat)
             .map_err(|error| SupervisorError::Spawn(error.to_string()))?;
         unsafe {
             command.pre_exec(move || {
@@ -106,6 +107,7 @@ pub(super) async fn spawn_exec_helper_with_control_and_controls_async(
 #[cfg(target_os = "linux")]
 struct StartedExecHelper {
     child: Child,
+    startup_timeout: Duration,
     status_read: std::os::fd::OwnedFd,
     writer: std::thread::JoinHandle<io::Result<()>>,
 }
@@ -212,6 +214,10 @@ fn spawn_exec_helper_with_control_inner(
     drop(status_source);
     Ok(StartedExecHelper {
         child,
+        startup_timeout: match spec.sandbox {
+            ExecSandboxSpec::Proot => EXEC_STARTUP_TIMEOUT,
+            ExecSandboxSpec::Namespace(_) => EXEC_NAMESPACE_STARTUP_TIMEOUT,
+        },
         status_read,
         writer,
     })
@@ -237,11 +243,14 @@ fn finish_spawned_helper_blocking(
 ) -> Result<SpawnedExecHelper, ExecError> {
     match started.writer.join() {
         Ok(Ok(())) => {
-            let status =
-                ExecStartupStatusReader::from_descriptor(started.status_read).map_err(|_| {
-                    kill_wait_spawned_helper_blocking(&mut started.child);
-                    ExecError::new("initialize exec helper status reader")
-                })?;
+            let status = ExecStartupStatusReader::from_descriptor(
+                started.status_read,
+                started.startup_timeout,
+            )
+            .map_err(|_| {
+                kill_wait_spawned_helper_blocking(&mut started.child);
+                ExecError::new("initialize exec helper status reader")
+            })?;
             Ok(SpawnedExecHelper {
                 child: started.child,
                 status,
@@ -265,7 +274,10 @@ async fn finish_spawned_helper_async(
     let writer = started.writer;
     let joined = tokio::task::spawn_blocking(move || writer.join()).await;
     match joined {
-        Ok(Ok(Ok(()))) => match ExecStartupStatusReader::from_descriptor(started.status_read) {
+        Ok(Ok(Ok(()))) => match ExecStartupStatusReader::from_descriptor(
+            started.status_read,
+            started.startup_timeout,
+        ) {
             Ok(status) => Ok(SpawnedExecHelper {
                 child: started.child,
                 status,

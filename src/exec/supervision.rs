@@ -75,8 +75,15 @@ pub(super) async fn supervise_command(
     let mut cpu_poll = tokio::time::interval_at(started + CPU_POLL_INTERVAL, CPU_POLL_INTERVAL);
     cpu_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    let startup = startup_status.wait_for_startup(EXEC_STARTUP_TIMEOUT).await;
-    let end = if !matches!(startup, Ok(ExecStartupOutcome::TargetExecSucceeded)) {
+    let startup_timeout = startup_status.startup_timeout();
+    let startup = startup_status
+        .wait_for_startup(wall_timeout.min(startup_timeout))
+        .await;
+    let end = if wall_timeout < startup_timeout
+        && matches!(startup, Err(ExecStartupChannelError::Timeout))
+    {
+        CommandEnd::WallTimeout
+    } else if !matches!(startup, Ok(ExecStartupOutcome::TargetExecSucceeded)) {
         health.latch_enforcement_failure();
         CommandEnd::Enforcement
     } else {

@@ -396,6 +396,7 @@ async fn status_handler(
     if supervisor_dumpable {
         readiness_errors.push("runtime supervisor is dumpable".to_string());
     }
+    let sandbox = &state.bash_sandbox;
     Ok(Json(StatusResponse {
         runtime_env: true,
         bash_env_version: runtime_env::BASH_ENV_VERSION,
@@ -409,7 +410,13 @@ async fn status_handler(
             .as_ref()
             .map(|root| root.display().to_string())
             .unwrap_or_default(),
-        bash_sandbox: state.bash_sandbox.as_str().to_string(),
+        bash_sandbox: sandbox.effective.as_str().to_string(),
+        bash_sandbox_configured: sandbox.configured.as_str().to_string(),
+        bash_sandbox_landlock_policy: sandbox.landlock_policy.as_str().to_string(),
+        bash_sandbox_fallback_reason: sandbox.fallback_reason.clone(),
+        bash_sandbox_landlock_abi: sandbox.landlock_abi,
+        bash_sandbox_landlock_error: sandbox.landlock_error.clone(),
+        bash_sandbox_ptrace_blocked: sandbox.ptrace_blocked,
         bash_ready,
         fetch_enabled,
         fetch_ready,

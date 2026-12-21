@@ -57,7 +57,10 @@ mod supervisor;
 pub use health::BashHealth;
 #[cfg(target_os = "linux")]
 pub use helper::exec_from_config_fd;
-pub use model::{CommandOutput, ExecError, ExecSpec, ExecTarget, RlimitSpec, SupervisorError};
+pub use model::{
+    CommandOutput, DotenvMaskKind, DotenvMaskSpec, ExecError, ExecSandboxSpec, ExecSpec,
+    ExecTarget, NamespaceSandboxSpec, RlimitSpec, SupervisorError,
+};
 #[cfg(test)]
 use spawn::helper_argv;
 #[cfg(target_os = "linux")]
@@ -76,9 +79,10 @@ use status::read_exec_startup_for_test;
 #[cfg(target_os = "linux")]
 pub use status::write_exec_status_failure;
 pub use status::{
-    EXEC_STARTUP_TIMEOUT, EXEC_STATUS_RECORD_BYTES, ExecInitFailureStage, ExecInitStage,
-    ExecStartupChannelError, ExecStartupOutcome, ExecStatusError, ExecStatusOutcome,
-    ExecStatusRecord, await_exec_status, encode_exec_status_failure,
+    EXEC_NAMESPACE_STARTUP_TIMEOUT, EXEC_STARTUP_TIMEOUT, EXEC_STATUS_RECORD_BYTES,
+    ExecInitFailureStage, ExecInitStage, ExecStartupChannelError, ExecStartupOutcome,
+    ExecStatusError, ExecStatusOutcome, ExecStatusRecord, await_exec_status,
+    encode_exec_status_failure,
 };
 use status_reader::ExecStartupStatusReader;
 #[cfg(test)]

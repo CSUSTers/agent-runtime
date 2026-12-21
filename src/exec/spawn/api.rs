@@ -9,7 +9,9 @@ impl SpawnedExecHelper {
     pub async fn wait_for_startup(
         &mut self,
     ) -> Result<ExecStartupOutcome, ExecStartupChannelError> {
-        self.status.wait_for_startup(EXEC_STARTUP_TIMEOUT).await
+        self.status
+            .wait_for_startup(self.status.startup_timeout())
+            .await
     }
 
     pub async fn await_startup_status(

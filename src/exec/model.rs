@@ -26,7 +26,41 @@ impl Default for RlimitSpec {
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DotenvMaskKind {
+    File,
+    Directory,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DotenvMaskSpec {
+    pub relative_path: String,
+    pub kind: DotenvMaskKind,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NamespaceSandboxSpec {
+    pub workspace_root_host: PathBuf,
+    pub namespace_storage_key: String,
+    pub command_id: String,
+    pub workspace_host: PathBuf,
+    pub skills_host: Option<PathBuf>,
+    pub skills_dotenv_masks: Vec<DotenvMaskSpec>,
+    pub landlock: crate::config::LandlockPolicy,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExecSandboxSpec {
+    #[default]
+    Proot,
+    Namespace(NamespaceSandboxSpec),
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExecSpec {
+    #[serde(default)]
+    pub sandbox: ExecSandboxSpec,
     pub cgroup_procs: PathBuf,
     pub program: PathBuf,
     pub args: Vec<String>,

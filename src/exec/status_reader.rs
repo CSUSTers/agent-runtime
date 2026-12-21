@@ -1,15 +1,15 @@
-#[cfg(any(test, target_os = "linux", feature = "c7-test-support"))]
-use super::status::decode_payload;
+#[cfg(target_os = "linux")]
+use super::status::{EXEC_STATUS_READ_BYTES, decode_payload};
 use super::{ExecStartupChannelError, ExecStartupOutcome};
 #[cfg(any(test, feature = "c7-test-support"))]
 use std::pin::Pin;
 use std::time::Duration;
 #[cfg(any(test, feature = "c7-test-support"))]
-use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::io::AsyncRead;
 
 pub(super) enum ExecStartupStatusReader {
     #[cfg(target_os = "linux")]
-    Descriptor(tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>),
+    Descriptor(tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>, Duration),
     #[cfg(any(test, feature = "c7-test-support"))]
     Stream(Pin<Box<dyn AsyncRead + Send>>),
     #[cfg(all(not(test), not(target_os = "linux"), not(feature = "c7-test-support")))]
@@ -21,11 +21,21 @@ impl ExecStartupStatusReader {
     #[cfg(target_os = "linux")]
     pub(super) fn from_descriptor(
         descriptor: std::os::fd::OwnedFd,
+        timeout: Duration,
     ) -> Result<Self, std::io::Error> {
         // SAFETY: `descriptor` is an owned descriptor that remains open and unchanged
         // for the lifetime of the `AsyncFd`.
         let async_fd = unsafe { tokio::io::unix::AsyncFd::register(descriptor) }?;
-        Ok(Self::Descriptor(async_fd))
+        Ok(Self::Descriptor(async_fd, timeout))
+    }
+
+    pub(super) fn startup_timeout(&self) -> Duration {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Descriptor(_, timeout) => *timeout,
+            #[cfg(any(not(target_os = "linux"), test, feature = "c7-test-support"))]
+            _ => super::EXEC_STARTUP_TIMEOUT,
+        }
     }
 
     #[cfg(any(test, feature = "c7-test-support"))]
@@ -45,26 +55,9 @@ impl ExecStartupStatusReader {
     async fn read_to_eof(&mut self) -> Result<ExecStartupOutcome, ExecStartupChannelError> {
         match self {
             #[cfg(target_os = "linux")]
-            Self::Descriptor(descriptor) => read_descriptor_to_eof(descriptor).await,
+            Self::Descriptor(descriptor, _) => read_descriptor_to_eof(descriptor).await,
             #[cfg(any(test, feature = "c7-test-support"))]
-            Self::Stream(stream) => {
-                let mut payload = [0_u8; 5];
-                let mut length = 0_usize;
-                loop {
-                    if length == payload.len() {
-                        return Err(ExecStartupChannelError::Malformed);
-                    }
-                    let count = stream
-                        .read(&mut payload[length..])
-                        .await
-                        .map_err(ExecStartupChannelError::ReadFailed)?;
-                    if count == 0 {
-                        break;
-                    }
-                    length += count;
-                }
-                decode_payload(&payload[..length])
-            }
+            Self::Stream(stream) => super::status::read_async_to_eof(stream).await,
             #[cfg(all(not(test), not(target_os = "linux"), not(feature = "c7-test-support")))]
             Self::Unsupported => Err(ExecStartupChannelError::ReadFailed(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
@@ -80,7 +73,7 @@ async fn read_descriptor_to_eof(
 ) -> Result<ExecStartupOutcome, ExecStartupChannelError> {
     use std::os::fd::AsRawFd as _;
 
-    let mut payload = [0_u8; 5];
+    let mut payload = [0_u8; EXEC_STATUS_READ_BYTES];
     let mut length = 0_usize;
     loop {
         if length == payload.len() {

@@ -3,9 +3,13 @@ use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 pub const EXEC_STATUS_RECORD_BYTES: usize = 4;
 pub const EXEC_STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
+pub const EXEC_NAMESPACE_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const EXEC_STATUS_VERSION: u8 = 1;
 const EXEC_STATUS_FAILURE_KIND: u8 = 1;
-const EXEC_STATUS_READ_BYTES: usize = EXEC_STATUS_RECORD_BYTES + 1;
+const EXEC_STATUS_READY_KIND: u8 = 2;
+pub(super) const EXEC_STATUS_READY: [u8; EXEC_STATUS_RECORD_BYTES] =
+    [EXEC_STATUS_VERSION, EXEC_STATUS_READY_KIND, 0, 0];
+pub(super) const EXEC_STATUS_READ_BYTES: usize = EXEC_STATUS_RECORD_BYTES * 2 + 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -20,10 +24,13 @@ pub enum ExecInitStage {
     NoNewPrivs = 8,
     Seccomp = 9,
     TargetExec = 10,
+    NamespaceEnter = 11,
+    MountRoot = 12,
+    Landlock = 13,
 }
 
 impl ExecInitStage {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::StatusCloexec,
         Self::ConfigRead,
         Self::ConfigDecode,
@@ -34,6 +41,9 @@ impl ExecInitStage {
         Self::NoNewPrivs,
         Self::Seccomp,
         Self::TargetExec,
+        Self::NamespaceEnter,
+        Self::MountRoot,
+        Self::Landlock,
     ];
 
     fn from_wire(value: u8) -> Option<Self> {
@@ -77,6 +87,7 @@ pub enum ExecStartupOutcome {
 #[derive(Debug)]
 pub enum ExecStartupChannelError {
     Timeout,
+    PrematureExit,
     Malformed,
     ReadFailed(io::Error),
 }
@@ -85,6 +96,7 @@ impl fmt::Display for ExecStartupChannelError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Timeout => "exec helper status deadline exceeded",
+            Self::PrematureExit => "exec helper exited before target exec was ready",
             Self::Malformed => "exec helper status is malformed",
             Self::ReadFailed(_) => "exec helper status read failed",
         })
@@ -112,7 +124,9 @@ where
         .map_err(|_| ExecStartupChannelError::Timeout)?
 }
 
-async fn read_async_to_eof<R>(reader: &mut R) -> Result<ExecStartupOutcome, ExecStartupChannelError>
+pub(super) async fn read_async_to_eof<R>(
+    reader: &mut R,
+) -> Result<ExecStartupOutcome, ExecStartupChannelError>
 where
     R: AsyncRead + Unpin,
 {
@@ -137,18 +151,22 @@ where
 pub(super) fn decode_payload(
     payload: &[u8],
 ) -> Result<ExecStartupOutcome, ExecStartupChannelError> {
-    match payload {
-        [] => Ok(ExecStartupOutcome::TargetExecSucceeded),
-        bytes if bytes.len() == EXEC_STATUS_RECORD_BYTES => {
-            let record = ExecStatusRecord::decode(
-                bytes
-                    .try_into()
-                    .map_err(|_| ExecStartupChannelError::Malformed)?,
-            )?;
-            Ok(ExecStartupOutcome::HelperFailed(record))
-        }
-        _ => Err(ExecStartupChannelError::Malformed),
+    if payload.is_empty() {
+        return Err(ExecStartupChannelError::PrematureExit);
     }
+    let after_ready = payload.strip_prefix(&EXEC_STATUS_READY);
+    if after_ready == Some(&[]) {
+        return Ok(ExecStartupOutcome::TargetExecSucceeded);
+    }
+    let bytes = after_ready
+        .unwrap_or(payload)
+        .try_into()
+        .map_err(|_| ExecStartupChannelError::Malformed)?;
+    let record = ExecStatusRecord::decode(bytes)?;
+    if after_ready.is_some() && record.stage != ExecInitStage::TargetExec {
+        return Err(ExecStartupChannelError::Malformed);
+    }
+    Ok(ExecStartupOutcome::HelperFailed(record))
 }
 
 #[cfg(test)]
@@ -162,7 +180,14 @@ pub(super) async fn read_exec_startup_for_test(
 
 #[cfg(target_os = "linux")]
 pub fn write_exec_status_failure(fd: std::os::fd::RawFd, stage: ExecInitStage) -> io::Result<()> {
-    let payload = ExecStatusRecord { stage }.encode();
+    write_exec_status(fd, encode_exec_status_failure(stage))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn write_exec_status(
+    fd: std::os::fd::RawFd,
+    payload: [u8; EXEC_STATUS_RECORD_BYTES],
+) -> io::Result<()> {
     loop {
         let written = unsafe { libc::write(fd, payload.as_ptr().cast(), payload.len()) };
         if written < 0 {

@@ -60,7 +60,10 @@ fn test_state() -> AppState {
         max_output_chars: 128,
         command_timeout: Duration::from_secs(5),
         trace_sink: JsonlTraceSink::new(tempdir().unwrap().keep().join("trace.jsonl")),
-        bash_sandbox: BashSandboxMode::None,
+        bash_sandbox: ResolvedSandbox {
+            effective: BashSandboxMode::None,
+            ..Default::default()
+        },
         command_supervisor: Some(command_supervisor),
         bash_health,
         fetch_proxy,
@@ -596,9 +599,72 @@ async fn skills_snapshot_rejects_query_refresh_and_filter_parameters() {
     }
 }
 
+#[test]
+fn sandbox_resolution_respects_explicit_backends_and_required_landlock() {
+    use ConfiguredSandboxMode::{Auto, Namespace, Proot};
+    use LandlockPolicy::{Off, Required};
+
+    let probe = |namespace_ok: bool, landlock_ok: bool, proot_ok: bool| SandboxProbeResult {
+        namespace_ok,
+        namespace_error: (!namespace_ok).then(|| "namespace denied".into()),
+        landlock_ok,
+        landlock_abi: 6,
+        landlock_error: (!landlock_ok).then(|| "Landlock denied".into()),
+        proot_ok,
+        proot_error: (!proot_ok).then(|| "proot missing".into()),
+    };
+    for configured in [Auto, Namespace] {
+        for policy in [LandlockPolicy::Auto, Required, Off] {
+            let sandbox = resolve_sandbox(configured, policy, probe(true, true, true)).unwrap();
+            assert_eq!(sandbox.effective, BashSandboxMode::Namespace);
+            assert!(sandbox.ptrace_blocked);
+            assert_eq!(sandbox.landlock_abi, if policy == Off { 0 } else { 6 });
+            assert!(sandbox.fallback_reason.is_none());
+            assert!(sandbox.landlock_error.is_none());
+        }
+        let sandbox =
+            resolve_sandbox(configured, LandlockPolicy::Auto, probe(true, false, true)).unwrap();
+        assert_eq!(sandbox.landlock_abi, 0);
+        assert_eq!(sandbox.landlock_error.as_deref(), Some("Landlock denied"));
+        assert_eq!(
+            resolve_sandbox(configured, Required, probe(true, false, true)).unwrap_err(),
+            "Landlock denied"
+        );
+        assert!(resolve_sandbox(configured, Required, probe(false, true, true)).is_err());
+    }
+    for policy in [LandlockPolicy::Auto, Off] {
+        assert!(resolve_sandbox(Namespace, policy, probe(false, false, true)).is_err());
+        assert!(resolve_sandbox(Auto, policy, probe(false, false, false)).is_err());
+        assert!(resolve_sandbox(Proot, policy, probe(true, true, false)).is_err());
+        for configured in [Auto, Proot] {
+            let sandbox =
+                resolve_sandbox(configured, policy, probe(configured == Proot, true, true))
+                    .unwrap();
+            assert_eq!(sandbox.effective, BashSandboxMode::Proot);
+            assert!(!sandbox.ptrace_blocked);
+            assert_eq!(sandbox.landlock_abi, 0);
+            assert_eq!(
+                sandbox.fallback_reason.as_deref(),
+                (configured == Auto).then_some("namespace denied")
+            );
+        }
+    }
+    assert!(resolve_sandbox(Proot, Required, probe(true, true, true)).is_err());
+}
+
 #[tokio::test]
 async fn status_reports_independent_bash_and_fetch_readiness_without_secrets() {
     let mut state = test_state();
+    state.bash_sandbox = resolve_sandbox(
+        ConfiguredSandboxMode::Auto,
+        LandlockPolicy::Off,
+        SandboxProbeResult {
+            namespace_error: Some("namespace denied".into()),
+            proot_ok: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     state.require_fetch_for_readiness = true;
     fs::write(state.fetch_proxy.socket_path().unwrap(), b"not a broker")
         .await
@@ -610,6 +676,13 @@ async fn status_reports_independent_bash_and_fetch_readiness_without_secrets() {
 
     assert_eq!(status["ok"], false);
     assert_eq!(status["bash_ready"], true);
+    assert_eq!(status["bash_sandbox"], "proot");
+    assert_eq!(status["bash_sandbox_configured"], "auto");
+    assert_eq!(status["bash_sandbox_landlock_policy"], "off");
+    assert_eq!(status["bash_sandbox_fallback_reason"], "namespace denied");
+    assert_eq!(status["bash_sandbox_landlock_abi"], 0);
+    assert!(status.get("bash_sandbox_landlock_error").is_none());
+    assert_eq!(status["bash_sandbox_ptrace_blocked"], false);
     assert_eq!(status["fetch_enabled"], true);
     assert_eq!(status["fetch_ready"], false);
     assert_eq!(status["policy_version"], "policy-v1");
@@ -1827,9 +1900,53 @@ async fn runtime_writes_trace_jsonl() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn namespace_target_uses_virtual_cwd_and_rejects_unmaskable_skills() {
+    let mut state = test_state();
+    state.bash_sandbox.effective = BashSandboxMode::Namespace;
+    let identity = valid_identity(&common("namespace", "run"));
+    let skills = state.skills_root.as_ref().unwrap();
+    let deep = skills.join("sub/".repeat(16));
+    fs::create_dir_all(&deep).await.unwrap();
+    fs::write(deep.join(".env"), b"hidden").await.unwrap();
+    let target = || shell_exec_target(&state, &identity, "command", "pwd", skills, "/skills/sub");
+    let (shell, sandbox, cleanup) = target().await.unwrap();
+    assert_eq!(shell.program, Path::new("/bin/bash"));
+    assert_eq!(shell.args, ["-lc", "pwd"]);
+    assert_eq!(shell.cwd, Path::new("/skills/sub"));
+    let exec::ExecSandboxSpec::Namespace(ns) = sandbox else {
+        panic!("expected namespace")
+    };
+    assert_eq!(
+        ns.skills_dotenv_masks[0].relative_path,
+        format!("{}.env", "sub/".repeat(16))
+    );
+    let jail = cleanup.unwrap();
+    exec::cleanup_directory(Some(&jail)).await.unwrap();
+    std::os::unix::fs::symlink(deep.join(".env"), skills.join("link")).unwrap();
+    assert!(target().await.is_err());
+    fs::remove_file(skills.join("link")).await.unwrap();
+    fs::create_dir(deep.join("extra")).await.unwrap();
+    assert!(target().await.is_err());
+    fs::remove_dir(deep.join("extra")).await.unwrap();
+    let long = skills.join(format!("{}/", "x".repeat(210)).repeat(5));
+    fs::create_dir_all(&long).await.unwrap();
+    fs::write(long.join(".env"), b"hidden").await.unwrap();
+    assert!(target().await.is_err());
+    fs::remove_file(long.join(".env")).await.unwrap();
+    for index in 0..256 {
+        let dir = skills.join(index.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(".env"), b"hidden").unwrap();
+    }
+    assert!(target().await.is_err());
+    assert!(!jail.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn proot_target_does_not_bind_the_private_fetch_socket() {
     let mut state = test_state();
-    state.bash_sandbox = BashSandboxMode::Proot;
+    state.bash_sandbox.effective = BashSandboxMode::Proot;
     let socket = state.fetch_proxy.socket_path().unwrap().to_path_buf();
     let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let common = CommonRequest {
@@ -1841,7 +1958,7 @@ async fn proot_target_does_not_bind_the_private_fetch_socket() {
     fs::create_dir_all(&cwd).await.unwrap();
 
     let identity = valid_identity(&common);
-    let (target, cleanup) = shell_exec_target(
+    let (target, _, cleanup) = shell_exec_target(
         &state,
         &identity,
         "socket-bind-command",
@@ -1912,6 +2029,40 @@ async fn spawned_shell_receives_approved_environment_without_host_secrets() {
     assert_eq!(environment["AGENT_FETCH_CONTROL_FD"], "4");
     assert!(!environment.contains_key("AGENT_FETCH_TOKEN"));
     assert!(!environment.contains_key("AGENT_FETCH_SOCKET"));
+}
+
+#[tokio::test]
+async fn unavailable_sandbox_disables_bash_and_reports_reason() {
+    let mut state = test_state();
+    state.bash_sandbox = ResolvedSandbox {
+        configured: ConfiguredSandboxMode::Namespace,
+        ..Default::default()
+    };
+    state.command_supervisor = None;
+    state.bash_health = BashHealth::unavailable("namespace denied");
+    let app = app(state);
+    let response = app
+        .clone()
+        .oneshot(get_request("/v1/status"))
+        .await
+        .unwrap();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status["bash_ready"], false);
+    assert_eq!(status["bash_sandbox"], "unavailable");
+    assert_eq!(status["bash_sandbox_configured"], "namespace");
+    assert!(status.get("bash_sandbox_fallback_reason").is_none());
+    assert_eq!(status["readiness_error"], "namespace denied");
+    let response = app
+        .oneshot(request_with_json(
+            "/v1/bash",
+            json!({
+                "namespace":"sandbox", "run_id":"unavailable", "command":"true"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]
@@ -2179,7 +2330,7 @@ async fn proot_bash_only_sees_current_namespace_workspace_when_available() {
         return;
     }
     let mut state = test_state();
-    state.bash_sandbox = BashSandboxMode::Proot;
+    state.bash_sandbox.effective = BashSandboxMode::Proot;
     let other = test_workspace(&state, "bot:tg:-2");
     fs::create_dir_all(&other).await.unwrap();
     fs::write(other.join("secret.txt"), b"secret")
@@ -2214,7 +2365,7 @@ async fn proot_bash_timeout_cleans_jail() {
         return;
     }
     let mut state = test_state();
-    state.bash_sandbox = BashSandboxMode::Proot;
+    state.bash_sandbox.effective = BashSandboxMode::Proot;
     let jail_parent = state
         .workspace_root
         .join(".runtime-jails")
@@ -2481,12 +2632,10 @@ async fn skills_dotenv_is_blocked_in_read_grep_and_masked_in_proot_without_creat
 
     #[cfg(unix)]
     {
-        fs::create_dir_all(skills.join("linked")).await.unwrap();
-        std::os::unix::fs::symlink(skills.join("alpha/.env"), skills.join("linked/.env")).unwrap();
-        state.bash_sandbox = BashSandboxMode::Proot;
+        state.bash_sandbox.effective = BashSandboxMode::Proot;
         let common = common("skills-proot-ns", "run");
         let identity = valid_identity(&common);
-        let (target, cleanup) = shell_exec_target(
+        let (target, _, cleanup) = shell_exec_target(
             &state,
             &identity,
             "mask-check",
@@ -2499,7 +2648,6 @@ async fn skills_dotenv_is_blocked_in_read_grep_and_masked_in_proot_without_creat
         for expected in [
             "/dev/null:/skills/alpha/.env",
             "/dev/null:/skills/alpha/nested/.env",
-            "/dev/null:/skills/linked/.env",
         ] {
             assert!(
                 target.args.contains(&expected.to_string()),
@@ -2508,6 +2656,19 @@ async fn skills_dotenv_is_blocked_in_read_grep_and_masked_in_proot_without_creat
             );
         }
         fs::remove_dir_all(cleanup.unwrap()).await.unwrap();
+        std::os::unix::fs::symlink(skills.join("alpha/.env"), skills.join("linked")).unwrap();
+        assert!(
+            shell_exec_target(
+                &state,
+                &identity,
+                "mask-check",
+                "true",
+                &ns_workspace,
+                "/workspace"
+            )
+            .await
+            .is_err()
+        );
     }
 }
 

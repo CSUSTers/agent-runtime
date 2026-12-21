@@ -1,5 +1,87 @@
-use super::ConfigError;
-use std::{path::PathBuf, time::Duration};
+use super::{ConfigError, ConfiguredSandboxMode, LandlockPolicy};
+use serde::Deserialize;
+use std::{fs, io::Read, path::PathBuf, time::Duration};
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeFileConfig {
+    bash_sandbox: Option<String>,
+    bash_landlock: Option<String>,
+}
+
+fn read_runtime_file(path: PathBuf) -> Result<RuntimeFileConfig, ConfigError> {
+    const MAX_BYTES: usize = 64 * 1024;
+    let unreadable = |_| ConfigError::new("AGENT_RUNTIME_CONFIG_FILE cannot be read");
+    if !path.is_absolute() {
+        return Err(ConfigError::new(
+            "AGENT_RUNTIME_CONFIG_FILE must be an absolute path",
+        ));
+    }
+    let file = fs::File::open(path).map_err(unreadable)?;
+    if !file.metadata().map_err(unreadable)?.is_file() {
+        return Err(ConfigError::new(
+            "AGENT_RUNTIME_CONFIG_FILE must be a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
+    if bytes.len() > MAX_BYTES {
+        return Err(ConfigError::new("AGENT_RUNTIME_CONFIG_FILE exceeds 64 KiB"));
+    }
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(ConfigError::new(
+            "AGENT_RUNTIME_CONFIG_FILE must contain a JSON object",
+        ));
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| ConfigError::new("AGENT_RUNTIME_CONFIG_FILE contains invalid configuration"))
+}
+
+pub(super) fn sandbox_config(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<(ConfiguredSandboxMode, LandlockPolicy), ConfigError> {
+    let file = optional_supplied_path(get, "AGENT_RUNTIME_CONFIG_FILE")?
+        .map(read_runtime_file)
+        .transpose()?
+        .unwrap_or_default();
+    let mut mode = ConfiguredSandboxMode::Auto;
+    let mut policy = LandlockPolicy::Auto;
+    for value in file
+        .bash_sandbox
+        .into_iter()
+        .chain(get("AGENT_RUNTIME_BASH_SANDBOX"))
+    {
+        mode = match value.trim() {
+            "auto" => ConfiguredSandboxMode::Auto,
+            "namespace" => ConfiguredSandboxMode::Namespace,
+            "proot" => ConfiguredSandboxMode::Proot,
+            _ => {
+                return Err(ConfigError::new(
+                    "AGENT_RUNTIME_BASH_SANDBOX must be auto, namespace or proot",
+                ));
+            }
+        };
+    }
+    for value in file
+        .bash_landlock
+        .into_iter()
+        .chain(get("AGENT_RUNTIME_BASH_LANDLOCK"))
+    {
+        policy = match value.trim() {
+            "auto" => LandlockPolicy::Auto,
+            "required" => LandlockPolicy::Required,
+            "off" => LandlockPolicy::Off,
+            _ => {
+                return Err(ConfigError::new(
+                    "AGENT_RUNTIME_BASH_LANDLOCK must be auto, required or off",
+                ));
+            }
+        };
+    }
+    Ok((mode, policy))
+}
 
 pub(crate) fn required_string(
     get: &impl Fn(&str) -> Option<String>,
