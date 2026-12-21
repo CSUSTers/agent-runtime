@@ -158,6 +158,76 @@ fn grep_output_limit_returns_one_marker_without_retaining_extra_text() {
     assert_eq!(output.text.matches(TRUNCATION_MARKER).count(), 1);
 }
 
+#[test]
+fn grep_marks_overlong_lines_truncated_and_scans_following_lines() {
+    let mut budget = ScanBudget::new(ScanLimits::grep(), Arc::new(AtomicBool::new(false)));
+    let pattern = Regex::new("needle|following").unwrap();
+    let mut source = b"needle".to_vec();
+    source.extend(vec![b'x'; GREP_MAX_LINE_BYTES]);
+    source.extend_from_slice(b"\nfollowing\n");
+    let mut reader = Cursor::new(source);
+    let mut output = String::new();
+
+    let truncated = grep_reader_bounded(
+        &mut reader,
+        "/workspace/file",
+        &pattern,
+        &mut budget,
+        &mut output,
+        128 * 1024,
+    )
+    .unwrap();
+
+    assert!(truncated);
+    assert!(output.contains("/workspace/file:1:needle"));
+    assert!(output.contains("/workspace/file:2:following"));
+}
+
+#[test]
+fn grep_matches_final_line_without_newline_after_earlier_overflow() {
+    let mut budget = ScanBudget::new(ScanLimits::grep(), Arc::new(AtomicBool::new(false)));
+    let pattern = Regex::new("tail").unwrap();
+    let mut source = vec![b'x'; GREP_MAX_LINE_BYTES + 16];
+    source.extend_from_slice(b"\ntail");
+    let mut reader = Cursor::new(source);
+    let mut output = String::new();
+
+    let truncated = grep_reader_bounded(
+        &mut reader,
+        "/workspace/file",
+        &pattern,
+        &mut budget,
+        &mut output,
+        128 * 1024,
+    )
+    .unwrap();
+
+    assert!(truncated);
+    assert_eq!(output, "/workspace/file:2:tail\n");
+}
+
+#[test]
+fn grep_matches_overlong_final_line_without_newline() {
+    let mut budget = ScanBudget::new(ScanLimits::grep(), Arc::new(AtomicBool::new(false)));
+    let pattern = Regex::new("head").unwrap();
+    let mut source = b"head".to_vec();
+    source.extend(vec![b'x'; GREP_MAX_LINE_BYTES]);
+    let mut reader = Cursor::new(source);
+    let mut output = String::new();
+
+    let truncated = grep_reader_bounded(
+        &mut reader,
+        "/workspace/file",
+        &pattern,
+        &mut budget,
+        &mut output,
+        128 * 1024,
+    )
+    .unwrap();
+
+    assert!(truncated);
+    assert!(output.starts_with("/workspace/file:1:head"));
+}
 #[tokio::test]
 async fn dropping_cancellable_worker_notifies_the_blocking_closure() {
     let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);

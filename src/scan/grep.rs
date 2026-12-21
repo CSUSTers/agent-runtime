@@ -123,6 +123,7 @@ pub fn grep_reader_bounded<R: Read>(
     let mut buffer = [0_u8; READ_CHUNK_BYTES];
     let mut line = Vec::new();
     let mut line_overflow = false;
+    let mut saw_line_overflow = false;
     let mut line_number = 1_usize;
 
     loop {
@@ -134,6 +135,7 @@ pub fn grep_reader_bounded<R: Read>(
         }
         for byte in &buffer[..read] {
             if *byte == b'\n' {
+                saw_line_overflow |= line_overflow;
                 if grep_line(
                     display_path,
                     line_number,
@@ -156,7 +158,7 @@ pub fn grep_reader_bounded<R: Read>(
         }
     }
 
-    Ok(!line.is_empty()
+    let last_line_truncated = !line.is_empty()
         && grep_line(
             display_path,
             line_number,
@@ -165,7 +167,8 @@ pub fn grep_reader_bounded<R: Read>(
             pattern,
             output,
             output_limit,
-        ))
+        );
+    Ok(saw_line_overflow || line_overflow || last_line_truncated)
 }
 
 fn grep_line(

@@ -846,6 +846,7 @@ pub(crate) async fn write_file(
         content,
         "write failed",
         true,
+        reservation,
         use_lease,
         #[cfg(test)]
         state.namespace_use_test_hooks.clone(),
@@ -853,7 +854,6 @@ pub(crate) async fn write_file(
         crate::namespace_gate::Operation::Write,
     )
     .await?;
-    reservation.commit();
     Ok(TextResponse {
         ok: true,
         bytes,
@@ -937,6 +937,7 @@ pub(crate) async fn edit_file(
         edited_bytes,
         "write edited file failed",
         false,
+        reservation,
         use_lease,
         #[cfg(test)]
         state.namespace_use_test_hooks.clone(),
@@ -944,7 +945,6 @@ pub(crate) async fn edit_file(
         crate::namespace_gate::Operation::Edit,
     )
     .await?;
-    reservation.commit();
     Ok(TextResponse {
         ok: true,
         bytes,
@@ -1254,6 +1254,7 @@ async fn write_workspace_file_nofollow(
     content: Vec<u8>,
     error_prefix: &'static str,
     create_parents: bool,
+    reservation: Reservation,
     use_lease: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
     #[cfg(test)] test_hooks: crate::namespace_gate::NamespaceUseTestHooks,
     #[cfg(test)] operation: crate::namespace_gate::Operation,
@@ -1301,6 +1302,7 @@ async fn write_workspace_file_nofollow(
                 .map_err(|error| {
                     RuntimeError::internal(format!("{error_prefix}: atomic rename failed: {error}"))
                 })?;
+            reservation.commit();
             sync_cap_directory(&parent).map_err(|error| {
                 RuntimeError::internal(format!("{error_prefix}: sync directory failed: {error}"))
             })?;

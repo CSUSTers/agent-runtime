@@ -26,6 +26,7 @@ struct BudgetState {
     pending_growth: u64,
     pending_temp_bytes: u64,
     destinations: BTreeSet<PathBuf>,
+    generation: u64,
 }
 
 pub struct ReplaceReservation {
@@ -103,17 +104,6 @@ impl WorkspaceBudget {
         path: impl AsRef<Path>,
     ) -> Result<ReplaceReservation, WorkspaceBudgetError> {
         let destination = self.checked_path(path.as_ref())?;
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect))?;
-        if state.destinations.contains(&destination) {
-            return Err(WorkspaceBudgetError::new(
-                WorkspaceBudgetErrorKind::DestinationBusy,
-            ));
-        }
-        let old_len = existing_file_len(&destination)?;
         let target_namespace = destination
             .strip_prefix(&self.inner.root)
             .ok()
@@ -122,22 +112,61 @@ impl WorkspaceBudget {
                 Component::Normal(name) => Some(self.inner.root.join(name)),
                 _ => None,
             });
-        if state.destinations.is_empty() {
-            state.baseline_bytes = Some(workspace_size(
-                &self.inner.root,
-                target_namespace.as_deref(),
-            )?);
+        loop {
+            let (generation, needs_baseline) = {
+                let state =
+                    self.inner.state.lock().map_err(|_| {
+                        WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect)
+                    })?;
+                if state.destinations.contains(&destination) {
+                    return Err(WorkspaceBudgetError::new(
+                        WorkspaceBudgetErrorKind::DestinationBusy,
+                    ));
+                }
+                (state.generation, state.baseline_bytes.is_none())
+            };
+            let old_len = existing_file_len(&destination)?;
+            let baseline = if needs_baseline {
+                Some(workspace_size(
+                    &self.inner.root,
+                    target_namespace.as_deref(),
+                )?)
+            } else {
+                None
+            };
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .map_err(|_| WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect))?;
+            if state.destinations.contains(&destination) {
+                return Err(WorkspaceBudgetError::new(
+                    WorkspaceBudgetErrorKind::DestinationBusy,
+                ));
+            }
+            if state.generation != generation {
+                continue;
+            }
+            if state.baseline_bytes.is_none() {
+                if let Some(baseline) = baseline
+                    && state.destinations.is_empty()
+                {
+                    state.baseline_bytes = Some(baseline);
+                } else {
+                    continue;
+                }
+            }
+            state.destinations.insert(destination.clone());
+            return Ok(ReplaceReservation {
+                inner: Arc::clone(&self.inner),
+                destination,
+                old_len,
+                new_len: old_len,
+                growth: 0,
+                reserved_temp: 0,
+                active: true,
+            });
         }
-        state.destinations.insert(destination.clone());
-        Ok(ReplaceReservation {
-            inner: Arc::clone(&self.inner),
-            destination,
-            old_len,
-            new_len: old_len,
-            growth: 0,
-            reserved_temp: 0,
-            active: true,
-        })
     }
 
     pub fn reserve_replace(
@@ -215,6 +244,13 @@ impl ReplaceReservation {
             self.new_len = new_len;
             return Ok(());
         }
+        let available = if additional_temp > 0 {
+            let available = (self.inner.capacity_probe)(&self.inner.root)
+                .map_err(|_| WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect))?;
+            Some(available)
+        } else {
+            None
+        };
         let mut state = self
             .inner
             .state
@@ -243,14 +279,12 @@ impl ReplaceReservation {
             .ok_or_else(|| {
                 WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::FilesystemCapacity)
             })?;
-        if additional_temp > 0 {
-            let available = (self.inner.capacity_probe)(&self.inner.root)
-                .map_err(|_| WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect))?;
-            if next_pending_temp > available {
-                return Err(WorkspaceBudgetError::new(
-                    WorkspaceBudgetErrorKind::FilesystemCapacity,
-                ));
-            }
+        if let Some(available) = available
+            && next_pending_temp > available
+        {
+            return Err(WorkspaceBudgetError::new(
+                WorkspaceBudgetErrorKind::FilesystemCapacity,
+            ));
         }
         state.pending_growth = next_pending_growth;
         state.pending_temp_bytes = next_pending_temp;
@@ -281,6 +315,9 @@ impl ReplaceReservation {
             state.pending_growth = state.pending_growth.saturating_sub(self.growth);
             state.pending_temp_bytes = state.pending_temp_bytes.saturating_sub(self.reserved_temp);
             state.destinations.remove(&self.destination);
+            if committed || state.destinations.is_empty() {
+                state.generation = state.generation.saturating_add(1);
+            }
             if state.destinations.is_empty() {
                 state.baseline_bytes = None;
             }
@@ -426,5 +463,50 @@ fn existing_file_len(path: &Path) -> Result<u64, WorkspaceBudgetError> {
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
         Err(_) => Err(WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::Barrier, thread};
+    use tempfile::tempdir;
+
+    #[test]
+    fn concurrent_reservations_share_one_baseline_without_overcommit() {
+        let root = tempdir().unwrap();
+        let budget = WorkspaceBudget::new(root.path(), 10).unwrap();
+        let barrier = Arc::new(Barrier::new(3));
+        let first_budget = budget.clone();
+        let first_barrier = Arc::clone(&barrier);
+        let first = thread::spawn(move || {
+            first_barrier.wait();
+            first_budget.reserve_replace("first", 7)
+        });
+        let second_budget = budget.clone();
+        let second_barrier = Arc::clone(&barrier);
+        let second = thread::spawn(move || {
+            second_barrier.wait();
+            second_budget.reserve_replace("second", 4)
+        });
+        barrier.wait();
+
+        let first = first.join().unwrap();
+        let second = second.join().unwrap();
+        assert_ne!(first.is_ok(), second.is_ok());
+        drop(first);
+        drop(second);
+    }
+
+    #[test]
+    fn generation_restarts_baseline_after_committed_replacement() {
+        let root = tempdir().unwrap();
+        let budget = WorkspaceBudget::new(root.path(), 10).unwrap();
+        let first = budget.reserve_replace("first", 6).unwrap();
+        fs::write(root.path().join("first"), b"123456").unwrap();
+        first.commit();
+
+        let mut second = budget.begin_replace("second").unwrap();
+        assert!(second.reserve_total(5).is_err());
     }
 }
