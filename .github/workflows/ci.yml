@@ -39,6 +39,11 @@ jobs:
       - name: Clippy (c7 test support)
         run: cargo clippy --locked --all-targets --features c7-test-support -- -D warnings
 
+      - name: Allow unprivileged user namespaces
+        # Ubuntu 24.04+ AppArmor lets unshare(CLONE_NEWUSER) succeed but denies the
+        # setgroups/uid_map writes the namespace sandbox relies on.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Test
         run: |
           sudo install -d -o "$USER" /workspace
