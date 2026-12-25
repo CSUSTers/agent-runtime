@@ -50,10 +50,10 @@ fn unavailable_control_source() -> Result<std::os::fd::OwnedFd, ExecError> {
         )
     } != 0
     {
-        return Err(ExecError::new(format!(
-            "create unavailable command-control socket: {}",
-            io::Error::last_os_error()
-        )));
+        return Err(ExecError::io(
+            "create unavailable command-control socket",
+            io::Error::last_os_error(),
+        ));
     }
     let runtime = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
     let command = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };

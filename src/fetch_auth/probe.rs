@@ -3,11 +3,11 @@ use super::{
     types::{AuthError, AuthErrorKind},
 };
 use crate::fetch_protocol::{FetchProbe, FetchReady};
-use std::fmt;
 
 const PROBE_DOMAIN: &[u8] = b"agent-fetch-probe-v1\0";
 const READY_DOMAIN: &[u8] = b"agent-fetch-ready-v1\0";
 
+#[derive(Debug)]
 pub struct ProbeAuthenticator {
     signing_key: SigningKey,
 }
@@ -90,11 +90,5 @@ impl ProbeAuthenticator {
         message.extend_from_slice(policy);
         message.extend_from_slice(nonce);
         self.signing_key.sign(&message)
-    }
-}
-
-impl fmt::Debug for ProbeAuthenticator {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("ProbeAuthenticator([REDACTED])")
     }
 }

@@ -211,11 +211,6 @@ fn server_error(error: FetchProtocolErrorFrame) -> FetchError {
     )
 }
 
-#[cfg(feature = "c7-test-support")]
-pub(in crate::fetch_cli) fn c7_server_error(error: FetchProtocolErrorFrame) -> FetchError {
-    server_error(error)
-}
-
 fn protocol(error: ProtocolError) -> FetchError {
     network(format!("fetch protocol failed: {error}"))
 }
@@ -233,4 +228,28 @@ fn output_io(error: io::Error) -> FetchError {
         FetchErrorKind::OutputIo,
         format!("output I/O failed: {error}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_error_codes_map_to_documented_exit_codes() {
+        for (code, exit) in [
+            (ErrorCode::Policy, 65),
+            (ErrorCode::Internal, 70),
+            (ErrorCode::Timeout, 28),
+            (ErrorCode::Auth, 69),
+            (ErrorCode::Network, 69),
+            (ErrorCode::Protocol, 69),
+        ] {
+            let error = server_error(FetchProtocolErrorFrame {
+                protocol_version: FETCH_PROTOCOL_VERSION,
+                code,
+                message: "rejected".to_string(),
+            });
+            assert_eq!(error.exit_code() as i32, exit, "{code:?}");
+        }
+    }
 }

@@ -1,10 +1,9 @@
 use super::{
-    CommandSupervisor, ExecSpec, ExecTarget, RlimitSpec, SupervisorError, helper_argv,
-    serialize_exec_spec, validate_environment,
+    CommandSupervisor, ExecSpec, ExecTarget, RlimitSpec, SupervisorError, Termination,
+    serialize_exec_spec, supervisor::DirectExecStatus, validate_environment,
 };
 #[cfg(not(target_os = "linux"))]
 use crate::cgroup::{CgroupConfig, CommandLimits};
-use crate::runtime_fetch_proxy::{CommandLaunch, CommandLifecycleLease, RuntimeFetchProxy};
 use std::{path::PathBuf, time::Duration};
 
 fn shell_target(command: &str) -> ExecTarget {
@@ -29,22 +28,6 @@ fn sleep_command() -> &'static str {
     } else {
         "sleep 2"
     }
-}
-
-#[test]
-fn approved_rlimits_are_exact() {
-    let limits = RlimitSpec::approved_defaults();
-    assert_eq!(limits.nproc, 480);
-    assert_eq!(limits.nofile, 256);
-    assert_eq!(limits.fsize_bytes, 64 * 1024 * 1024);
-    assert_eq!(limits.core_bytes, 0);
-}
-
-#[test]
-fn helper_argv_contains_only_the_bounded_config_descriptor() {
-    let args = helper_argv();
-    assert_eq!(args, ["--config-fd", "3"]);
-    assert!(!args.iter().any(|arg| arg.contains("secret")));
 }
 
 #[test]
@@ -96,10 +79,10 @@ fn complete_exec_spec_budget_accepts_exact_limit_and_rejects_next_byte() {
     let mut spec = budget_spec();
     let base = serde_json::to_vec(&spec).unwrap().len();
     spec.args[1] = "x".repeat(super::MAX_EXEC_SPEC_BYTES - base);
-    assert_eq!(serialize_exec_spec(&spec).unwrap().len(), 32_768);
+    assert_eq!(serialize_exec_spec(&spec).unwrap().len(), 524_288);
     spec.args[1].push('x');
     let error = serialize_exec_spec(&spec).unwrap_err();
-    assert_eq!(error.to_string(), "runtime_env_exec_spec_limit");
+    assert!(error.to_string().contains("524288 bytes"), "{error}");
     assert!(!error.to_string().contains("fixture-private"));
 }
 
@@ -128,7 +111,7 @@ async fn direct_spawn_rejects_oversized_command_with_small_environment() {
         Ok(_) => panic!("oversized command unexpectedly spawned"),
         Err(error) => error,
     };
-    assert_eq!(error.to_string(), "runtime_env_exec_spec_limit");
+    assert!(error.to_string().contains("524288 bytes"), "{error}");
     assert!(!error.to_string().contains("fixture-private"));
     assert!(supervisor.health().is_ready());
 }
@@ -146,13 +129,13 @@ async fn direct_supervisor_reports_normal_exit() {
         .wait()
         .await
         .unwrap();
-    assert_eq!(output.exit_code, 0);
+    assert_eq!(output.termination, Termination::Exited(0));
     assert!(output.stdout.contains("supervised"));
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn supervisor_reports_signal_as_negative_exit_code() {
+async fn supervisor_reports_the_signal_that_killed_the_command() {
     let output = CommandSupervisor::test_direct()
         .start(
             shell_target("kill -9 $$"),
@@ -164,12 +147,12 @@ async fn supervisor_reports_signal_as_negative_exit_code() {
         .wait()
         .await
         .unwrap();
-    assert_eq!(output.exit_code, -1);
+    assert_eq!(output.termination, Termination::Signal(9));
 }
 
 #[tokio::test]
 async fn direct_supervisor_terminates_wall_timeout() {
-    let error = CommandSupervisor::test_direct()
+    let output = CommandSupervisor::test_direct()
         .start(
             shell_target(sleep_command()),
             Vec::new(),
@@ -179,8 +162,8 @@ async fn direct_supervisor_terminates_wall_timeout() {
         .unwrap()
         .wait()
         .await
-        .unwrap_err();
-    assert!(matches!(error, SupervisorError::TimedOut));
+        .unwrap();
+    assert_eq!(output.termination, Termination::Timeout);
 }
 
 #[tokio::test]
@@ -193,8 +176,8 @@ async fn direct_supervisor_terminates_cancellation() {
         )
         .await
         .unwrap();
-    let error = handle.cancel().await.unwrap_err();
-    assert!(matches!(error, SupervisorError::Canceled));
+    let output = handle.cancel().await.unwrap();
+    assert_eq!(output.termination, Termination::Canceled);
 }
 
 #[tokio::test]
@@ -232,291 +215,10 @@ async fn graceful_shutdown_latches_health_before_cancel_and_drains_active_comman
             .await,
         Err(SupervisorError::Unavailable(_))
     ));
-    assert!(matches!(
-        handle.wait().await,
-        Err(SupervisorError::Canceled)
-    ));
-    shutdown.await.unwrap().unwrap();
+    let output = handle.wait().await.unwrap();
+    assert_eq!(output.termination, Termination::Canceled);
+    shutdown.await.unwrap();
     assert_eq!(health.active_command_count(), 0);
-}
-
-#[tokio::test]
-async fn c7_deferred_cgroup_cleanup_waits_for_shutdown_drain_receipt() {
-    let (supervisor, events, cleanup) = CommandSupervisor::test_direct_with_cleanup_probe();
-    let health = supervisor.health();
-    let cleanup_dir = tempfile::tempdir().unwrap().keep();
-    std::fs::write(cleanup_dir.join("still-owned"), b"fixture").unwrap();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let (proxy, lifecycle) = RuntimeFetchProxy::with_test_binding_for_tests(
-        health.clone(),
-        async { Ok(()) },
-        async move {
-            release_rx.await.unwrap();
-            Ok((0, 0))
-        },
-    );
-    let handle = supervisor
-        .start_command_with_launch(
-            crate::cgroup::CommandIdentity::new("slow", "owner", "cleanup"),
-            shell_target("echo complete-after-drain"),
-            move || {
-                CommandLaunch::with_lifecycle_for_tests(Vec::new(), lifecycle)
-                    .map_err(|error| error.to_string())
-            },
-            Duration::from_secs(5),
-            1024,
-            Some(cleanup_dir.clone()),
-        )
-        .await
-        .unwrap();
-    let error = tokio::time::timeout(Duration::from_secs(3), handle.wait())
-        .await
-        .expect("command request must return after bounded binding drain")
-        .unwrap_err();
-
-    assert!(matches!(error, SupervisorError::Cleanup(_)));
-    assert_eq!(health.reason(), "bash unavailable: command cleanup failed");
-    assert!(cleanup_dir.exists());
-    assert_eq!(supervisor.deferred_cleanup_count_for_tests().await, 1);
-    assert_eq!(cleanup.process_group_calls(), 0);
-    assert_eq!(cleanup.cgroup_calls(), 0);
-    assert_eq!(cleanup.jail_calls(), 0);
-    assert!(events.lock().unwrap().is_empty());
-    assert_eq!(proxy.active_binding_count().unwrap(), 1);
-    assert!(matches!(
-        supervisor
-            .start(
-                shell_target("echo must-not-start"),
-                Vec::new(),
-                Duration::from_secs(1),
-            )
-            .await,
-        Err(SupervisorError::Unavailable(_))
-    ));
-    release_tx.send(()).unwrap();
-    proxy.shutdown().await.unwrap();
-    assert_eq!(proxy.active_binding_count().unwrap(), 0);
-    supervisor.recover_stale().await.unwrap();
-
-    assert!(!cleanup_dir.exists());
-    assert_eq!(supervisor.deferred_cleanup_count_for_tests().await, 0);
-    assert_eq!(cleanup.stale_recovery_calls(), 1);
-    assert_eq!(cleanup.process_group_calls(), 1);
-    assert_eq!(cleanup.cgroup_calls(), 1);
-    assert_eq!(cleanup.jail_calls(), 1);
-    assert!(events.lock().unwrap().is_empty());
-    assert_eq!(health.active_command_count(), 0);
-}
-
-#[tokio::test]
-async fn c7_guardian_receipt_mismatch_blocks_cgroup_cleanup() {
-    let (supervisor, events, cleanup) = CommandSupervisor::test_direct_with_cleanup_probe();
-    let health = supervisor.health();
-    let cleanup_dir = tempfile::tempdir().unwrap().keep();
-    std::fs::write(cleanup_dir.join("must-be-removed"), b"fixture").unwrap();
-    let lifecycle = CommandLifecycleLease::with_test_tasks(async { Ok(()) }, async { Ok((2, 1)) });
-    let handle = supervisor
-        .start_command_with_launch(
-            crate::cgroup::CommandIdentity::new("failed", "owner", "cleanup"),
-            shell_target("echo owner-fails"),
-            move || {
-                CommandLaunch::with_lifecycle_for_tests(Vec::new(), lifecycle)
-                    .map_err(|error| error.to_string())
-            },
-            Duration::from_secs(5),
-            1024,
-            Some(cleanup_dir.clone()),
-        )
-        .await
-        .unwrap();
-
-    let error = handle.wait().await.unwrap_err();
-
-    assert!(matches!(error, SupervisorError::Cleanup(_)));
-    assert!(error.to_string().contains("command binding cleanup failed"));
-    assert!(cleanup_dir.exists());
-    assert!(!health.is_ready());
-    assert_eq!(supervisor.deferred_cleanup_count_for_tests().await, 1);
-    assert_eq!(cleanup.process_group_calls(), 0);
-    assert_eq!(cleanup.cgroup_calls(), 0);
-    assert_eq!(cleanup.jail_calls(), 0);
-    assert!(events.lock().unwrap().is_empty());
-    assert_eq!(health.active_command_count(), 0);
-}
-
-#[tokio::test]
-async fn direct_supervisor_exercises_cpu_budget_cleanup_branch() {
-    let supervisor =
-        CommandSupervisor::test_direct_with_cpu_budget(Some(Duration::from_millis(20)));
-    let error = supervisor
-        .start(
-            shell_target(sleep_command()),
-            Vec::new(),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap_err();
-    assert!(matches!(error, SupervisorError::CpuBudgetExceeded));
-}
-
-#[tokio::test]
-async fn enforcement_failures_latch_one_health_fuse_but_target_exit_one_does_not() {
-    for stage in super::ExecInitFailureStage::ALL {
-        let supervisor = CommandSupervisor::test_direct_with_exec_failure_stage(stage);
-        let health = supervisor.health();
-        let error = supervisor
-            .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(2))
-            .await
-            .unwrap()
-            .wait()
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, SupervisorError::Unavailable(_)),
-            "{stage:?}"
-        );
-        assert!(!health.is_ready(), "{stage:?}");
-        assert_eq!(
-            health.reason(),
-            "bash unavailable: command enforcement failed"
-        );
-        assert!(matches!(
-            supervisor
-                .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1))
-                .await,
-            Err(SupervisorError::Unavailable(_))
-        ));
-    }
-
-    let supervisor = CommandSupervisor::test_direct();
-    let output = supervisor
-        .start(shell_target("exit 1"), Vec::new(), Duration::from_secs(2))
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-    assert_eq!(output.exit_code, 1);
-    assert!(supervisor.health().is_ready());
-}
-
-#[tokio::test]
-async fn malformed_multiple_and_timed_out_helper_status_latch_health() {
-    let malformed = vec![0xa7];
-    let truncated =
-        super::encode_exec_status_failure(super::ExecInitFailureStage::ConfigRead)[..3].to_vec();
-    let multiple = [
-        super::encode_exec_status_failure(super::ExecInitFailureStage::ConfigRead).as_slice(),
-        super::encode_exec_status_failure(super::ExecInitFailureStage::TargetExec).as_slice(),
-    ]
-    .concat();
-    for payload in [Vec::new(), malformed, truncated, multiple] {
-        let supervisor = CommandSupervisor::test_direct_with_exec_status_payload(payload);
-        let error = supervisor
-            .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(2))
-            .await
-            .unwrap()
-            .wait()
-            .await
-            .unwrap_err();
-        assert!(matches!(error, SupervisorError::Unavailable(_)));
-        assert!(!supervisor.health().is_ready());
-    }
-
-    let supervisor = CommandSupervisor::test_direct_with_exec_status_timeout();
-    let error = supervisor
-        .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(2))
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap_err();
-    assert!(matches!(error, SupervisorError::Unavailable(_)));
-    assert!(!supervisor.health().is_ready());
-
-    let supervisor = CommandSupervisor::test_direct_with_exec_status_read_error();
-    let error = supervisor
-        .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(2))
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap_err();
-    assert!(matches!(error, SupervisorError::Unavailable(_)));
-    assert!(!supervisor.health().is_ready());
-}
-
-#[tokio::test]
-async fn post_start_cgroup_create_and_cpu_read_failures_latch_health() {
-    let create_failure = CommandSupervisor::test_direct_with_cgroup_create_failure();
-    let error = match create_failure
-        .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1))
-        .await
-    {
-        Ok(_) => panic!("injected cgroup creation failure unexpectedly started"),
-        Err(error) => error,
-    };
-    assert!(matches!(error, SupervisorError::Unavailable(_)));
-    assert!(!create_failure.health().is_ready());
-
-    let cpu_failure = CommandSupervisor::test_direct_with_cpu_read_failure();
-    let error = cpu_failure
-        .start(
-            shell_target(sleep_command()),
-            Vec::new(),
-            Duration::from_secs(2),
-        )
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("CPU usage"));
-    assert!(!cpu_failure.health().is_ready());
-    assert!(matches!(
-        cpu_failure
-            .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1))
-            .await,
-        Err(SupervisorError::Unavailable(_))
-    ));
-}
-
-#[tokio::test]
-async fn trace_markers_are_ordered_and_cleanup_failure_omits_second_marker() {
-    let (supervisor, events) = CommandSupervisor::test_direct_with_trace(false);
-    supervisor
-        .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(2))
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-    assert_eq!(
-        events.lock().unwrap().as_slice(),
-        [
-            "command_binding_owned_drain_complete",
-            "command_cgroup_cleanup_complete"
-        ]
-    );
-
-    let (supervisor, events) = CommandSupervisor::test_direct_with_trace(true);
-    let health = supervisor.health();
-    let error = supervisor
-        .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(2))
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap_err();
-    assert!(matches!(error, SupervisorError::Cleanup(_)));
-    assert_eq!(
-        events.lock().unwrap().as_slice(),
-        ["command_binding_owned_drain_complete"]
-    );
-    assert!(!health.is_ready());
 }
 
 #[tokio::test]
@@ -551,14 +253,19 @@ async fn dropping_handle_cancels_owner_and_preserves_cleanup_ownership() {
 
 #[tokio::test]
 async fn c7_helper_init_stage_failures_emit_one_exact_record_and_latch() {
-    assert_eq!(super::EXEC_STATUS_RECORD_BYTES, 4);
     for (index, stage) in super::ExecInitStage::ALL.into_iter().enumerate() {
-        #[cfg(target_os = "linux")]
-        let encoded = super::helper::test_support::injected_failure_record(stage);
-        #[cfg(not(target_os = "linux"))]
-        let encoded = super::ExecStatusRecord { stage }.encode();
-        assert_eq!(encoded, [1, 1, u8::try_from(index + 1).unwrap(), 0]);
-        let supervisor = CommandSupervisor::test_direct_with_exec_failure_stage(stage);
+        let encoded = super::ExecStatusRecord { stage, errno: 2 }.encode();
+        assert_eq!(encoded, [1, 1, u8::try_from(index + 1).unwrap(), 2]);
+        if matches!(
+            stage,
+            super::ExecInitStage::TargetExec | super::ExecInitStage::WorkingDirectory
+        ) {
+            // These concern only the one command, see tests_failure_kinds.rs.
+            continue;
+        }
+        let supervisor = CommandSupervisor::test_direct_with_exec_status(
+            DirectExecStatus::Payload(encoded.to_vec()),
+        );
         let health = supervisor.health();
         let error = supervisor
             .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1))
@@ -567,28 +274,16 @@ async fn c7_helper_init_stage_failures_emit_one_exact_record_and_latch() {
             .wait()
             .await
             .unwrap_err();
-        assert!(matches!(error, SupervisorError::Unavailable(_)));
-        assert!(!health.is_ready());
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn c7_spawn_preexec_and_config_writer_failures_latch() {
-    for fault in super::HelperLaunchFault::ALL {
-        let supervisor = CommandSupervisor::test_direct_with_helper_launch_failure(fault);
-        let health = supervisor.health();
-        let error = match supervisor
-            .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1))
-            .await
-        {
-            Ok(_) => panic!("{fault:?} unexpectedly started"),
-            Err(error) => error,
-        };
         assert!(
             matches!(error, SupervisorError::Unavailable(_)),
-            "{fault:?}"
+            "{stage:?}"
         );
-        assert!(!health.is_ready(), "{fault:?}");
+        assert!(!health.is_ready(), "{stage:?}");
+        assert!(health.reason().contains(&format!("{stage:?}: ")));
+        assert_eq!(
+            health.summary(),
+            Some("bash unavailable: command enforcement failed")
+        );
         assert!(matches!(
             supervisor
                 .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1))
@@ -598,14 +293,17 @@ async fn c7_spawn_preexec_and_config_writer_failures_latch() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn c7_spawn_preexec_and_config_writer_failures_latch() {
+    // A helper that cannot be started, and one that exits before it reads its config.
+    for helper in ["/nonexistent/exec-helper", "/bin/true"] {
+        super::tests_launch_failure::failed_launch_leaves_nothing_behind(helper).await;
+    }
+}
+
 #[tokio::test]
 async fn c7_helper_status_clean_eof_accepts_target_exit_one_without_latch() {
-    assert_eq!(super::EXEC_STARTUP_TIMEOUT, Duration::from_secs(2));
-    let outcome = super::read_exec_startup_for_test(vec![1, 2, 0, 0], Duration::from_millis(20))
-        .await
-        .unwrap();
-    assert_eq!(outcome, super::ExecStartupOutcome::TargetExecSucceeded);
-
     let supervisor = CommandSupervisor::test_direct();
     let output = supervisor
         .start(shell_target("exit 1"), Vec::new(), Duration::from_secs(1))
@@ -614,14 +312,14 @@ async fn c7_helper_status_clean_eof_accepts_target_exit_one_without_latch() {
         .wait()
         .await
         .unwrap();
-    assert_eq!(output.exit_code, 1);
+    assert_eq!(output.termination, Termination::Exited(1));
     assert!(supervisor.health().is_ready());
 }
 
 #[tokio::test]
 async fn short_wall_timeout_during_startup_does_not_latch_health() {
-    let supervisor = CommandSupervisor::test_direct_with_exec_status_timeout();
-    let error = supervisor
+    let supervisor = CommandSupervisor::test_direct_with_exec_status(DirectExecStatus::Pending);
+    let output = supervisor
         .start(
             shell_target(sleep_command()),
             Vec::new(),
@@ -631,24 +329,26 @@ async fn short_wall_timeout_during_startup_does_not_latch_health() {
         .unwrap()
         .wait()
         .await
-        .unwrap_err();
-    assert!(matches!(error, SupervisorError::TimedOut));
+        .unwrap();
+    assert_eq!(output.termination, Termination::Timeout);
     assert!(supervisor.health().is_ready());
 }
 
 #[tokio::test]
-async fn c7_helper_status_timeout_malformed_and_read_failure_latch() {
-    assert_eq!(super::EXEC_STARTUP_TIMEOUT, Duration::from_secs(2));
+async fn c7_helper_status_malformed_and_read_failure_latch() {
     for payload in [
+        vec![],
+        vec![0xa7],
         vec![1],
         vec![1, 1, 1],
+        vec![1, 1, 2, 0, 1, 1, 10, 0],
         vec![1, 1, 1, 0, 0],
         vec![2, 1, 1, 0],
         vec![1, 2, 1, 0],
-        vec![1, 1, 14, 0],
-        vec![1, 1, 1, 1],
+        vec![1, 1, 15, 0],
     ] {
-        let supervisor = CommandSupervisor::test_direct_with_exec_status_payload(payload);
+        let supervisor =
+            CommandSupervisor::test_direct_with_exec_status(DirectExecStatus::Payload(payload));
         let error = supervisor
             .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(1))
             .await
@@ -659,20 +359,31 @@ async fn c7_helper_status_timeout_malformed_and_read_failure_latch() {
         assert!(matches!(error, SupervisorError::Unavailable(_)));
         assert!(!supervisor.health().is_ready());
     }
-    for supervisor in [
-        CommandSupervisor::test_direct_with_exec_status_timeout(),
-        CommandSupervisor::test_direct_with_exec_status_read_error(),
-    ] {
-        let error = supervisor
-            .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(3))
-            .await
-            .unwrap()
-            .wait()
-            .await
-            .unwrap_err();
-        assert!(matches!(error, SupervisorError::Unavailable(_)));
-        assert!(!supervisor.health().is_ready());
-    }
+    let supervisor = CommandSupervisor::test_direct_with_exec_status(DirectExecStatus::ReadError);
+    let error = supervisor
+        .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(3))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SupervisorError::Unavailable(_)));
+    assert!(!supervisor.health().is_ready());
+}
+
+/// A busy machine can need long for the start of a command.
+#[tokio::test]
+async fn slow_startup_ends_only_this_command() {
+    let supervisor = CommandSupervisor::test_direct_with_exec_status(DirectExecStatus::Pending);
+    let error = supervisor
+        .start(shell_target("exit 0"), Vec::new(), Duration::from_secs(3))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SupervisorError::Busy(_)));
+    assert!(supervisor.health().is_ready());
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -726,25 +437,4 @@ async fn cleanup_directory_repairs_owner_permissions_before_removal() {
         .unwrap();
 
     assert!(!directory.exists());
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn cgroup_cleanup_failure_bounds_output_collector_join() {
-    let started = tokio::time::Instant::now();
-    let (supervisor, _trace) = CommandSupervisor::test_direct_with_trace(true);
-    let error = supervisor
-        .start(
-            shell_target("sleep 5 & exit 0"),
-            Vec::new(),
-            Duration::from_secs(2),
-        )
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap_err();
-
-    assert!(matches!(error, SupervisorError::Cleanup(_)));
-    assert!(started.elapsed() < Duration::from_secs(3));
 }

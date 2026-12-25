@@ -17,7 +17,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 pub const SHELL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const TOKEN_GRACE: Duration = Duration::from_secs(10);
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct RuntimeFetchSecurity {
     socket_path: PathBuf,
     limits: FetchClaimLimits,
@@ -25,6 +25,7 @@ pub struct RuntimeFetchSecurity {
     probe_authenticator: Arc<ProbeAuthenticator>,
 }
 
+#[derive(Debug)]
 pub struct IssuedFetchCommand {
     pub claims: FetchClaims,
     pub token: SecretString,
@@ -34,9 +35,7 @@ pub struct IssuedFetchCommand {
 pub enum RuntimeSecurityError {
     InvalidSigningKey,
     Clock,
-    InvalidTimeout,
     Randomness,
-    IssueToken,
     BrokerUnavailable,
 }
 
@@ -59,17 +58,6 @@ impl RuntimeFetchSecurity {
         })
     }
 
-    pub fn issue_command(
-        &self,
-        namespace: &str,
-        run_id: &str,
-        effective_timeout: Duration,
-        now: SystemTime,
-    ) -> Result<IssuedFetchCommand, RuntimeSecurityError> {
-        let command_id = self.new_command_id()?;
-        self.issue_for_command(namespace, run_id, command_id, effective_timeout, now)
-    }
-
     pub fn new_command_id(&self) -> Result<String, RuntimeSecurityError> {
         random_command_id()
     }
@@ -82,23 +70,14 @@ impl RuntimeFetchSecurity {
         effective_timeout: Duration,
         now: SystemTime,
     ) -> Result<IssuedFetchCommand, RuntimeSecurityError> {
-        if effective_timeout.is_zero() {
-            return Err(RuntimeSecurityError::InvalidTimeout);
-        }
         let issued_at_unix = i64::try_from(
             now.duration_since(UNIX_EPOCH)
                 .map_err(|_| RuntimeSecurityError::Clock)?
                 .as_secs(),
         )
         .map_err(|_| RuntimeSecurityError::Clock)?;
-        let lifetime = effective_timeout
-            .checked_add(TOKEN_GRACE)
-            .ok_or(RuntimeSecurityError::InvalidTimeout)?;
-        let lifetime =
-            i64::try_from(lifetime.as_secs()).map_err(|_| RuntimeSecurityError::InvalidTimeout)?;
-        let expires_at_unix = issued_at_unix
-            .checked_add(lifetime)
-            .ok_or(RuntimeSecurityError::InvalidTimeout)?;
+        let lifetime = effective_timeout.saturating_add(TOKEN_GRACE).as_secs();
+        let expires_at_unix = issued_at_unix.saturating_add_unsigned(lifetime);
         let claims = FetchClaims {
             protocol_version: self.limits.protocol_version,
             policy_version: self.limits.policy_version.clone(),
@@ -112,15 +91,8 @@ impl RuntimeFetchSecurity {
             max_request_bytes: self.limits.max_request_bytes,
             max_response_bytes: self.limits.max_response_bytes,
         };
-        let token = self
-            .issuer
-            .issue(&claims)
-            .map_err(|_| RuntimeSecurityError::IssueToken)?;
+        let token = self.issuer.issue(&claims);
         Ok(IssuedFetchCommand { claims, token })
-    }
-
-    pub fn shell_environment(&self) -> Vec<(String, String)> {
-        default_shell_environment()
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -181,35 +153,12 @@ impl RuntimeFetchSecurity {
     }
 }
 
-impl fmt::Debug for RuntimeFetchSecurity {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RuntimeFetchSecurity")
-            .field("socket_path", &self.socket_path)
-            .field("limits", &self.limits)
-            .field("issuer", &"[REDACTED]")
-            .finish()
-    }
-}
-
-impl fmt::Debug for IssuedFetchCommand {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("IssuedFetchCommand")
-            .field("claims", &self.claims)
-            .field("token", &"[REDACTED]")
-            .finish()
-    }
-}
-
 impl fmt::Display for RuntimeSecurityError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::InvalidSigningKey => "runtime fetch signing key is invalid",
             Self::Clock => "runtime clock cannot issue fetch credentials",
-            Self::InvalidTimeout => "effective command timeout cannot issue fetch credentials",
             Self::Randomness => "runtime could not create a command identity",
-            Self::IssueToken => "runtime could not issue fetch credentials",
             Self::BrokerUnavailable => "fetch broker readiness probe failed",
         })
     }

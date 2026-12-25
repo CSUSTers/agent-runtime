@@ -108,23 +108,6 @@ impl QuotaRegistry {
             concurrent_requests: entry.concurrency,
         })
     }
-
-    pub fn cleanup_at(&self, now: SystemTime) -> usize {
-        let Ok(now) = unix_seconds(now) else {
-            return 0;
-        };
-        let mut state = self.state.lock().expect("quota registry mutex poisoned");
-        cleanup_entries(&mut state.entries, now, self.cleanup_window)
-    }
-
-    pub fn entry_count_at(&self, now: SystemTime) -> usize {
-        self.cleanup_at(now);
-        self.state
-            .lock()
-            .expect("quota registry mutex poisoned")
-            .entries
-            .len()
-    }
 }
 
 impl fmt::Debug for QuotaRegistry {
@@ -172,11 +155,33 @@ fn cleanup_entries(
     entries: &mut HashMap<CommandIdentity, QuotaEntry>,
     now_unix: i64,
     cleanup_window: Duration,
-) -> usize {
+) {
     let cleanup_seconds = duration_seconds(cleanup_window);
-    let initial_count = entries.len();
     entries.retain(|_, entry| {
         entry.concurrency > 0 || now_unix <= entry.expires_at_unix.saturating_add(cleanup_seconds)
     });
-    initial_count - entries.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_entry_is_kept_for_the_cleanup_window() {
+        let entry = |concurrency| QuotaEntry {
+            expires_at_unix: 1_060,
+            concurrency,
+            requests: 1,
+        };
+        let mut entries = HashMap::from([
+            (CommandIdentity::new("ns", "run", "idle"), entry(0)),
+            (CommandIdentity::new("ns", "run", "active"), entry(1)),
+        ]);
+
+        cleanup_entries(&mut entries, 1_070, Duration::from_secs(10));
+        assert_eq!(entries.len(), 2);
+        cleanup_entries(&mut entries, 1_071, Duration::from_secs(10));
+        assert_eq!(entries.len(), 1);
+        assert!(entries.contains_key(&CommandIdentity::new("ns", "run", "active")));
+    }
 }

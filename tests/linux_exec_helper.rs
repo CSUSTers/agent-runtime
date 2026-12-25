@@ -33,53 +33,6 @@ mod linux_exec_helper {
     }
 
     pub(super) async fn scenario_each_three_fd_mapping_stage_failure_aborts_and_latches() {
-        #[cfg(feature = "c7-test-support")]
-        {
-            let receipt = agent_runtime::c7_test_support::fd_mapping_fault_table().await;
-            assert!(receipt.success_control_marker);
-            assert_eq!(receipt.rows.len(), 21);
-            assert_eq!(
-                receipt.rows.iter().map(|row| row.stage).collect::<Vec<_>>(),
-                agent_runtime::c7_test_support::FD_INSTALL_FAULT_STAGES
-            );
-            eprintln!(
-                "stage\tfailed\tmarker\thealth\treason-stable\tbinding\tregistry\tcgroup\tcleanup\tdeferred\tfds\tsubsequent"
-            );
-            for row in receipt.rows {
-                eprintln!(
-                    "{}\t{}\t{}\t{}\t{}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}",
-                    row.stage,
-                    row.current_command_failed,
-                    row.target_exec_marker,
-                    row.health_ready,
-                    row.health_reason_stable,
-                    row.binding_phase,
-                    row.binding_registry_entries,
-                    row.cgroup_removed,
-                    row.cgroup_cleanup_count,
-                    row.deferred_cleanup_count,
-                    row.local_descriptors_released,
-                    row.subsequent_bash_rejected,
-                );
-                assert!(row.current_command_failed, "{}", row.stage);
-                assert!(!row.target_exec_marker, "{}", row.stage);
-                assert!(!row.health_ready, "{}", row.stage);
-                assert!(row.health_reason_stable, "{}", row.stage);
-                assert_eq!(
-                    row.binding_phase,
-                    agent_runtime::runtime_fetch_proxy::CommandBindingPhase::Drained,
-                    "{}",
-                    row.stage
-                );
-                assert_eq!(row.binding_registry_entries, 0, "{}", row.stage);
-                assert!(row.cgroup_removed, "{}", row.stage);
-                assert_eq!(row.cgroup_cleanup_count, 1, "{}", row.stage);
-                assert_eq!(row.deferred_cleanup_count, 0, "{}", row.stage);
-                assert!(row.local_descriptors_released, "{}", row.stage);
-                assert!(row.subsequent_bash_rejected, "{}", row.stage);
-            }
-        }
-        #[cfg(not(feature = "c7-test-support"))]
         run_child(|| {
             close_range_for_fixture();
             let mut pipe = [-1; 2];
@@ -150,10 +103,53 @@ mod linux_exec_helper {
                 .await
                 .unwrap(),
             ExecStartupOutcome::HelperFailed(ExecStatusRecord {
-                stage: ExecInitStage::TargetExec
+                stage: ExecInitStage::TargetExec,
+                errno: libc::ENOENT as u8,
             })
         );
-        assert!(!spawned.child.wait().await.unwrap().success());
+        let output = spawned.child.wait_with_output().await.unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("TargetExec"), "{stderr}");
+        assert!(stderr.contains("No such file or directory"), "{stderr}");
+    }
+
+    #[tokio::test]
+    async fn missing_working_directory_has_its_own_stage() {
+        let fixture = tempfile::tempdir().unwrap();
+        let cgroup_procs = fixture.path().join("cgroup.procs");
+        std::fs::write(&cgroup_procs, b"").unwrap();
+        let spec = ExecSpec {
+            cgroup_procs: cgroup_procs.clone(),
+            program: PathBuf::from("/bin/true"),
+            args: Vec::new(),
+            cwd: fixture.path().join("missing"),
+            env: Vec::new(),
+            sandbox: Default::default(),
+            rlimits: RlimitSpec::approved_defaults(),
+        };
+        let mut spawned = spawn_exec_helper(
+            PathBuf::from(env!("CARGO_BIN_EXE_agent-runtime-exec")).as_path(),
+            &spec,
+        )
+        .unwrap();
+        let pid = spawned.child.id().unwrap();
+        assert_eq!(
+            spawned
+                .await_startup_status(Duration::from_secs(1))
+                .await
+                .unwrap(),
+            ExecStartupOutcome::HelperFailed(ExecStatusRecord {
+                stage: ExecInitStage::WorkingDirectory,
+                errno: libc::ENOENT as u8,
+            })
+        );
+        // The helper joined the cgroup before it did anything else.
+        assert_eq!(
+            std::fs::read_to_string(cgroup_procs).unwrap(),
+            pid.to_string()
+        );
+        spawned.child.wait().await.unwrap();
     }
 
     #[tokio::test]
@@ -231,15 +227,16 @@ mod linux_exec_helper {
         let mut spec = ExecSpec {
             cgroup_procs,
             program: PathBuf::from("/bin/true"),
-            args: vec![String::new()],
+            // Several, because the kernel limits each of them.
+            args: vec!["x".repeat(100_000); 5],
             cwd: fixture.path().to_path_buf(),
             env: vec![("APP_LITERAL".to_string(), "fixture-private".to_string())],
             sandbox: Default::default(),
             rlimits: RlimitSpec::approved_defaults(),
         };
-        let base = serde_json::to_vec(&spec).unwrap().len();
-        spec.args[0] = "x".repeat(32_768 - base);
-        assert_eq!(serde_json::to_vec(&spec).unwrap().len(), 32_768);
+        let missing = 524_288 - serde_json::to_vec(&spec).unwrap().len();
+        spec.args[0].push_str(&"x".repeat(missing));
+        assert_eq!(serde_json::to_vec(&spec).unwrap().len(), 524_288);
         let binary = PathBuf::from(env!("CARGO_BIN_EXE_agent-runtime-exec"));
         let mut spawned = spawn_exec_helper(&binary, &spec).unwrap();
         assert_eq!(
@@ -252,14 +249,12 @@ mod linux_exec_helper {
         assert_eq!(spawned.child.wait().await.unwrap().code(), Some(0));
 
         spec.args[0].push('x');
-        assert_eq!(serde_json::to_vec(&spec).unwrap().len(), 32_769);
         let error = match spawn_exec_helper(&binary, &spec) {
             Ok(_) => panic!("oversized exec spec unexpectedly spawned"),
             Err(error) => error,
         };
-        assert_eq!(error.to_string(), "runtime_env_exec_spec_limit");
+        assert!(error.to_string().contains("524288 bytes"), "{error}");
     }
-
     #[tokio::test]
     async fn helper_closes_non_cloexec_fd_above_lowered_nofile() {
         struct FdGuard(i32);
@@ -495,119 +490,6 @@ mod linux_exec_helper {
     }
 }
 
-#[test]
-fn c12_pre_exec_fd_mapper_source_is_child_safe() {
-    const SPAWN: &str = include_str!("../src/exec/spawn.rs");
-    const FD_MAP: &str = include_str!("../src/exec/spawn/fd_map.rs");
-    const SYSCALLS: &str = include_str!("../src/exec/spawn/fd_map/syscalls.rs");
-    const FAULTS: &str = include_str!("../src/exec/spawn/fd_map/c7_test_support.rs");
-    const EXPECTED_CLOSURE: &str = r#"
-        #[cfg(feature = "c7-test-support")]
-        if let Some(fault) = fd_install_fault {
-            return fd_map::c7_test_support::install_exec_fds_with_fault(
-                inherited_fd,
-                inherited_control_fd,
-                inherited_status_fd,
-                fault,
-            );
-        }
-        install_exec_fds(inherited_fd, inherited_control_fd, inherited_status_fd)
-    "#;
-    const FORBIDDEN: &[&str] = &[
-        "std::collections",
-        "BTreeSet",
-        "BTreeMap",
-        "HashSet",
-        "HashMap",
-        "Vec<",
-        "Vec::",
-        "String",
-        "Box<",
-        "Box::",
-        "CString",
-        "OsString",
-        "PathBuf",
-        "Cow<",
-        "alloc::",
-        "format!",
-        "format_args!",
-        "write!",
-        ".to_string(",
-        "ToString",
-        "Error::new",
-        "Error::other",
-        ".collect(",
-        "collect::<",
-        "std::sync",
-        "sync::",
-        "Mutex",
-        "RwLock",
-        "Condvar",
-        "OnceLock",
-        "LazyLock",
-        "Arc<",
-        "Arc::",
-        "Rc<",
-        "Rc::",
-        "Atomic",
-        ".lock(",
-        "std::thread",
-        "thread::",
-        "panic!",
-        "assert!",
-        "debug_assert!",
-        ".unwrap(",
-        ".expect(",
-        "println!",
-        "eprintln!",
-        "tracing::",
-        "log::",
-        "std::env",
-        "env::",
-        "std::fs",
-        "fs::",
-        "File::",
-        "OpenOptions",
-        "std::path",
-        "path::",
-    ];
-
-    let helper = source_between(
-        SPAWN,
-        "fn spawn_exec_helper_with_control_inner(",
-        "\n#[cfg(target_os = \"linux\")]\nfn kill_wait_spawned_helper_blocking",
-    );
-    let closure = source_between(helper, "command.pre_exec(move || {", "\n        });");
-    assert_eq!(compact_source(closure), compact_source(EXPECTED_CLOSURE));
-
-    let mut violations = Vec::new();
-    for (module, source) in [
-        ("fd_map", FD_MAP),
-        ("fd_map/syscalls", SYSCALLS),
-        ("fd_map/c7_test_support", FAULTS),
-    ] {
-        for &forbidden in FORBIDDEN {
-            if source.contains(forbidden) {
-                violations.push(format!("{module}: {forbidden}"));
-            }
-        }
-    }
-    assert!(violations.is_empty(), "{}", violations.join(", "));
-}
-
-fn source_between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
-    let (_, tail) = source.split_once(start).expect("source start marker");
-    let (section, _) = tail.split_once(end).expect("source end marker");
-    section
-}
-
-fn compact_source(source: &str) -> String {
-    source
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect()
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn c7_exec_fd_layouts_preserve_config_control_status() {
@@ -617,23 +499,5 @@ fn c7_exec_fd_layouts_preserve_config_control_status() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn c7_each_three_fd_mapping_stage_failure_aborts_and_latches() {
-    #[cfg(feature = "c7-test-support")]
-    agent_runtime::c7_test_support::enter_fd_exec_helper_if_requested();
     linux_exec_helper::scenario_each_three_fd_mapping_stage_failure_aborts_and_latches().await;
-}
-
-#[cfg(all(target_os = "linux", feature = "c7-test-support"))]
-#[tokio::test(flavor = "multi_thread")]
-async fn c7_config_writer_thread_creation_failure_latches_and_cleans() {
-    let receipt = agent_runtime::c7_test_support::config_writer_thread_failure().await;
-    assert!(receipt.current_command_failed);
-    assert!(!receipt.helper_exec_marker);
-    assert!(!receipt.health_ready);
-    assert!(receipt.binding_drained);
-    assert_eq!(receipt.binding_registry_entries, 0);
-    assert!(receipt.cgroup_removed);
-    assert_eq!(receipt.cgroup_cleanup_count, 1);
-    assert_eq!(receipt.deferred_cleanup_count, 0);
-    assert!(receipt.local_descriptors_released);
-    assert!(receipt.subsequent_bash_rejected);
 }

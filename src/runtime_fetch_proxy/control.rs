@@ -6,17 +6,15 @@ use std::{io, sync::Arc};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(any(test, feature = "c7-test-support"))]
+#[cfg(test)]
 mod fault;
-#[cfg(feature = "c7-test-support")]
-pub(super) use fault::BlockingSessionFault;
-#[cfg(any(test, feature = "c7-test-support"))]
+#[cfg(test)]
 pub(super) use fault::SessionFault;
 
 pub(super) struct SessionJob {
     pub(super) packet: ReceivedControlPacket,
     pub(super) permit: tokio::sync::OwnedSemaphorePermit,
-    #[cfg(any(test, feature = "c7-test-support"))]
+    #[cfg(test)]
     pub(super) fault: Option<SessionFault>,
 }
 
@@ -63,7 +61,7 @@ pub(super) async fn control_reader(
                     jobs.try_send(SessionJob {
                         packet,
                         permit,
-                        #[cfg(any(test, feature = "c7-test-support"))]
+                        #[cfg(test)]
                         fault: None,
                     }).is_ok()
                 });

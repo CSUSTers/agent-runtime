@@ -176,7 +176,6 @@ impl BrokerConfig {
             deny_cidrs: self.deny_cidrs.clone(),
             credential_header_names: Vec::new(),
             request_header_bytes: self.request_header_max_bytes,
-            request_body_bytes: self.request_body_max_bytes,
             response_header_bytes: self.response_header_max_bytes,
             response_network_bytes: self.response_network_max_bytes,
             response_decoded_bytes: self.response_decoded_max_bytes,

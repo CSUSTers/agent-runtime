@@ -45,11 +45,11 @@ impl RuntimeFetchProxy {
         run_id: &str,
         command_id: String,
         effective_timeout: Duration,
-        health: BashHealth,
+        _health: BashHealth,
     ) -> Result<CommandBindingLease, RuntimeFetchProxyError> {
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (namespace, run_id, command_id, effective_timeout, health);
+            let _ = (namespace, run_id, command_id, effective_timeout);
             Ok(CommandBindingLease {
                 lifecycle: CommandLifecycleLease::from_entry(None),
             })
@@ -79,7 +79,6 @@ impl RuntimeFetchProxy {
                 phase: Arc::new(Mutex::new(CommandBindingPhase::Active)),
                 namespace_key: namespace_storage_key(namespace),
                 workspace_budget: self.inner.workspace_budget.clone(),
-                health,
                 issued,
                 broker_socket,
                 session_permits: Arc::new(tokio::sync::Semaphore::new(
@@ -170,7 +169,7 @@ impl CommandBindingLease {
                 RuntimeFetchProxyError::new("command-control descriptor is unavailable")
             })?;
             Ok(CommandLaunch {
-                sandbox: ExecSandboxSpec::Proot,
+                sandbox: ExecSandboxSpec::default(),
                 environment,
                 lifecycle: self.lifecycle.clone(),
                 control_source,
@@ -179,7 +178,7 @@ impl CommandBindingLease {
         #[cfg(not(target_os = "linux"))]
         {
             Ok(CommandLaunch {
-                sandbox: ExecSandboxSpec::Proot,
+                sandbox: ExecSandboxSpec::default(),
                 environment,
                 lifecycle: self.lifecycle.clone(),
             })
@@ -188,7 +187,7 @@ impl CommandBindingLease {
 }
 
 impl CommandLaunch {
-    #[cfg(any(test, feature = "c7-test-support"))]
+    #[cfg(test)]
     pub(crate) fn with_lifecycle_for_tests(
         environment: Vec<(String, String)>,
         lifecycle: CommandLifecycleLease,
@@ -198,7 +197,7 @@ impl CommandLaunch {
             let (runtime, control_source) = super::socket::command_control_socket_pair()?;
             drop(runtime);
             Ok(Self {
-                sandbox: ExecSandboxSpec::Proot,
+                sandbox: ExecSandboxSpec::default(),
                 environment,
                 lifecycle,
                 control_source,
@@ -207,7 +206,7 @@ impl CommandLaunch {
         #[cfg(not(target_os = "linux"))]
         {
             Ok(Self {
-                sandbox: ExecSandboxSpec::Proot,
+                sandbox: ExecSandboxSpec::default(),
                 environment,
                 lifecycle,
             })
@@ -220,7 +219,7 @@ impl CommandLaunch {
             let (runtime, control_source) = super::socket::command_control_socket_pair()?;
             drop(runtime);
             Ok(Self {
-                sandbox: ExecSandboxSpec::Proot,
+                sandbox: ExecSandboxSpec::default(),
                 environment,
                 lifecycle: CommandLifecycleLease::detached_for_tests(),
                 control_source,
@@ -229,7 +228,7 @@ impl CommandLaunch {
         #[cfg(not(target_os = "linux"))]
         {
             Ok(Self {
-                sandbox: ExecSandboxSpec::Proot,
+                sandbox: ExecSandboxSpec::default(),
                 environment,
                 lifecycle: CommandLifecycleLease::detached_for_tests(),
             })

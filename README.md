@@ -12,15 +12,36 @@
 | `agent-runtime-net-probe` | Linux 网络与 seccomp 探测工具，用于部署安全验证 |
 | `agent-fetch-broker` | 独立的受控出站 HTTP/HTTPS 代理，统一执行 DNS、CIDR、重定向、流量预算与审计策略 |
 
+## 文档
+
+- [HTTP 接口](docs/api.md)：信任模型、鉴权、路径规则、错误码、健康检查和指标
+- [OpenAPI 描述](docs/openapi.yaml)：每个接口的字段和限制
+
 ## 本地开发
+
+执行 Bash 需要 Linux 5.14 或更新的内核（`cgroup.kill`）。
 
 生产构建仅支持 Linux（Rust 1.95+，Edition 2024）：
 
 ```bash
+sudo install -d -o "$USER" /workspace   # 测试需要可写的 /workspace，只需执行一次
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --no-fail-fast
 cargo build --locked --release --bins
+```
+
+缺少依赖时，部分测试会跳过，并打印以 `SKIP:` 开头的原因。设置下面的环境变量后，跳过会变成失败，CI 就是这样运行的：
+
+| 变量 | 要求 |
+| --- | --- |
+| `AGENT_RUNTIME_TEST_REQUIRE_PROOT` | 已安装 `proot` |
+| `AGENT_RUNTIME_TEST_REQUIRE_NAMESPACE` | 允许普通用户创建 user namespace |
+
+真实 cgroup v2 的测试默认标为 `ignored`，用脚本单独运行（需要 systemd 和 `jq`，不需要 root）：
+
+```bash
+bash scripts/test-real-cgroup.sh
 ```
 
 ## 容器构建与镜像发布

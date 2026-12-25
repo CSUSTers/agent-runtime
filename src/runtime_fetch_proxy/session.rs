@@ -5,7 +5,6 @@ use super::{
     terminal::{LocalTerminalWriter, SessionTaskReceipt, SessionTaskResult, TerminalDelivery},
 };
 use crate::{
-    exec::BashHealth,
     fetch_protocol::{
         AuthMetadata, BrokerFrame, BrokerHello, ClientFrame, ClientHello, FETCH_PROTOCOL_VERSION,
         LocalClientFrame, LocalRuntimeFrame, ProtocolError, read_broker_frame,
@@ -93,7 +92,6 @@ async fn run_session(
         Arc::clone(&context.phase),
         &context.namespace_key,
         &context.workspace_budget,
-        context.health.clone(),
         cancel,
     )
     .await
@@ -109,7 +107,6 @@ async fn proxy_session(
     phase: Arc<Mutex<CommandBindingPhase>>,
     namespace_key: &str,
     budget: &WorkspaceBudget,
-    health: BashHealth,
     cancel: CancellationToken,
 ) -> SessionTaskResult {
     let (mut broker_reader, mut broker_writer) = broker.into_split();
@@ -239,7 +236,6 @@ async fn proxy_session(
         phase,
         namespace_key,
         budget,
-        health,
         cancel,
     )
     .await

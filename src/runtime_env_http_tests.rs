@@ -18,14 +18,14 @@ async fn env_wire_rejections_are_safe_and_precede_launch() {
         let response = router.clone().oneshot(request_with_json("/v1/bash", request)).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), json!({"error":category}));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), json!({"error":category,"code":category}));
         assert!(!String::from_utf8_lossy(&body).contains("synthetic-secret"));
     }
     let response = router.clone().oneshot(Request::builder().method("POST").uri("/v1/bash")
         .header("content-type", "application/json")
         .body(Body::from(r#"{"namespace":"env-rejected","run_id":"run","command":"echo no","bash_env_version":1,"env":{"API_KEY":"one","API_KEY":"synthetic-secret"}}"#)).unwrap()).await.unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(to_bytes(response.into_body(), usize::MAX).await.unwrap(), r#"{"error":"runtime_env_request"}"#);
+    assert_eq!(error_body(response).await, json!({"error":"runtime_env_request","code":"runtime_env_request"}));
     for layer in [
         r#"{"source":"bot-local","source":"runtime-global","name":"s","env":{}}"#,
         r#"{"source":"bot-local","name":"s","name":"other","env":{}}"#,
@@ -37,7 +37,7 @@ async fn env_wire_rejections_are_safe_and_precede_launch() {
             .header("content-type", "application/json")
             .body(Body::from(body)).unwrap()).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(to_bytes(response.into_body(), usize::MAX).await.unwrap(), r#"{"error":"runtime_env_request"}"#);
+        assert_eq!(error_body(response).await, json!({"error":"runtime_env_request","code":"runtime_env_request"}));
     }
     assert!(!workspace.join(crate::identity::namespace_storage_key("env-rejected")).exists());
 }
@@ -99,11 +99,13 @@ async fn env_http_full_spec_budget_rejects_without_target_or_jail_leak() {
     let workspace = test_workspace(&state, "env-budget");
     let router = app(state);
     let response = router.oneshot(request_with_json("/v1/bash", json!({
-        "namespace":"env-budget","run_id":"run","command":format!("echo no > must-not-exist; {}", "x".repeat(32768)),
+        "namespace":"env-budget","run_id":"run","command":format!("echo no > must-not-exist; {}", "\u{1}".repeat(100_000)),
         "bash_env_version":1,"env":{"API_KEY":"synthetic-small"}
     }))).await.unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), json!({"error":"runtime_env_exec_spec_limit"}));
+    let body = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+    assert_eq!(body["code"], "command_too_large");
+    assert!(body["error"].as_str().unwrap().contains("524288 bytes together"));
     assert!(!workspace.join("must-not-exist").exists());
 }

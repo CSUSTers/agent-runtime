@@ -27,10 +27,11 @@ pub enum ExecInitStage {
     NamespaceEnter = 11,
     MountRoot = 12,
     Landlock = 13,
+    WorkingDirectory = 14,
 }
 
 impl ExecInitStage {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::StatusCloexec,
         Self::ConfigRead,
         Self::ConfigDecode,
@@ -44,6 +45,7 @@ impl ExecInitStage {
         Self::NamespaceEnter,
         Self::MountRoot,
         Self::Landlock,
+        Self::WorkingDirectory,
     ];
 
     fn from_wire(value: u8) -> Option<Self> {
@@ -51,11 +53,11 @@ impl ExecInitStage {
     }
 }
 
-pub type ExecInitFailureStage = ExecInitStage;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecStatusRecord {
     pub stage: ExecInitStage,
+    /// 0 if no system error is known.
+    pub errno: u8,
 }
 
 impl ExecStatusRecord {
@@ -64,17 +66,35 @@ impl ExecStatusRecord {
             EXEC_STATUS_VERSION,
             EXEC_STATUS_FAILURE_KIND,
             self.stage as u8,
-            0,
+            self.errno,
         ]
     }
 
     pub fn decode(bytes: [u8; EXEC_STATUS_RECORD_BYTES]) -> Result<Self, ExecStartupChannelError> {
-        if bytes[0] != EXEC_STATUS_VERSION || bytes[1] != EXEC_STATUS_FAILURE_KIND || bytes[3] != 0
-        {
+        if bytes[0] != EXEC_STATUS_VERSION || bytes[1] != EXEC_STATUS_FAILURE_KIND {
             return Err(ExecStartupChannelError::Malformed);
         }
         let stage = ExecInitStage::from_wire(bytes[2]).ok_or(ExecStartupChannelError::Malformed)?;
-        Ok(Self { stage })
+        Ok(Self {
+            stage,
+            errno: bytes[3],
+        })
+    }
+}
+
+impl ExecStatusRecord {
+    pub fn io_error(&self) -> Option<io::Error> {
+        (self.errno != 0).then(|| io::Error::from_raw_os_error(self.errno.into()))
+    }
+}
+
+impl fmt::Display for ExecStatusRecord {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "exec helper failed at {:?}", self.stage)?;
+        if let Some(error) = self.io_error() {
+            write!(formatter, ": {error}")?;
+        }
+        Ok(())
     }
 }
 
@@ -104,13 +124,6 @@ impl fmt::Display for ExecStartupChannelError {
 }
 
 impl std::error::Error for ExecStartupChannelError {}
-
-pub type ExecStatusError = ExecStartupChannelError;
-pub type ExecStatusOutcome = ExecStartupOutcome;
-
-pub fn encode_exec_status_failure(stage: ExecInitStage) -> [u8; EXEC_STATUS_RECORD_BYTES] {
-    ExecStatusRecord { stage }.encode()
-}
 
 pub async fn await_exec_status<R>(
     reader: &mut R,
@@ -167,20 +180,6 @@ pub(super) fn decode_payload(
         return Err(ExecStartupChannelError::Malformed);
     }
     Ok(ExecStartupOutcome::HelperFailed(record))
-}
-
-#[cfg(test)]
-pub(super) async fn read_exec_startup_for_test(
-    payload: Vec<u8>,
-    deadline: Duration,
-) -> Result<ExecStartupOutcome, ExecStartupChannelError> {
-    let mut reader = std::io::Cursor::new(payload);
-    await_exec_status(&mut reader, deadline).await
-}
-
-#[cfg(target_os = "linux")]
-pub fn write_exec_status_failure(fd: std::os::fd::RawFd, stage: ExecInitStage) -> io::Result<()> {
-    write_exec_status(fd, encode_exec_status_failure(stage))
 }
 
 #[cfg(target_os = "linux")]

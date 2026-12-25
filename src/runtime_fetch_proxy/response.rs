@@ -5,7 +5,6 @@ use super::{
     terminal::{LocalTerminalWriter, SessionTaskResult},
 };
 use crate::{
-    exec::BashHealth,
     fetch_protocol::{
         BrokerFrame, ClientFrame, LocalClientFrame, LocalResponseEnd, LocalRuntimeFrame,
         read_broker_frame, read_local_client_frame, write_client_frame,
@@ -27,16 +26,14 @@ impl AsyncOutputCommitGuard {
         output_path: String,
         budget: WorkspaceBudget,
         phase: Arc<Mutex<CommandBindingPhase>>,
-        health: BashHealth,
     ) -> Result<Self, RuntimeFetchProxyError> {
         let guard = tokio::task::spawn_blocking(move || {
-            OutputCommitGuard::new_with_health_and_namespace_key(
+            OutputCommitGuard::with_namespace_key(
                 budget.root(),
                 &namespace_key,
                 &output_path,
                 &budget,
                 phase,
-                health,
             )
         })
         .await
@@ -106,7 +103,6 @@ pub(super) async fn relay_response(
     phase: Arc<Mutex<CommandBindingPhase>>,
     namespace_key: &str,
     budget: &WorkspaceBudget,
-    context_health: BashHealth,
     cancel: CancellationToken,
 ) -> SessionTaskResult {
     let mut response_state = LocalResponseState::default();
@@ -117,7 +113,6 @@ pub(super) async fn relay_response(
                 path,
                 budget.clone(),
                 Arc::clone(&phase),
-                context_health,
             )
             .await?,
         ),

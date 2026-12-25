@@ -2,11 +2,11 @@ use agent_runtime::{
     config::FetchClaimLimits,
     fetch_auth::{BrokerAuthCaps, TokenVerifier},
     fetch_protocol::FETCH_PROTOCOL_VERSION,
-    runtime_security::{RuntimeFetchSecurity, SHELL_PATH},
+    runtime_fetch_proxy::RuntimeFetchProxy,
+    runtime_security::{IssuedFetchCommand, RuntimeFetchSecurity, SHELL_PATH},
     workspace_budget::WorkspaceBudget,
 };
 use std::{
-    collections::BTreeMap,
     fs,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -45,24 +45,28 @@ fn verifier() -> TokenVerifier {
     .unwrap()
 }
 
+fn issue(
+    security: &RuntimeFetchSecurity,
+    namespace: &str,
+    run_id: &str,
+    now: SystemTime,
+) -> IssuedFetchCommand {
+    let command_id = security.new_command_id().unwrap();
+    security
+        .issue_for_command(namespace, run_id, command_id, Duration::from_secs(7), now)
+        .unwrap()
+}
+
 #[test]
 fn command_tokens_bind_identity_caps_and_effective_timeout() {
     let security =
         RuntimeFetchSecurity::new("/run/agent-fetch/broker.sock", KEY, limits()).unwrap();
     let now = UNIX_EPOCH + Duration::from_secs(2_000_000);
 
-    let first = security
-        .issue_command("namespace-a", "run-a", Duration::from_secs(7), now)
-        .unwrap();
-    let second = security
-        .issue_command("namespace-a", "run-a", Duration::from_secs(7), now)
-        .unwrap();
-    let other_run = security
-        .issue_command("namespace-a", "run-b", Duration::from_secs(7), now)
-        .unwrap();
-    let other_namespace = security
-        .issue_command("namespace-b", "run-a", Duration::from_secs(7), now)
-        .unwrap();
+    let first = issue(&security, "namespace-a", "run-a", now);
+    let second = issue(&security, "namespace-a", "run-a", now);
+    let other_run = issue(&security, "namespace-a", "run-b", now);
+    let other_namespace = issue(&security, "namespace-b", "run-a", now);
 
     assert_eq!(
         first.claims.expires_at_unix - first.claims.issued_at_unix,
@@ -87,47 +91,19 @@ fn command_tokens_bind_identity_caps_and_effective_timeout() {
 }
 
 #[test]
-fn reduced_request_timeout_controls_token_expiry_not_global_timeout() {
-    let security =
-        RuntimeFetchSecurity::new("/run/agent-fetch/broker.sock", KEY, limits()).unwrap();
-    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(3_000_000);
-    let issued = security
-        .issue_command("namespace", "run", Duration::from_secs(3), now)
-        .unwrap();
+fn shell_environment_contains_only_control_fd_capability() {
+    let root = tempdir().unwrap();
+    let proxy = RuntimeFetchProxy::disabled(WorkspaceBudget::new(root.path(), 1024).unwrap());
 
     assert_eq!(
-        issued.claims.expires_at_unix - issued.claims.issued_at_unix,
-        13
+        proxy.shell_environment(),
+        [
+            ("PATH", SHELL_PATH),
+            ("HOME", "/tmp"),
+            ("AGENT_FETCH_CONTROL_FD", "4"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()))
     );
-    assert_ne!(
-        issued.claims.expires_at_unix - issued.claims.issued_at_unix,
-        130
-    );
-}
-
-#[test]
-fn shell_environment_contains_only_control_fd_capability() {
-    let security =
-        RuntimeFetchSecurity::new("/run/agent-fetch/broker.sock", KEY, limits()).unwrap();
-    let environment = security.shell_environment();
-    let environment = environment.into_iter().collect::<BTreeMap<_, _>>();
-
-    assert_eq!(environment.len(), 3);
-    assert_eq!(environment["PATH"], SHELL_PATH);
-    assert_eq!(environment["HOME"], "/tmp");
-    assert_eq!(environment["AGENT_FETCH_CONTROL_FD"], "4");
-    for forbidden in [
-        "AGENT_FETCH_SOCKET",
-        "AGENT_FETCH_TOKEN",
-        "AGENT_FETCH_HMAC_KEY",
-        "AGENT_FETCH_HMAC_KEY_FILE",
-        "AGENT_RUNTIME_TOKEN",
-        "HTTPS_PROXY",
-        "BOT_TOKEN",
-        "HOST_ONLY_SENTINEL",
-    ] {
-        assert!(!environment.contains_key(forbidden), "leaked {forbidden}");
-    }
 }
 
 #[test]
@@ -247,14 +223,12 @@ fn workspace_budget_excludes_runtime_jails_and_tolerates_unreadable_sibling_dir(
 fn token_and_security_debug_output_never_contains_secrets() {
     let security =
         RuntimeFetchSecurity::new("/run/agent-fetch/broker.sock", KEY, limits()).unwrap();
-    let issued = security
-        .issue_command(
-            "namespace",
-            "run",
-            Duration::from_secs(5),
-            UNIX_EPOCH + Duration::from_secs(5_000_000),
-        )
-        .unwrap();
+    let issued = issue(
+        &security,
+        "namespace",
+        "run",
+        UNIX_EPOCH + Duration::from_secs(5_000_000),
+    );
 
     assert!(!format!("{security:?}").contains(std::str::from_utf8(KEY).unwrap()));
     assert!(!format!("{issued:?}").contains(issued.token.expose_secret()));

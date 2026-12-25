@@ -21,6 +21,13 @@ jobs:
   check:
     name: Rust Check
     runs-on: ubuntu-latest
+    env:
+      # Fail instead of skipping when a sandbox is not available.
+      AGENT_RUNTIME_TEST_REQUIRE_PROOT: "1"
+      AGENT_RUNTIME_TEST_REQUIRE_NAMESPACE: "1"
+      # The build takes 3.5 GB of the disk instead of 12 GB.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - name: Get source
         uses: actions/checkout@v7
@@ -36,21 +43,21 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Clippy (c7 test support)
-        run: cargo clippy --locked --all-targets --features c7-test-support -- -D warnings
-
       - name: Allow unprivileged user namespaces
         # Ubuntu 24.04+ AppArmor lets unshare(CLONE_NEWUSER) succeed but denies the
         # setgroups/uid_map writes the namespace sandbox relies on.
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Install proot
+        run: sudo apt-get update && sudo apt-get install -y proot
 
       - name: Test
         run: |
           sudo install -d -o "$USER" /workspace
           cargo test --locked --no-fail-fast
 
-      - name: Compile tests (c7 test support)
-        run: cargo test --locked --no-run --features c7-test-support
+      - name: Test real cgroups
+        run: bash scripts/test-real-cgroup.sh --system
 
   build:
     name: Build and Push (${{ matrix.target }})

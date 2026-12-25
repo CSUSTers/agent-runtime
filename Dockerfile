@@ -52,6 +52,7 @@ ENV AGENT_RUNTIME_TRACE_JSONL=/runtime/logs/runtime-traces.jsonl
 
 USER runtime
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s CMD ["agent-runtime", "healthcheck"]
 CMD ["agent-runtime"]
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS broker

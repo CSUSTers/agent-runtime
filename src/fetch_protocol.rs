@@ -14,7 +14,6 @@ pub const FETCH_PROTOCOL_VERSION: u16 = 1;
 pub const MAX_METADATA_BYTES: usize = 32 * 1024;
 pub const MAX_BODY_FRAME_BYTES: usize = 64 * 1024;
 pub const MAX_ERROR_TEXT_BYTES: usize = 4 * 1024;
-pub const LOCAL_SESSION_CHANNEL_CAPACITY: usize = 1;
 
 pub(super) const CLIENT_HELLO: u8 = 0x01;
 pub(super) const CLIENT_AUTH: u8 = 0x02;

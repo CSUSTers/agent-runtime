@@ -67,18 +67,12 @@ impl RedirectPolicy {
         } else {
             headers.strip_sensitive_with(&self.credential_header_names)?
         };
-        let hops = completed_hops.checked_add(1).ok_or_else(|| {
-            policy_error(
-                PolicyCode::ArithmeticOverflow,
-                "redirect hop accounting overflowed",
-            )
-        })?;
         Ok(RedirectDecision {
             target,
             headers,
             method,
             body,
-            hops,
+            hops: completed_hops + 1,
             resolution: NeedsFreshResolution,
         })
     }

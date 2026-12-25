@@ -98,29 +98,18 @@ fn make_owner_dirs_removable(root: &Path) {
     }
 }
 
+/// Kills the process group that a command starts in, if it still exists.
 #[cfg(unix)]
-pub(in crate::exec) fn cleanup_command_process_group(child_id: Option<u32>) -> Result<(), String> {
-    use rustix::{
-        io::Errno,
-        process::{Pid, Signal, kill_process_group},
-    };
+pub(in crate::exec) fn kill_process_group(child_id: Option<u32>) {
+    use rustix::process::{Pid, Signal, kill_process_group};
 
-    let Some(child_id) = child_id else {
-        return Ok(());
-    };
-    let child_id = i32::try_from(child_id)
-        .map_err(|_| format!("command process id {child_id} exceeds i32"))?;
-    let pid = Pid::from_raw(child_id)
-        .ok_or_else(|| format!("command process id {child_id} is not positive"))?;
-    match kill_process_group(pid, Signal::KILL) {
-        Ok(()) | Err(Errno::SRCH) => Ok(()),
-        #[cfg(target_os = "macos")]
-        Err(Errno::PERM) => Ok(()),
-        Err(error) => Err(error.to_string()),
+    if let Some(pid) = child_id
+        .and_then(|id| i32::try_from(id).ok())
+        .and_then(Pid::from_raw)
+    {
+        let _ = kill_process_group(pid, Signal::KILL);
     }
 }
 
 #[cfg(not(unix))]
-pub(in crate::exec) fn cleanup_command_process_group(_child_id: Option<u32>) -> Result<(), String> {
-    Ok(())
-}
+pub(in crate::exec) fn kill_process_group(_child_id: Option<u32>) {}

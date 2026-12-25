@@ -1,8 +1,6 @@
 #[cfg(target_os = "linux")]
 mod control;
-#[cfg(all(target_os = "linux", feature = "c7-test-support"))]
-pub(in crate::fetch_cli) mod session;
-#[cfg(all(target_os = "linux", not(feature = "c7-test-support")))]
+#[cfg(target_os = "linux")]
 mod session;
 
 use super::{FetchCli, FetchError, FetchErrorKind};

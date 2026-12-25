@@ -1,13 +1,21 @@
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
-    fmt, fs, io,
+    fmt,
+    fs::{self, File},
+    io::{self, Read as _, Seek as _, Write as _},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+mod parent;
+
+pub use parent::{CgroupMode, ParentLimits};
 
 const COMMAND_PREFIX: &str = "cmd-";
 const HASH_COMPONENT_LEN: usize = 20;
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const REMOVE_TIMEOUT: Duration = Duration::from_secs(1);
 const REQUIRED_CONTROLLERS: [&str; 3] = ["pids", "memory", "cpu"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,9 +42,17 @@ impl CommandLimits {
         }
     }
 
-    pub fn with_cpu_budget(mut self, effective_wall_timeout: Duration) -> Self {
-        self.cpu_budget = effective_wall_timeout;
-        self
+    /// The most CPU time that a command can use before this timeout, on all cores together.
+    pub(crate) fn max_cpu_time(&self, timeout: Duration) -> Duration {
+        let micros = timeout.as_micros().saturating_mul(self.cpu_quota_us.into())
+            / u128::from(self.cpu_period_us);
+        Duration::from_micros(u64::try_from(micros).unwrap_or(u64::MAX))
+    }
+
+    /// The CPU budget, or `None` if a command with this timeout cannot use it up in time.
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn reachable_cpu_budget(&self, timeout: Duration) -> Option<Duration> {
+        (self.cpu_budget < self.max_cpu_time(timeout)).then_some(self.cpu_budget)
     }
 
     fn validate(&self) -> Result<(), CgroupError> {
@@ -68,43 +84,40 @@ pub struct CgroupTopologyConfig {
 }
 
 impl CgroupTopologyConfig {
-    pub fn validate_runtime(&self) -> Result<PathBuf, CgroupError> {
-        let membership = fs::read_to_string("/proc/self/cgroup").map_err(|error| {
-            CgroupError::io(
-                "read runtime cgroup membership",
-                Path::new("/proc/self/cgroup"),
-                error,
-            )
-        })?;
-        self.validate_runtime_from(&membership, Path::new("/sys/fs/cgroup"))
+    /// Checks that this process and the commands are siblings below the parent, and that the limits
+    /// of the parent are high enough for a command with these limits.
+    pub fn validate_runtime(
+        &self,
+        limits: &CommandLimits,
+        allow_unlimited: bool,
+    ) -> Result<ParentLimits, CgroupError> {
+        self.validate(&own_cgroup()?, limits, allow_unlimited)
     }
 
-    pub fn validate_runtime_from(
+    pub fn validate(
         &self,
-        membership: &str,
-        cgroup_mount: &Path,
-    ) -> Result<PathBuf, CgroupError> {
-        let unified = parse_unified_cgroup_path(membership)?;
-        let relative = unified
-            .strip_prefix(Path::new("/"))
-            .map_err(|_| CgroupError::new("runtime unified cgroup path must be absolute"))?;
-        let runtime_cgroup = cgroup_mount.join(relative);
-        validate_runtime_topology(&self.aggregate_root, &self.commands_root, &runtime_cgroup)?;
-        canonical_directory(&runtime_cgroup, "runtime cgroup")
+        runtime_cgroup: &Path,
+        limits: &CommandLimits,
+        allow_unlimited: bool,
+    ) -> Result<ParentLimits, CgroupError> {
+        let parent = canonical_directory(&self.aggregate_root, "aggregate parent")?;
+        let commands = canonical_directory(&self.commands_root, "command cgroup root")?;
+        let runtime = canonical_directory(runtime_cgroup, "runtime cgroup")?;
+        validate_topology(&parent, &commands, &runtime)?;
+        let parent = ParentLimits::read(&parent, allow_unlimited)?;
+        parent.check(limits)?;
+        Ok(parent)
     }
 }
 
-impl CgroupConfig {
-    pub fn validate_aggregate_relationship(
-        &self,
-        aggregate_parent: impl AsRef<Path>,
-        runtime_cgroup: impl AsRef<Path>,
-    ) -> Result<(), CgroupError> {
-        let aggregate_parent = canonical_directory(aggregate_parent.as_ref(), "aggregate parent")?;
-        let command_root = canonical_directory(&self.root, "command cgroup root")?;
-        let runtime_cgroup = canonical_directory(runtime_cgroup.as_ref(), "runtime cgroup")?;
-        validate_canonical_runtime_topology(&aggregate_parent, &command_root, &runtime_cgroup)
-    }
+/// The cgroup of this process.
+fn own_cgroup() -> Result<PathBuf, CgroupError> {
+    let membership = Path::new("/proc/self/cgroup");
+    let contents = fs::read_to_string(membership)
+        .map_err(|error| CgroupError::io("read runtime cgroup membership", membership, error))?;
+    let path = parse_unified_cgroup_path(&contents)?;
+    let relative = path.strip_prefix("/").unwrap_or(&path);
+    Ok(Path::new("/sys/fs/cgroup").join(relative))
 }
 
 pub fn parse_unified_cgroup_path(contents: &str) -> Result<PathBuf, CgroupError> {
@@ -131,18 +144,7 @@ pub fn parse_unified_cgroup_path(contents: &str) -> Result<PathBuf, CgroupError>
     Ok(PathBuf::from(path))
 }
 
-fn validate_runtime_topology(
-    aggregate_parent: &Path,
-    command_root: &Path,
-    runtime_cgroup: &Path,
-) -> Result<(), CgroupError> {
-    let aggregate_parent = canonical_directory(aggregate_parent, "aggregate parent")?;
-    let command_root = canonical_directory(command_root, "command cgroup root")?;
-    let runtime_cgroup = canonical_directory(runtime_cgroup, "runtime cgroup")?;
-    validate_canonical_runtime_topology(&aggregate_parent, &command_root, &runtime_cgroup)
-}
-
-fn validate_canonical_runtime_topology(
+fn validate_topology(
     aggregate_parent: &Path,
     command_root: &Path,
     runtime_cgroup: &Path,
@@ -165,7 +167,18 @@ fn validate_canonical_runtime_topology(
         &aggregate_parent.join("cgroup.subtree_control"),
         "enabled in the aggregate parent",
     )?;
-    validate_aggregate_limits(aggregate_parent)
+    // The kernel moves a process only if the user may write to this file in the closest common
+    // parent of both cgroups. Its error does not say which file is meant. A read-only mount does
+    // not matter to the kernel: containers often mount only the cgroup of the commands writable.
+    let procs = aggregate_parent.join("cgroup.procs");
+    match fs::OpenOptions::new().write(true).open(&procs) {
+        Err(error) if error.kind() != io::ErrorKind::ReadOnlyFilesystem => Err(CgroupError::io(
+            "open writable cgroup control",
+            &procs,
+            error,
+        )),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,17 +208,26 @@ impl CommandIdentity {
 #[derive(Debug)]
 pub struct CgroupError {
     message: String,
+    source: Option<io::Error>,
 }
 
 impl CgroupError {
     fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            source: None,
         }
     }
 
     fn io(operation: &str, path: &Path, error: io::Error) -> Self {
-        Self::new(format!("{operation} {}: {error}", path.display()))
+        Self {
+            message: format!("{operation} {}: {error}", path.display()),
+            source: Some(error),
+        }
+    }
+
+    pub fn io_error(&self) -> Option<&io::Error> {
+        self.source.as_ref()
     }
 }
 
@@ -214,19 +236,16 @@ impl fmt::Display for CgroupError {
         formatter.write_str(&self.message)
     }
 }
-
 impl std::error::Error for CgroupError {}
 
 #[derive(Clone, Debug)]
 pub struct CgroupManager {
     root: PathBuf,
     limits: CommandLimits,
-    #[cfg(any(test, feature = "c7-test-support"))]
+    #[cfg(test)]
     fixture: bool,
-    #[cfg(any(test, feature = "c7-test-support"))]
+    #[cfg(test)]
     fixture_kill_log: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
-    #[cfg(any(test, feature = "c7-test-support"))]
-    fixture_fail_control: Option<&'static str>,
 }
 
 impl CgroupManager {
@@ -243,21 +262,27 @@ impl CgroupManager {
         let root = canonical_directory(root, "command cgroup root")?;
         validate_controller_file(&root.join("cgroup.controllers"), "available")?;
         validate_controller_file(&root.join("cgroup.subtree_control"), "enabled")?;
-        open_writable(&root.join("cgroup.procs"))?;
-        open_writable(&root.join("cgroup.subtree_control"))?;
+        // Only the existence is checked: this file stays owned by root when systemd delegates a
+        // subtree, while the files of the command cgroups belong to the runtime.
+        let kill = root.join("cgroup.kill");
+        fs::metadata(&kill).map_err(|error| {
+            CgroupError::io(
+                "command cgroups need cgroup.kill (Linux 5.14 or newer)",
+                &kill,
+                error,
+            )
+        })?;
         Ok(Self {
             root,
             limits,
-            #[cfg(any(test, feature = "c7-test-support"))]
+            #[cfg(test)]
             fixture,
-            #[cfg(any(test, feature = "c7-test-support"))]
+            #[cfg(test)]
             fixture_kill_log: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            #[cfg(any(test, feature = "c7-test-support"))]
-            fixture_fail_control: None,
         })
     }
 
-    #[cfg(any(test, feature = "c7-test-support"))]
+    #[cfg(test)]
     pub(crate) fn validate_fixture(
         root: impl AsRef<Path>,
         limits: CommandLimits,
@@ -265,40 +290,36 @@ impl CgroupManager {
         Self::validate_inner(root.as_ref(), limits, true)
     }
 
-    #[cfg(feature = "c7-test-support")]
-    fn validate_fixture_with_control_failure(
-        root: impl AsRef<Path>,
-        limits: CommandLimits,
-        control: &'static str,
-    ) -> Result<Self, CgroupError> {
-        let mut manager = Self::validate_inner(root.as_ref(), limits, true)?;
-        manager.fixture_fail_control = Some(control);
-        Ok(manager)
-    }
-
     pub fn limits(&self) -> &CommandLimits {
         &self.limits
     }
 
-    pub fn recover_stale(&self) -> Result<(), CgroupError> {
+    /// Removes the command cgroups of an earlier run. Tries all of them and reports the first
+    /// failure.
+    pub async fn recover_stale(&self) -> Result<(), CgroupError> {
         let entries = fs::read_dir(&self.root)
             .map_err(|error| CgroupError::io("read cgroup root", &self.root, error))?;
+        let mut result = Ok(());
         for entry in entries {
             let entry =
                 entry.map_err(|error| CgroupError::io("read cgroup entry", &self.root, error))?;
-            let file_type = entry
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_dir = entry
                 .file_type()
-                .map_err(|error| CgroupError::io("inspect cgroup entry", &entry.path(), error))?;
-            if file_type.is_dir()
-                && entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(COMMAND_PREFIX)
-            {
-                self.kill_wait_remove_blocking(entry.path())?;
+                .map_err(|error| CgroupError::io("inspect cgroup entry", &entry.path(), error))?
+                .is_dir();
+            if is_dir && name.starts_with(COMMAND_PREFIX) {
+                let removed = match self.open(entry.path(), name) {
+                    Ok(group) => match group.kill_and_wait().await {
+                        Ok(()) => group.remove().await,
+                        Err(error) => Err(error),
+                    },
+                    Err(error) => Err(error),
+                };
+                result = result.and(removed);
             }
         }
-        Ok(())
+        result
     }
 
     pub fn create(&self, id: &CommandIdentity) -> Result<CommandCgroup, CgroupError> {
@@ -307,104 +328,98 @@ impl CgroupManager {
         fs::create_dir(&path)
             .map_err(|error| CgroupError::io("create command cgroup", &path, error))?;
         let result = (|| {
-            #[cfg(any(test, feature = "c7-test-support"))]
+            #[cfg(test)]
             if self.fixture {
-                fs::write(path.join("cgroup.procs"), b"")
-                    .and_then(|()| fs::write(path.join("cgroup.events"), b"populated 0\n"))
-                    .and_then(|()| fs::write(path.join("cgroup.kill"), b""))
-                    .map_err(|error| {
-                        CgroupError::io("create fixture cgroup controls", &path, error)
-                    })?;
+                for (file, content) in [
+                    ("cgroup.procs", ""),
+                    ("cgroup.events", "populated 0\n"),
+                    ("cgroup.kill", ""),
+                    ("cpu.stat", "usage_usec 0\n"),
+                    ("memory.events", "oom_kill 0\n"),
+                ] {
+                    write_control(&path, file, content)?;
+                }
             }
-            self.write_limit_control(&path, "pids.max", self.limits.pids_max.to_string())?;
-            self.write_limit_control(
+            write_control(&path, "pids.max", self.limits.pids_max.to_string())?;
+            write_control(
                 &path,
                 "memory.max",
                 self.limits.memory_max_bytes.to_string(),
             )?;
-            self.write_limit_control(
+            write_control(
                 &path,
                 "memory.swap.max",
                 self.limits.memory_swap_max_bytes.to_string(),
             )?;
-            self.write_limit_control(&path, "memory.oom.group", "1")?;
-            self.write_limit_control(
+            write_control(&path, "memory.oom.group", "1")?;
+            write_control(
                 &path,
                 "cpu.max",
                 format!("{} {}", self.limits.cpu_quota_us, self.limits.cpu_period_us),
             )?;
-            Ok(())
+            self.open(path.clone(), name)
         })();
-        if let Err(error) = result {
-            if let Err(cleanup_error) = self.remove_group(&path) {
-                return Err(CgroupError::new(format!(
-                    "{error}; remove partially created command cgroup: {cleanup_error}"
-                )));
+        result.map_err(|mut error| {
+            if let Err(cleanup_error) = self.remove_new(&path) {
+                error.message.push_str(&format!(
+                    "; remove partially created command cgroup: {cleanup_error}"
+                ));
             }
-            return Err(error);
-        }
+            error
+        })
+    }
+
+    fn open(&self, path: PathBuf, name: String) -> Result<CommandCgroup, CgroupError> {
+        let open = |file: &str, write: bool| {
+            let file = path.join(file);
+            fs::OpenOptions::new()
+                .read(!write)
+                .write(write)
+                .open(&file)
+                .map_err(|error| CgroupError::io("open cgroup control", &file, error))
+        };
         Ok(CommandCgroup {
+            kill: open("cgroup.kill", true)?,
+            events: open("cgroup.events", false)?,
+            cpu_stat: open("cpu.stat", false)?,
             procs_path: path.join("cgroup.procs"),
             path,
             name,
             cleanup_timeout: self.limits.cleanup_timeout,
-            #[cfg(any(test, feature = "c7-test-support"))]
+            #[cfg(test)]
             fixture: self.fixture,
-            #[cfg(any(test, feature = "c7-test-support"))]
+            #[cfg(test)]
             fixture_kill_log: self.fixture_kill_log.clone(),
         })
     }
 
-    fn write_limit_control(
-        &self,
-        path: &Path,
-        name: &'static str,
-        value: impl AsRef<[u8]>,
-    ) -> Result<(), CgroupError> {
-        #[cfg(any(test, feature = "c7-test-support"))]
-        if self.fixture_fail_control == Some(name) {
-            return Err(CgroupError::new(format!(
-                "injected cgroup control write failure: {name}"
-            )));
-        }
-        write_control(path, name, value)
-    }
-
-    fn kill_wait_remove_blocking(&self, path: PathBuf) -> Result<(), CgroupError> {
-        #[cfg(any(test, feature = "c7-test-support"))]
+    fn remove_new(&self, path: &Path) -> io::Result<()> {
+        #[cfg(test)]
         if self.fixture {
-            write_existing_control(&path.join("cgroup.kill"), "1")?;
-            self.fixture_kill_log.lock().unwrap().push(path.clone());
-            wait_until_empty_blocking(&path, self.limits.cleanup_timeout)?;
-            return self.remove_group(&path);
+            return fs::remove_dir_all(path);
         }
-        kill_wait_remove_path_blocking(&path, self.limits.cleanup_timeout)
+        fs::remove_dir(path)
     }
-
-    fn remove_group(&self, path: &Path) -> Result<(), CgroupError> {
-        #[cfg(any(test, feature = "c7-test-support"))]
-        if self.fixture {
-            return fs::remove_dir_all(path)
-                .map_err(|error| CgroupError::io("remove command cgroup", path, error));
-        }
-        fs::remove_dir(path).map_err(|error| CgroupError::io("remove command cgroup", path, error))
-    }
-
-    #[cfg(any(test, feature = "c7-test-support"))]
+    #[cfg(test)]
     pub(crate) fn fixture_kill_log(&self) -> Vec<PathBuf> {
         self.fixture_kill_log.lock().unwrap().clone()
     }
 }
 
+/// The control files that end a command are opened when its cgroup is created, so that a command
+/// can also be killed while the runtime has no file descriptor left.
 #[derive(Debug)]
 pub struct CommandCgroup {
     path: PathBuf,
     procs_path: PathBuf,
     name: String,
     cleanup_timeout: Duration,
-    #[cfg(any(test, feature = "c7-test-support"))]
+    kill: File,
+    events: File,
+    cpu_stat: File,
+    #[cfg(test)]
     fixture: bool,
-    #[cfg(any(test, feature = "c7-test-support"))]
+    #[cfg(test)]
     fixture_kill_log: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
 }
 
@@ -423,49 +438,119 @@ impl CommandCgroup {
 
     pub fn cpu_usage(&self) -> Result<Duration, CgroupError> {
         let path = self.path.join("cpu.stat");
-        let contents = fs::read_to_string(&path)
+        let contents = read_again(&self.cpu_stat)
             .map_err(|error| CgroupError::io("read cpu.stat", &path, error))?;
-        let usage = contents
-            .lines()
-            .find_map(|line| {
-                let mut fields = line.split_whitespace();
-                match (fields.next(), fields.next(), fields.next()) {
-                    (Some("usage_usec"), Some(value), None) => value.parse::<u64>().ok(),
-                    _ => None,
-                }
-            })
-            .ok_or_else(|| CgroupError::new(format!("invalid cpu.stat at {}", path.display())))?;
-        Ok(Duration::from_micros(usage))
+        find_value(&contents, "usage_usec")
+            .map(Duration::from_micros)
+            .ok_or_else(|| CgroupError::new(format!("invalid cpu.stat at {}", path.display())))
     }
 
-    pub async fn kill_wait_remove(self) -> Result<(), CgroupError> {
-        self.kill_wait_remove_in_place().await
+    /// Whether the kernel killed a process of this cgroup because there was no memory left.
+    pub fn out_of_memory(&self) -> Result<bool, CgroupError> {
+        let path = self.path.join("memory.events");
+        let contents = fs::read_to_string(&path)
+            .map_err(|error| CgroupError::io("read memory.events", &path, error))?;
+        // Not `oom`, which does not count when the limit of a parent was reached.
+        find_value(&contents, "oom_kill")
+            .map(|kills| kills > 0)
+            .ok_or_else(|| CgroupError::new(format!("invalid {}", path.display())))
     }
 
-    pub async fn kill_wait_remove_in_place(&self) -> Result<(), CgroupError> {
-        match fs::symlink_metadata(&self.path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(CgroupError::io("inspect command cgroup", &self.path, error)),
-        }
-        #[cfg(any(test, feature = "c7-test-support"))]
+    /// Kills all processes in the cgroup and waits until they are gone. An error means that some
+    /// of them may still run.
+    pub async fn kill_and_wait(&self) -> Result<(), CgroupError> {
+        #[cfg(test)]
         if self.fixture {
-            write_existing_control(&self.path.join("cgroup.kill"), "1")?;
             self.fixture_kill_log
                 .lock()
                 .unwrap()
                 .push(self.path.clone());
-            wait_until_empty_async(&self.path, self.cleanup_timeout).await?;
-            return match fs::remove_dir_all(&self.path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(CgroupError::io("remove command cgroup", &self.path, error)),
-            };
         }
-        kill_wait_remove_path_async(&self.path, self.cleanup_timeout).await
+        let deadline = tokio::time::Instant::now() + self.cleanup_timeout;
+        loop {
+            let error = match self.kill_and_check() {
+                Ok(false) => return Ok(()),
+                Ok(true) => CgroupError::new(format!(
+                    "timed out waiting for cgroup {} to become empty",
+                    self.path.display()
+                )),
+                Err(error) => {
+                    // Somebody else already removed the cgroup, so it was empty.
+                    if !self.path.exists() {
+                        return Ok(());
+                    }
+                    error
+                }
+            };
+            if tokio::time::Instant::now() >= deadline {
+                return Err(error);
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    fn kill_and_check(&self) -> Result<bool, CgroupError> {
+        (&self.kill)
+            .write_all(b"1")
+            .map_err(|error| CgroupError::io("kill cgroup", &self.path, error))?;
+        let contents = read_again(&self.events)
+            .map_err(|error| CgroupError::io("read cgroup.events of", &self.path, error))?;
+        match find_value(&contents, "populated") {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => Err(CgroupError::new(format!(
+                "invalid cgroup.events at {}",
+                self.path.display()
+            ))),
+        }
+    }
+
+    /// Removes the cgroup after `kill_and_wait`.
+    pub async fn remove(&self) -> Result<(), CgroupError> {
+        let deadline = tokio::time::Instant::now() + REMOVE_TIMEOUT;
+        loop {
+            #[cfg(test)]
+            let removed = if self.fixture {
+                fs::remove_dir_all(&self.path)
+            } else {
+                fs::remove_dir(&self.path)
+            };
+            #[cfg(not(test))]
+            let removed = fs::remove_dir(&self.path);
+            match removed {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error)
+                    if error.kind() == io::ErrorKind::ResourceBusy
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                }
+                Err(error) => {
+                    return Err(CgroupError::io("remove command cgroup", &self.path, error));
+                }
+            }
+        }
     }
 }
 
+/// Reads an open cgroup file from the start; the kernel then produces its current content.
+fn read_again(mut file: &File) -> io::Result<String> {
+    let mut contents = String::new();
+    file.rewind()?;
+    file.read_to_string(&mut contents)?;
+    Ok(contents)
+}
+
+fn find_value(contents: &str, key: &str) -> Option<u64> {
+    contents.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        match (fields.next(), fields.next(), fields.next()) {
+            (Some(name), Some(value), None) if name == key => value.parse().ok(),
+            _ => None,
+        }
+    })
+}
 fn hash_component(value: &str) -> String {
     let digest = Sha256::digest(value.as_bytes());
     let encoded = crate::hex_string(&digest);
@@ -504,161 +589,10 @@ fn validate_controller_file(path: &Path, state: &str) -> Result<(), CgroupError>
     Ok(())
 }
 
-fn open_writable(path: &Path) -> Result<(), CgroupError> {
-    fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map(|_| ())
-        .map_err(|error| CgroupError::io("open writable cgroup control", path, error))
-}
-
 fn write_control(directory: &Path, name: &str, value: impl AsRef<[u8]>) -> Result<(), CgroupError> {
     let path = directory.join(name);
     fs::write(&path, value).map_err(|error| CgroupError::io("write cgroup control", &path, error))
 }
-
-fn write_existing_control(path: &Path, value: &str) -> Result<(), CgroupError> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(path)
-        .map_err(|error| CgroupError::io("open cgroup control", path, error))?;
-    use std::io::Write as _;
-    file.write_all(value.as_bytes())
-        .map_err(|error| CgroupError::io("write cgroup control", path, error))
-}
-
-fn cgroup_is_populated(path: &Path) -> Result<bool, CgroupError> {
-    let events_path = path.join("cgroup.events");
-    let contents = fs::read_to_string(&events_path)
-        .map_err(|error| CgroupError::io("read cgroup.events", &events_path, error))?;
-    contents
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.split_whitespace();
-            match (fields.next(), fields.next(), fields.next()) {
-                (Some("populated"), Some("0"), None) => Some(false),
-                (Some("populated"), Some("1"), None) => Some(true),
-                _ => None,
-            }
-        })
-        .ok_or_else(|| {
-            CgroupError::new(format!(
-                "invalid cgroup.events at {}",
-                events_path.display()
-            ))
-        })
-}
-
-fn wait_until_empty_blocking(path: &Path, cleanup_timeout: Duration) -> Result<(), CgroupError> {
-    let deadline = Instant::now() + cleanup_timeout;
-    loop {
-        if !cgroup_is_populated(path)? {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(cleanup_timeout_error(path));
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-async fn wait_until_empty_async(path: &Path, cleanup_timeout: Duration) -> Result<(), CgroupError> {
-    let deadline = tokio::time::Instant::now() + cleanup_timeout;
-    loop {
-        if !cgroup_is_populated(path)? {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(cleanup_timeout_error(path));
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-fn kill_wait_remove_path_blocking(
-    path: &Path,
-    cleanup_timeout: Duration,
-) -> Result<(), CgroupError> {
-    let deadline = Instant::now() + cleanup_timeout;
-    loop {
-        write_existing_control(&path.join("cgroup.kill"), "1")?;
-        wait_until_empty_blocking(path, deadline.saturating_duration_since(Instant::now()))?;
-        match fs::remove_dir(path) {
-            Ok(()) => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) if retryable_cgroup_remove(&error) && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => {
-                return Err(CgroupError::io("remove command cgroup", path, error));
-            }
-        }
-    }
-}
-
-async fn kill_wait_remove_path_async(
-    path: &Path,
-    cleanup_timeout: Duration,
-) -> Result<(), CgroupError> {
-    let deadline = tokio::time::Instant::now() + cleanup_timeout;
-    loop {
-        write_existing_control(&path.join("cgroup.kill"), "1")?;
-        wait_until_empty_async(
-            path,
-            deadline.saturating_duration_since(tokio::time::Instant::now()),
-        )
-        .await?;
-        match fs::remove_dir(path) {
-            Ok(()) => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error)
-                if retryable_cgroup_remove(&error) && tokio::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            Err(error) => {
-                return Err(CgroupError::io("remove command cgroup", path, error));
-            }
-        }
-    }
-}
-
-fn retryable_cgroup_remove(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::DirectoryNotEmpty
-        || matches!(error.raw_os_error(), Some(16 | 39))
-}
-
-fn cleanup_timeout_error(path: &Path) -> CgroupError {
-    CgroupError::new(format!(
-        "timed out waiting for cgroup {} to become empty",
-        path.display()
-    ))
-}
-
-fn validate_aggregate_limits(parent: &Path) -> Result<(), CgroupError> {
-    for (file, approved) in [
-        ("pids.max", "512"),
-        ("memory.max", "1073741824"),
-        ("memory.swap.max", "0"),
-        ("cpu.max", "200000 100000"),
-    ] {
-        let path = parent.join(file);
-        let actual = fs::read_to_string(&path)
-            .map_err(|error| CgroupError::io("read aggregate cgroup limit", &path, error))?;
-        if actual.trim() != approved {
-            return Err(CgroupError::new(format!(
-                "aggregate cgroup {} must be {approved}, got {}",
-                path.display(),
-                actual.trim()
-            )));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "c7-test-support")]
-pub mod c7_test_support;
 
 #[cfg(test)]
 mod tests {
@@ -671,17 +605,16 @@ mod tests {
         fs::write(root.path().join("cgroup.controllers"), controllers).unwrap();
         fs::write(root.path().join("cgroup.subtree_control"), controllers).unwrap();
         fs::write(root.path().join("cgroup.procs"), "").unwrap();
+        fs::write(root.path().join("cgroup.kill"), "").unwrap();
         root
     }
 
     #[test]
     fn command_defaults_write_the_approved_limits() {
         let root = fake_root("pids memory cpu");
-        let manager = CgroupManager::validate_fixture(
-            root.path(),
-            CommandLimits::approved_defaults().with_cpu_budget(Duration::from_secs(7)),
-        )
-        .unwrap();
+        let manager =
+            CgroupManager::validate_fixture(root.path(), CommandLimits::approved_defaults())
+                .unwrap();
         let group = manager
             .create(&CommandIdentity::new("namespace", "run", "command"))
             .unwrap();
@@ -706,28 +639,44 @@ mod tests {
             fs::read_to_string(group.path().join("cpu.max")).unwrap(),
             "100000 100000"
         );
-        assert_eq!(manager.limits().cpu_budget, Duration::from_secs(7));
     }
 
     #[test]
-    fn validation_rejects_missing_controller_and_nonwritable_procs() {
+    fn validation_rejects_missing_controller() {
         let missing = fake_root("pids memory");
-        let error = CgroupManager::validate_fixture(
-            missing.path(),
-            CommandLimits::approved_defaults().with_cpu_budget(Duration::from_secs(1)),
-        )
-        .unwrap_err();
+        let error =
+            CgroupManager::validate_fixture(missing.path(), CommandLimits::approved_defaults())
+                .unwrap_err();
         assert!(error.to_string().contains("cpu"));
+    }
 
-        let nonwritable = fake_root("pids memory cpu");
-        fs::remove_file(nonwritable.path().join("cgroup.procs")).unwrap();
-        fs::create_dir(nonwritable.path().join("cgroup.procs")).unwrap();
-        let error = CgroupManager::validate_fixture(
-            nonwritable.path(),
-            CommandLimits::approved_defaults().with_cpu_budget(Duration::from_secs(1)),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("cgroup.procs"));
+    #[test]
+    fn validation_rejects_a_kernel_without_cgroup_kill() {
+        let root = fake_root("pids memory cpu");
+        fs::remove_file(root.path().join("cgroup.kill")).unwrap();
+        let error =
+            CgroupManager::validate_fixture(root.path(), CommandLimits::approved_defaults())
+                .unwrap_err();
+        assert!(error.to_string().contains("Linux 5.14"), "{error}");
+    }
+
+    #[test]
+    fn cpu_budget_is_only_checked_if_it_can_end_the_command() {
+        let mut limits = CommandLimits::approved_defaults();
+        limits.cpu_budget = Duration::from_secs(10);
+        assert_eq!(limits.reachable_cpu_budget(Duration::from_secs(10)), None);
+        assert_eq!(
+            limits.reachable_cpu_budget(Duration::from_secs(11)),
+            Some(Duration::from_secs(10))
+        );
+        limits.cpu_quota_us = limits.cpu_period_us * 2;
+        assert!(
+            limits
+                .reachable_cpu_budget(Duration::from_secs(6))
+                .is_some()
+        );
+        limits.cpu_quota_us = limits.cpu_period_us / 2;
+        assert_eq!(limits.reachable_cpu_budget(Duration::from_secs(20)), None);
     }
 
     #[tokio::test]
@@ -737,14 +686,13 @@ mod tests {
         fs::create_dir(&stale).unwrap();
         fs::write(stale.join("cgroup.kill"), "0").unwrap();
         fs::write(stale.join("cgroup.events"), "populated 0\n").unwrap();
+        fs::write(stale.join("cpu.stat"), "").unwrap();
         let expected_stale = fs::canonicalize(&stale).unwrap();
-        let manager = CgroupManager::validate_fixture(
-            root.path(),
-            CommandLimits::approved_defaults().with_cpu_budget(Duration::from_secs(1)),
-        )
-        .unwrap();
+        let manager =
+            CgroupManager::validate_fixture(root.path(), CommandLimits::approved_defaults())
+                .unwrap();
 
-        manager.recover_stale().unwrap();
+        manager.recover_stale().await.unwrap();
 
         assert!(!stale.exists());
         assert_eq!(manager.fixture_kill_log(), [expected_stale]);
@@ -777,6 +725,20 @@ mod tests {
         assert_eq!(group.cpu_usage().unwrap(), Duration::from_micros(123_456));
     }
 
+    #[test]
+    fn invalid_cpu_stat_is_an_error() {
+        let root = fake_root("pids memory cpu");
+        let manager =
+            CgroupManager::validate_fixture(root.path(), CommandLimits::approved_defaults())
+                .unwrap();
+        let group = manager
+            .create(&CommandIdentity::new("namespace", "run", "cpu"))
+            .unwrap();
+
+        fs::write(group.path().join("cpu.stat"), "usage_usec invalid\n").unwrap();
+        assert!(group.cpu_usage().is_err());
+    }
+
     #[tokio::test]
     async fn command_cleanup_writes_kill_waits_for_populated_zero_and_removes() {
         let root = fake_root("pids memory cpu");
@@ -787,14 +749,13 @@ mod tests {
             .create(&CommandIdentity::new("namespace", "run", "cleanup"))
             .unwrap();
         let path = group.path().to_path_buf();
-        fs::write(path.join("cgroup.kill"), "0").unwrap();
-        fs::write(path.join("cgroup.events"), "populated 0\n").unwrap();
 
-        group.kill_wait_remove_in_place().await.unwrap();
-        group.kill_wait_remove_in_place().await.unwrap();
-
-        assert!(!path.exists());
-        assert_eq!(manager.fixture_kill_log().len(), 1);
+        group.kill_and_wait().await.unwrap();
+        assert_eq!(fs::read_to_string(path.join("cgroup.kill")).unwrap(), "1");
+        for _ in 0..2 {
+            group.remove().await.unwrap();
+            assert!(!path.exists());
+        }
     }
 
     #[tokio::test]
@@ -806,45 +767,10 @@ mod tests {
         let group = manager
             .create(&CommandIdentity::new("namespace", "run", "stuck"))
             .unwrap();
-        let path = group.path().to_path_buf();
-        fs::write(path.join("cgroup.kill"), "0").unwrap();
-        fs::write(path.join("cgroup.events"), "populated 1\n").unwrap();
+        fs::write(group.path().join("cgroup.events"), "populated 1\n").unwrap();
 
-        let error = group.kill_wait_remove().await.unwrap_err();
+        let error = group.kill_and_wait().await.unwrap_err();
 
         assert!(error.to_string().contains("timed out waiting for cgroup"));
-        assert!(path.exists());
-    }
-
-    #[test]
-    fn aggregate_relationship_requires_shared_approved_ancestor() {
-        let fixture = tempdir().unwrap();
-        let aggregate = fixture.path().join("aggregate");
-        let commands = aggregate.join("commands");
-        let runtime = aggregate.join("runtime-service");
-        fs::create_dir_all(&commands).unwrap();
-        fs::create_dir(&runtime).unwrap();
-        fs::write(aggregate.join("cgroup.controllers"), "pids memory cpu").unwrap();
-        fs::write(aggregate.join("cgroup.subtree_control"), "pids memory cpu").unwrap();
-        fs::write(aggregate.join("pids.max"), "512\n").unwrap();
-        fs::write(aggregate.join("memory.max"), "1073741824\n").unwrap();
-        fs::write(aggregate.join("memory.swap.max"), "0\n").unwrap();
-        fs::write(aggregate.join("cpu.max"), "200000 100000\n").unwrap();
-        let config = super::CgroupConfig {
-            root: commands,
-            limits: CommandLimits::approved_defaults(),
-        };
-
-        config
-            .validate_aggregate_relationship(&aggregate, &runtime)
-            .unwrap();
-
-        let unrelated = fixture.path().join("unrelated");
-        fs::create_dir(&unrelated).unwrap();
-        assert!(
-            config
-                .validate_aggregate_relationship(&aggregate, &unrelated)
-                .is_err()
-        );
     }
 }

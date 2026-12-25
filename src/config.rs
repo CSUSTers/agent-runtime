@@ -1,11 +1,12 @@
 use crate::{
-    cgroup::{CgroupConfig, CgroupTopologyConfig, CommandLimits},
-    exec::RlimitSpec,
+    cgroup::{CgroupMode, CgroupTopologyConfig, CommandLimits, ParentLimits},
+    exec::{ReadonlyPath, RlimitSpec},
     fetch_protocol::{FETCH_PROTOCOL_VERSION, SecretString},
 };
-use std::{fmt, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{fmt, io, net::SocketAddr, path::PathBuf, time::Duration};
 
 mod parse;
+mod readonly_paths;
 
 pub(crate) use parse::{
     bounded_duration, bounded_number, load_signing_key, required_absolute_path, required_list,
@@ -22,11 +23,33 @@ const DEFAULT_TRACE_PATH: &str = "logs/runtime-traces.jsonl";
 const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:8080";
 const DEFAULT_MAX_OUTPUT_CHARS: usize = 12_000;
 const MAX_OUTPUT_CHARS_LIMIT: usize = 1024 * 1024;
+const DEFAULT_MAX_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_TRACE_MAX_BYTES: u64 = 50 * 1024 * 1024;
+const DEFAULT_TRACE_MAX_FILES: u32 = 5;
+/// Later deadlines could overflow the clock.
+const MAX_COMMAND_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+/// The kernel accepts no other values.
+const MIN_CPU_TIME_US: u64 = 1000;
+const MAX_CPU_PERIOD_US: u64 = 1_000_000;
+const MAX_CONCURRENT_COMMANDS_LIMIT: u64 = 1024;
+const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 120;
+const DEFAULT_COMMAND_QUEUE_SECS: u64 = 30;
+const MAX_COMMAND_QUEUE_SECS: u64 = 600;
+const DEFAULT_RECOVERY_ATTEMPTS: u32 = 6;
+const MAX_RECOVERY_ATTEMPTS: u32 = 100;
+const DEFAULT_MAX_CONNECTIONS: u32 = 1024;
+const MAX_CONNECTIONS_LIMIT: u32 = 65_536;
+/// Go clients close an idle connection after 90 seconds. This is longer, so that the runtime does
+/// not close a connection while the client is about to use it.
+const DEFAULT_HEADER_TIMEOUT_SECS: u64 = 120;
+const MAX_HEADER_TIMEOUT_SECS: u64 = 3600;
+const MAX_JSON_BODY_BYTES_LIMIT: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ConfiguredSandboxMode {
-    #[default]
+    /// Falls back to proot, whose isolation is weaker.
     Auto,
+    #[default]
     Namespace,
     Proot,
 }
@@ -96,21 +119,46 @@ impl RuntimeFetchConfig {
     }
 }
 
+/// The only setting that the health check command needs.
+pub fn listen_addr(get: impl Fn(&str) -> Option<String>) -> Result<SocketAddr, ConfigError> {
+    optional_string(&get, "AGENT_RUNTIME_ADDR", DEFAULT_LISTEN_ADDR)?
+        .parse()
+        .map_err(|_| ConfigError::new("AGENT_RUNTIME_ADDR must be a socket address"))
+}
+
 pub struct RuntimeConfig {
     pub listen_addr: SocketAddr,
     pub workspace_root: PathBuf,
     pub workspace_max_bytes: u64,
     pub skills_root: Option<PathBuf>,
-    pub cgroup: CgroupConfig,
-    pub cgroup_topology: CgroupTopologyConfig,
-    pub rlimits: RlimitSpec,
+    /// `None` when bash is disabled.
+    pub cgroup: Option<CgroupMode>,
+    pub allow_unlimited_parent: bool,
+    pub command_limits: CommandLimits,
+    /// By default as many processes as the parent cgroup allows all commands together.
+    pub command_nproc: Option<u64>,
+    pub command_nofile: u64,
+    pub command_fsize_bytes: u64,
     pub bash_sandbox: ConfiguredSandboxMode,
     pub bash_landlock: LandlockPolicy,
+    pub sandbox_readonly_paths: Vec<ReadonlyPath>,
     pub fetch: RuntimeFetchConfig,
     pub command_timeout: Duration,
+    /// By default as many as the parent cgroup has room for.
+    pub max_concurrent_commands: Option<u64>,
+    /// How long a command waits for others to end before it is rejected.
+    pub command_queue_timeout: Duration,
+    /// Attempts to make bash available again before the runtime exits; 0 means that it never does.
+    pub bash_recovery_attempts: u32,
+    pub max_connections: u32,
+    pub header_timeout: Duration,
+    pub allow_root: bool,
     pub auth_token: SecretString,
     pub max_output_chars: usize,
-    pub trace_jsonl_path: PathBuf,
+    pub max_json_body_bytes: usize,
+    pub trace_jsonl_path: Option<PathBuf>,
+    pub trace_max_bytes: u64,
+    pub trace_max_files: u32,
     pub exec_helper: Option<PathBuf>,
 }
 
@@ -118,18 +166,15 @@ impl RuntimeConfig {
     pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let defaults = CommandLimits::approved_defaults();
         let rlimit_defaults = RlimitSpec::approved_defaults();
-        let listen_addr = optional_string(&get, "AGENT_RUNTIME_ADDR", DEFAULT_LISTEN_ADDR)?
-            .parse()
-            .map_err(|_| ConfigError::new("AGENT_RUNTIME_ADDR must be a socket address"))?;
+        let listen_addr = listen_addr(&get)?;
         let workspace_root =
             optional_path(&get, "AGENT_RUNTIME_WORKSPACE_ROOT", DEFAULT_WORKSPACE_ROOT)?;
         let skills_root =
             optional_disableable_path(&get, "AGENT_RUNTIME_SKILLS_ROOT", DEFAULT_SKILLS_ROOT)?;
         let trace_jsonl_path =
-            optional_path(&get, "AGENT_RUNTIME_TRACE_JSONL", DEFAULT_TRACE_PATH)?;
-        let cgroup_root = required_absolute_path(&get, "AGENT_RUNTIME_CGROUP_ROOT")?;
-        let aggregate_cgroup_root =
-            required_absolute_path(&get, "AGENT_RUNTIME_CGROUP_AGGREGATE_ROOT")?;
+            optional_disableable_path(&get, "AGENT_RUNTIME_TRACE_JSONL", DEFAULT_TRACE_PATH)?;
+        let bash_enabled = optional_bool(&get, "AGENT_RUNTIME_BASH_ENABLED", true)?;
+        let cgroup = bash_enabled.then(|| cgroup_mode(&get)).transpose()?;
         let workspace_max_bytes =
             required_positive_number(&get, "AGENT_RUNTIME_WORKSPACE_MAX_BYTES")?;
         let auth_token = SecretString::new(required_string(&get, "AGENT_RUNTIME_TOKEN")?);
@@ -142,82 +187,57 @@ impl RuntimeConfig {
             ));
         }
 
-        let command_timeout_secs = bounded_number(
+        let command_timeout = Duration::from_secs(bounded_number(
             &get,
             "AGENT_RUNTIME_COMMAND_TIMEOUT_SECS",
-            defaults.cpu_budget.as_secs(),
-            defaults.cpu_budget.as_secs(),
-        )?;
-        let command_timeout = Duration::from_secs(command_timeout_secs);
-        let cgroup = CgroupConfig {
-            root: cgroup_root.clone(),
-            limits: CommandLimits {
-                pids_max: bounded_number(
-                    &get,
-                    "AGENT_RUNTIME_COMMAND_PIDS_MAX",
-                    defaults.pids_max,
-                    defaults.pids_max,
-                )?,
-                memory_max_bytes: bounded_number(
-                    &get,
-                    "AGENT_RUNTIME_COMMAND_MEMORY_MAX_BYTES",
-                    defaults.memory_max_bytes,
-                    defaults.memory_max_bytes,
-                )?,
-                memory_swap_max_bytes: bounded_nonnegative_number(
-                    &get,
-                    "AGENT_RUNTIME_COMMAND_MEMORY_SWAP_MAX_BYTES",
-                    defaults.memory_swap_max_bytes,
-                    defaults.memory_swap_max_bytes,
-                )?,
-                cpu_quota_us: bounded_number(
-                    &get,
-                    "AGENT_RUNTIME_COMMAND_CPU_QUOTA_US",
-                    defaults.cpu_quota_us,
-                    defaults.cpu_quota_us,
-                )?,
-                cpu_period_us: bounded_number(
-                    &get,
-                    "AGENT_RUNTIME_COMMAND_CPU_PERIOD_US",
-                    defaults.cpu_period_us,
-                    defaults.cpu_period_us,
-                )?,
-                cpu_budget: Duration::from_secs(bounded_number(
-                    &get,
-                    "AGENT_RUNTIME_COMMAND_CPU_BUDGET_SECS",
-                    defaults.cpu_budget.as_secs(),
-                    defaults.cpu_budget.as_secs(),
-                )?),
-                cleanup_timeout: defaults.cleanup_timeout,
-            },
+            DEFAULT_COMMAND_TIMEOUT_SECS,
+            MAX_COMMAND_TIMEOUT_SECS,
+        )?);
+        // The limits without a maximum are compared with the parent cgroup when it is known.
+        let mut command_limits = CommandLimits {
+            pids_max: bounded_number(
+                &get,
+                "AGENT_RUNTIME_COMMAND_PIDS_MAX",
+                defaults.pids_max,
+                u64::MAX,
+            )?,
+            memory_max_bytes: bounded_number(
+                &get,
+                "AGENT_RUNTIME_COMMAND_MEMORY_MAX_BYTES",
+                defaults.memory_max_bytes,
+                u64::MAX,
+            )?,
+            memory_swap_max_bytes: bounded_nonnegative_number(
+                &get,
+                "AGENT_RUNTIME_COMMAND_MEMORY_SWAP_MAX_BYTES",
+                defaults.memory_swap_max_bytes,
+                u64::MAX,
+            )?,
+            cpu_quota_us: cpu_time(
+                &get,
+                "AGENT_RUNTIME_COMMAND_CPU_QUOTA_US",
+                defaults.cpu_quota_us,
+                u64::MAX,
+            )?,
+            cpu_period_us: cpu_time(
+                &get,
+                "AGENT_RUNTIME_COMMAND_CPU_PERIOD_US",
+                defaults.cpu_period_us,
+                MAX_CPU_PERIOD_US,
+            )?,
+            ..defaults
         };
-        if cgroup.limits.cpu_quota_us > cgroup.limits.cpu_period_us {
-            return Err(ConfigError::new(
-                "AGENT_RUNTIME_COMMAND_CPU_QUOTA_US must not exceed AGENT_RUNTIME_COMMAND_CPU_PERIOD_US",
-            ));
-        }
-        let rlimits = RlimitSpec {
-            nproc: bounded_number(
-                &get,
-                "AGENT_RUNTIME_COMMAND_NPROC",
-                rlimit_defaults.nproc,
-                rlimit_defaults.nproc,
-            )?,
-            nofile: bounded_number(
-                &get,
-                "AGENT_RUNTIME_COMMAND_NOFILE",
-                rlimit_defaults.nofile,
-                rlimit_defaults.nofile,
-            )?,
-            fsize_bytes: bounded_number(
-                &get,
-                "AGENT_RUNTIME_COMMAND_FSIZE_BYTES",
-                rlimit_defaults.fsize_bytes,
-                rlimit_defaults.fsize_bytes,
-            )?,
-            core_bytes: 0,
-        };
+        command_limits.cpu_budget =
+            optional_number(&get, "AGENT_RUNTIME_COMMAND_CPU_BUDGET_SECS", u64::MAX)?.map_or_else(
+                || command_limits.max_cpu_time(command_timeout),
+                Duration::from_secs,
+            );
         let fetch = if optional_bool(&get, "AGENT_RUNTIME_FETCH_ENABLED", false)? {
+            if !bash_enabled {
+                return Err(ConfigError::new(
+                    "AGENT_RUNTIME_FETCH_ENABLED=true needs AGENT_RUNTIME_BASH_ENABLED=true, because only commands can use fetch",
+                ));
+            }
             let limits = FetchClaimLimits {
                 protocol_version: FETCH_PROTOCOL_VERSION,
                 policy_version: required_string(&get, "AGENT_FETCH_POLICY_VERSION")?,
@@ -256,15 +276,62 @@ impl RuntimeConfig {
             workspace_max_bytes,
             skills_root,
             cgroup,
-            cgroup_topology: CgroupTopologyConfig {
-                aggregate_root: aggregate_cgroup_root,
-                commands_root: cgroup_root,
-            },
-            rlimits,
+            allow_unlimited_parent: optional_bool(
+                &get,
+                "AGENT_RUNTIME_CGROUP_ALLOW_UNLIMITED_PARENT",
+                false,
+            )?,
+            command_limits,
+            command_nproc: optional_number(&get, "AGENT_RUNTIME_COMMAND_NPROC", u64::MAX)?,
+            command_nofile: bounded_number(
+                &get,
+                "AGENT_RUNTIME_COMMAND_NOFILE",
+                rlimit_defaults.nofile,
+                u64::MAX,
+            )?,
+            command_fsize_bytes: bounded_number(
+                &get,
+                "AGENT_RUNTIME_COMMAND_FSIZE_BYTES",
+                rlimit_defaults.fsize_bytes,
+                u64::MAX,
+            )?,
             bash_sandbox,
             bash_landlock,
+            sandbox_readonly_paths: readonly_paths::parse(
+                &get("AGENT_RUNTIME_SANDBOX_READONLY_PATHS").unwrap_or_default(),
+            )?,
             fetch,
             command_timeout,
+            max_concurrent_commands: optional_number(
+                &get,
+                "AGENT_RUNTIME_MAX_CONCURRENT_COMMANDS",
+                MAX_CONCURRENT_COMMANDS_LIMIT,
+            )?,
+            command_queue_timeout: Duration::from_secs(bounded_nonnegative_number(
+                &get,
+                "AGENT_RUNTIME_COMMAND_QUEUE_SECS",
+                DEFAULT_COMMAND_QUEUE_SECS,
+                MAX_COMMAND_QUEUE_SECS,
+            )?),
+            bash_recovery_attempts: bounded_nonnegative_number(
+                &get,
+                "AGENT_RUNTIME_BASH_RECOVERY_ATTEMPTS",
+                DEFAULT_RECOVERY_ATTEMPTS,
+                MAX_RECOVERY_ATTEMPTS,
+            )?,
+            max_connections: bounded_number(
+                &get,
+                "AGENT_RUNTIME_MAX_CONNECTIONS",
+                default_max_connections(),
+                MAX_CONNECTIONS_LIMIT,
+            )?,
+            header_timeout: Duration::from_secs(bounded_number(
+                &get,
+                "AGENT_RUNTIME_HEADER_TIMEOUT_SECS",
+                DEFAULT_HEADER_TIMEOUT_SECS,
+                MAX_HEADER_TIMEOUT_SECS,
+            )?),
+            allow_root: optional_bool(&get, "AGENT_RUNTIME_ALLOW_ROOT", false)?,
             auth_token,
             max_output_chars: bounded_number(
                 &get,
@@ -272,10 +339,133 @@ impl RuntimeConfig {
                 DEFAULT_MAX_OUTPUT_CHARS,
                 MAX_OUTPUT_CHARS_LIMIT,
             )?,
+            max_json_body_bytes: bounded_number(
+                &get,
+                "AGENT_RUNTIME_MAX_JSON_BODY_BYTES",
+                DEFAULT_MAX_JSON_BODY_BYTES,
+                MAX_JSON_BODY_BYTES_LIMIT,
+            )?,
             trace_jsonl_path,
+            trace_max_bytes: bounded_nonnegative_number(
+                &get,
+                "AGENT_RUNTIME_TRACE_MAX_BYTES",
+                DEFAULT_TRACE_MAX_BYTES,
+                u64::MAX / 2,
+            )?,
+            trace_max_files: bounded_number(
+                &get,
+                "AGENT_RUNTIME_TRACE_MAX_FILES",
+                DEFAULT_TRACE_MAX_FILES,
+                100,
+            )?,
             exec_helper: optional_supplied_path(&get, "AGENT_RUNTIME_EXEC_HELPER")?,
         })
     }
+}
+
+impl RuntimeConfig {
+    /// Creates the workspace root if necessary, and replaces the paths that commands see by their
+    /// real paths. The operator may use symbolic links in them; everything below the workspace and
+    /// skills root is opened without following any.
+    pub fn resolve_roots(&mut self) -> Result<(), ConfigError> {
+        let failed = |name: &str, path: &PathBuf, error: io::Error| {
+            ConfigError::new(format!("{name} {}: {error}", path.display()))
+        };
+        self.workspace_root = std::fs::create_dir_all(&self.workspace_root)
+            .and_then(|()| self.workspace_root.canonicalize())
+            .map_err(|error| failed("workspace root", &self.workspace_root, error))?;
+        if let Some(root) = &mut self.skills_root {
+            match root.canonicalize() {
+                Ok(resolved) => *root = resolved,
+                // The skills directory is optional.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(failed("skills root", root, error)),
+            }
+        }
+        let mut private = vec![self.workspace_root.as_path()];
+        // Commands may read the skills, but not their .env files.
+        private.extend(self.skills_root.as_deref());
+        private.extend(self.trace_jsonl_path.as_deref());
+        if let RuntimeFetchConfig::Enabled {
+            socket_path,
+            hmac_key_file,
+            ..
+        } = &self.fetch
+        {
+            private.extend([socket_path.as_path(), hmac_key_file.as_path()]);
+        }
+        readonly_paths::resolve(&mut self.sandbox_readonly_paths, &private)
+    }
+
+    pub fn rlimits(&self, parent: &ParentLimits) -> RlimitSpec {
+        // Without special rights a process cannot raise a limit that it has inherited.
+        #[cfg(unix)]
+        let inherited = rustix::process::getrlimit(rustix::process::Resource::Nproc)
+            .maximum
+            .unwrap_or(u64::MAX);
+        #[cfg(not(unix))]
+        let inherited = u64::MAX;
+        RlimitSpec {
+            nproc: self
+                .command_nproc
+                .unwrap_or_else(|| parent.command_pids().min(inherited)),
+            nofile: self.command_nofile,
+            fsize_bytes: self.command_fsize_bytes,
+            core_bytes: 0,
+        }
+    }
+}
+
+fn cgroup_mode(get: &impl Fn(&str) -> Option<String>) -> Result<CgroupMode, ConfigError> {
+    let name = "AGENT_RUNTIME_CGROUP_MODE";
+    match optional_string(get, name, "external")?.as_str() {
+        "external" => Ok(CgroupMode::External(CgroupTopologyConfig {
+            aggregate_root: required_absolute_path(get, "AGENT_RUNTIME_CGROUP_AGGREGATE_ROOT")?,
+            commands_root: required_absolute_path(get, "AGENT_RUNTIME_CGROUP_ROOT")?,
+        })),
+        "delegated" => Ok(CgroupMode::Delegated),
+        _ => Err(ConfigError::new(format!(
+            "{name} must be external or delegated"
+        ))),
+    }
+}
+
+fn optional_number(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    maximum: u64,
+) -> Result<Option<u64>, ConfigError> {
+    get(name)
+        .map(|_| bounded_number(get, name, 1, maximum))
+        .transpose()
+}
+
+fn cpu_time(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: u64,
+    maximum: u64,
+) -> Result<u64, ConfigError> {
+    let value = bounded_number(get, name, default, u64::MAX)?;
+    if !(MIN_CPU_TIME_US..=maximum).contains(&value) {
+        return Err(ConfigError::new(format!(
+            "{name} must be between {MIN_CPU_TIME_US} and {maximum}, because the kernel accepts no other values"
+        )));
+    }
+    Ok(value)
+}
+
+/// At most half of the file descriptors. Commands and files need the others.
+fn default_max_connections() -> u32 {
+    #[cfg(unix)]
+    let descriptors = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    #[cfg(not(unix))]
+    let descriptors = None::<u64>;
+    descriptors
+        .and_then(|descriptors| u32::try_from(descriptors / 2).ok())
+        .map_or(DEFAULT_MAX_CONNECTIONS, |half| {
+            half.clamp(1, DEFAULT_MAX_CONNECTIONS)
+        })
 }
 
 impl fmt::Debug for RuntimeConfig {
@@ -287,15 +477,28 @@ impl fmt::Debug for RuntimeConfig {
             .field("workspace_max_bytes", &self.workspace_max_bytes)
             .field("skills_root", &self.skills_root)
             .field("cgroup", &self.cgroup)
-            .field("cgroup_topology", &self.cgroup_topology)
-            .field("rlimits", &self.rlimits)
+            .field("allow_unlimited_parent", &self.allow_unlimited_parent)
+            .field("command_limits", &self.command_limits)
+            .field("command_nproc", &self.command_nproc)
+            .field("command_nofile", &self.command_nofile)
+            .field("command_fsize_bytes", &self.command_fsize_bytes)
             .field("bash_sandbox", &self.bash_sandbox)
             .field("bash_landlock", &self.bash_landlock)
+            .field("sandbox_readonly_paths", &self.sandbox_readonly_paths)
             .field("fetch", &self.fetch)
             .field("command_timeout", &self.command_timeout)
+            .field("max_concurrent_commands", &self.max_concurrent_commands)
+            .field("command_queue_timeout", &self.command_queue_timeout)
+            .field("bash_recovery_attempts", &self.bash_recovery_attempts)
+            .field("max_connections", &self.max_connections)
+            .field("header_timeout", &self.header_timeout)
+            .field("allow_root", &self.allow_root)
             .field("auth_token", &"[REDACTED]")
             .field("max_output_chars", &self.max_output_chars)
+            .field("max_json_body_bytes", &self.max_json_body_bytes)
             .field("trace_jsonl_path", &self.trace_jsonl_path)
+            .field("trace_max_bytes", &self.trace_max_bytes)
+            .field("trace_max_files", &self.trace_max_files)
             .field("exec_helper", &self.exec_helper)
             .finish()
     }

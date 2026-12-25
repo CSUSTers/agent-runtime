@@ -1,29 +1,48 @@
+#[cfg(target_os = "linux")]
+use agent_runtime::cgroup::CgroupConfig;
 use agent_runtime::{
-    AppState, ResolvedSandbox, app,
+    AppState, ResolvedSandbox, RuntimeAuth, app,
+    cgroup::CgroupMode,
     config::{RuntimeConfig, RuntimeFetchConfig},
     exec::{BashHealth, CommandSupervisor},
     namespace_gate::NamespaceGate,
     resolve_sandbox,
     runtime_fetch_proxy::RuntimeFetchProxy,
     runtime_security::RuntimeFetchSecurity,
+    serve::{ConnectionLimits, serve},
     skills::FrozenSkillSnapshot,
     trace::JsonlTraceSink,
     workspace_budget::WorkspaceBudget,
 };
-use std::env;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
+use std::{env, path::Path};
 use tokio::net::TcpListener;
 use tracing_subscriber::{EnvFilter, fmt};
 use zeroize::Zeroize;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    match env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => {}
+        [command] if command == "healthcheck" => {
+            let addr = agent_runtime::config::listen_addr(|name| env::var(name).ok())?;
+            return Ok(agent_runtime::healthcheck::check(addr)?);
+        }
+        _ => anyhow::bail!("usage: agent-runtime [healthcheck]"),
+    }
     ensure_production_platform()?;
     agent_runtime::sandbox::harden_runtime_supervisor()?;
     init_tracing();
 
-    let config = RuntimeConfig::from_env(|name| env::var(name).ok())?;
+    let mut config = RuntimeConfig::from_env(|name| env::var(name).ok())?;
+    #[cfg(unix)]
+    anyhow::ensure!(
+        config.allow_root || !rustix::process::geteuid().is_root(),
+        "the runtime must not run as root, because commands would keep the rights of root in their sandbox; for root without rights on the host, as in a rootless container, set AGENT_RUNTIME_ALLOW_ROOT=true"
+    );
+    config.resolve_roots()?;
+    let config = config;
     let skill_snapshot = FrozenSkillSnapshot::load(config.skills_root.as_deref())?;
     let workspace_budget =
         WorkspaceBudget::new(&config.workspace_root, config.workspace_max_bytes)?;
@@ -49,102 +68,96 @@ async fn main() -> anyhow::Result<()> {
             )
         }
     };
-    #[cfg(target_os = "linux")]
-    let probe = agent_runtime::sandbox::namespace::probe_sandbox(
-        workspace_budget.root(),
-        &exec_helper_path(&config),
-        config.bash_landlock,
-    )
-    .await;
-    #[cfg(not(target_os = "linux"))]
-    let probe = agent_runtime::SandboxProbeResult::default();
-    let (bash_sandbox, command_supervisor, bash_readiness_error) =
-        match resolve_sandbox(config.bash_sandbox, config.bash_landlock, probe) {
-            Ok(sandbox) => {
-                if let Some(reason) = &sandbox.fallback_reason {
-                    tracing::warn!(%reason, "falling back to proot");
-                }
-                let (supervisor, error) = production_command_supervisor(&config).await;
-                (sandbox, supervisor, error)
-            }
-            Err(error) => {
-                tracing::error!(%error, "bash disabled: sandbox unavailable");
-                let sandbox = ResolvedSandbox {
-                    configured: config.bash_sandbox,
-                    landlock_policy: config.bash_landlock,
-                    ..Default::default()
-                };
-                (sandbox, None, format!("bash unavailable: {error}"))
-            }
-        };
-    let bash_health = command_supervisor
-        .as_ref()
-        .map(CommandSupervisor::health)
-        .unwrap_or_else(|| BashHealth::unavailable(bash_readiness_error.clone()));
+    let (bash_sandbox, command_supervisor) = set_up_bash(&config, workspace_budget.root()).await;
+    let (command_supervisor, bash_health) = match command_supervisor {
+        Ok(supervisor) => {
+            let health = supervisor.health();
+            (Some(supervisor), health)
+        }
+        Err(health) => (None, health),
+    };
 
     let state = AppState {
         workspace_root: workspace_budget.root().to_path_buf(),
         skills_root: config.skills_root.clone(),
         skill_snapshot,
-        auth_token: Some(config.auth_token),
+        auth: RuntimeAuth::Token(config.auth_token),
         max_output_chars: config.max_output_chars,
+        max_json_body_bytes: config.max_json_body_bytes,
         command_timeout: config.command_timeout,
-        trace_sink: JsonlTraceSink::new(config.trace_jsonl_path.clone()),
+        trace_sink: match config.trace_jsonl_path {
+            Some(path) => JsonlTraceSink::new(path, config.trace_max_bytes, config.trace_max_files),
+            None => JsonlTraceSink::disabled(),
+        },
         bash_sandbox,
         command_supervisor: command_supervisor.clone(),
         bash_health,
         fetch_proxy: fetch_proxy.clone(),
         require_fetch_for_readiness,
-        bash_readiness_error,
         workspace_budget,
         namespace_gate: NamespaceGate::default(),
+        metrics: Default::default(),
     };
+
+    #[cfg(target_os = "linux")]
+    agent_runtime::self_check::check_at_startup(&state).await;
+    #[cfg(target_os = "linux")]
+    let bash_given_up = agent_runtime::self_check::maintain(
+        state.clone(),
+        agent_runtime::self_check::RecoverySchedule::new(config.bash_recovery_attempts),
+    );
+    #[cfg(not(target_os = "linux"))]
+    let bash_given_up = std::future::pending::<String>();
 
     let listener = TcpListener::bind(config.listen_addr).await?;
     tracing::info!(addr = %config.listen_addr, "agent runtime listening");
     let shutdown_supervisor = command_supervisor.clone();
-    let result = axum::serve(listener, app(state))
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            if let Some(supervisor) = shutdown_supervisor
-                && let Err(error) = supervisor.shutdown().await
-            {
-                tracing::error!(%error, "command shutdown completed with cleanup failure");
-            }
-        })
-        .await;
-    let command_shutdown = match &command_supervisor {
-        Some(supervisor) => supervisor.shutdown().await,
-        None => Ok(()),
+    let limits = ConnectionLimits {
+        max_connections: config.max_connections as usize,
+        header_timeout: config.header_timeout,
     };
-    if let Err(error) = command_shutdown {
-        tracing::error!(%error, "command requests returned with cleanup pending");
-    }
-    let proxy_shutdown = fetch_proxy.shutdown().await;
-    let stale_recovery = recover_only_after_proxy_shutdown(proxy_shutdown, || async {
-        match &command_supervisor {
-            Some(supervisor) => supervisor.recover_stale().await,
-            None => Ok(()),
+    let mut bash_result = Ok(());
+    serve(listener, app(state), limits, async {
+        tokio::select! {
+            () = shutdown_signal() => {}
+            reason = bash_given_up => {
+                tracing::error!(%reason, "bash did not become available again, shutting down");
+                bash_result = Err(anyhow::anyhow!(reason));
+            }
+        }
+        if let Some(supervisor) = shutdown_supervisor {
+            supervisor.shutdown().await;
         }
     })
     .await;
-    result?;
-    stale_recovery?;
-    Ok(())
+    if let Some(supervisor) = &command_supervisor {
+        supervisor.shutdown().await;
+    }
+    let proxy_shutdown = fetch_proxy.shutdown().await;
+    let stale_recovery = match &command_supervisor {
+        Some(supervisor) => supervisor.recover_stale().await,
+        None => Ok(()),
+    };
+    shutdown_result([
+        bash_result,
+        proxy_shutdown.map_err(anyhow::Error::from),
+        stale_recovery.map_err(anyhow::Error::from),
+    ])
 }
 
-async fn recover_only_after_proxy_shutdown<ProxyError, RecoveryError, Recovery, RecoveryFuture>(
-    proxy_shutdown: Result<(), ProxyError>,
-    recovery: Recovery,
-) -> anyhow::Result<()>
-where
-    ProxyError: std::error::Error + Send + Sync + 'static,
-    RecoveryError: std::error::Error + Send + Sync + 'static,
-    Recovery: FnOnce() -> RecoveryFuture,
-    RecoveryFuture: std::future::Future<Output = Result<(), RecoveryError>>,
-{
-    proxy_shutdown.map_err(anyhow::Error::new)?;
-    recovery().await.map_err(anyhow::Error::new)
+/// Every step of the shutdown runs, also after a failed one. This reports all failures together.
+fn shutdown_result<const N: usize>(steps: [anyhow::Result<()>; N]) -> anyhow::Result<()> {
+    let failures = steps
+        .into_iter()
+        .filter_map(Result::err)
+        .map(|error| format!("{error:#}"))
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        failures.is_empty(),
+        "shutdown failed: {}",
+        failures.join("; ")
+    );
+    Ok(())
 }
 
 async fn shutdown_signal() {
@@ -194,48 +207,103 @@ fn exec_helper_path(config: &RuntimeConfig) -> PathBuf {
     })
 }
 
+async fn set_up_bash(
+    config: &RuntimeConfig,
+    workspace_root: &Path,
+) -> (ResolvedSandbox, Result<CommandSupervisor, BashHealth>) {
+    let unavailable = ResolvedSandbox {
+        configured: config.bash_sandbox,
+        landlock_policy: config.bash_landlock,
+        ..Default::default()
+    };
+    let Some(cgroup) = &config.cgroup else {
+        return (unavailable, Err(BashHealth::disabled()));
+    };
+    #[cfg(target_os = "linux")]
+    let probe = agent_runtime::sandbox::namespace::probe_sandbox(
+        workspace_root,
+        &exec_helper_path(config),
+        config.bash_landlock,
+    )
+    .await;
+    #[cfg(not(target_os = "linux"))]
+    let probe = {
+        let _ = workspace_root;
+        agent_runtime::SandboxProbeResult::default()
+    };
+    match resolve_sandbox(config.bash_sandbox, config.bash_landlock, probe) {
+        Ok(mut sandbox) => {
+            sandbox.readonly_paths = config.sandbox_readonly_paths.clone();
+            if let Some(reason) = &sandbox.fallback_reason {
+                tracing::warn!(%reason, "falling back to proot");
+            }
+            if let Some(error) = &sandbox.loopback_error {
+                tracing::warn!(%error, "commands cannot use the loopback network");
+            }
+            (sandbox, production_command_supervisor(config, cgroup).await)
+        }
+        Err(error) => {
+            tracing::error!(%error, "bash disabled: sandbox unavailable");
+            let health = BashHealth::unavailable("bash unavailable: sandbox is unavailable", error);
+            (unavailable, Err(health))
+        }
+    }
+}
+
 async fn production_command_supervisor(
     config: &RuntimeConfig,
-) -> (Option<CommandSupervisor>, String) {
+    cgroup: &CgroupMode,
+) -> Result<CommandSupervisor, BashHealth> {
     #[cfg(target_os = "linux")]
     {
-        if let Err(error) = config.cgroup_topology.validate_runtime() {
-            let message = format!("bash unavailable: runtime cgroup topology is invalid: {error}");
-            tracing::error!(%error, "bash disabled: runtime cgroup topology validation failed");
-            return (None, message);
-        }
-        let exec_helper = exec_helper_path(config);
+        let limits = &config.command_limits;
+        let (commands_root, parent) = cgroup
+            .prepare(limits, config.allow_unlimited_parent)
+            .map_err(|error| {
+                tracing::error!(%error, "bash disabled: runtime cgroup topology validation failed");
+                BashHealth::unavailable(
+                    "bash unavailable: runtime cgroup topology is invalid",
+                    error.to_string(),
+                )
+            })?;
+        let max_concurrent = config
+            .max_concurrent_commands
+            .unwrap_or_else(|| parent.max_concurrent_commands(limits));
         match CommandSupervisor::production_with_rlimits(
-            config.cgroup.clone(),
-            config.rlimits.clone(),
-            exec_helper,
+            CgroupConfig {
+                root: commands_root,
+                limits: limits.clone(),
+            },
+            config.rlimits(&parent),
+            exec_helper_path(config),
         ) {
             Ok(supervisor) => match supervisor.recover_stale().await {
-                Ok(()) => (Some(supervisor), String::new()),
+                Ok(()) => Ok(supervisor
+                    .with_max_concurrent(max_concurrent as usize, config.command_queue_timeout)),
                 Err(error) => {
                     tracing::error!(%error, "bash disabled: stale cgroup recovery failed");
-                    (
-                        None,
-                        format!("bash unavailable: stale cgroup recovery failed: {error}"),
-                    )
+                    Err(BashHealth::unavailable(
+                        "bash unavailable: stale cgroup recovery failed",
+                        error.to_string(),
+                    ))
                 }
             },
             Err(error) => {
                 tracing::error!(%error, "bash disabled: cgroup v2 delegation is not ready");
-                (
-                    None,
-                    format!("bash unavailable: cgroup v2 delegation is not ready: {error}"),
-                )
+                Err(BashHealth::unavailable(
+                    "bash unavailable: cgroup v2 delegation is not ready",
+                    error.to_string(),
+                ))
             }
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = config;
-        (
-            None,
-            "bash unavailable: agent runtime production execution requires Linux".to_string(),
-        )
+        let _ = (config, cgroup);
+        Err(BashHealth::unavailable(
+            "bash unavailable: agent runtime production execution requires Linux",
+            "",
+        ))
     }
 }
 
@@ -248,11 +316,7 @@ fn init_tracing() {
 mod tests {
     #[cfg(not(target_os = "linux"))]
     use super::ensure_production_platform;
-    use super::recover_only_after_proxy_shutdown;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use super::shutdown_result;
 
     #[cfg(not(target_os = "linux"))]
     #[test]
@@ -263,21 +327,18 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn proxy_shutdown_failure_prevents_stale_recovery() {
-        let recoveries = Arc::new(AtomicUsize::new(0));
-        let observed = Arc::clone(&recoveries);
-
-        let result = recover_only_after_proxy_shutdown(
-            Err(std::io::Error::other("redacted proxy shutdown failure")),
-            move || async move {
-                observed.fetch_add(1, Ordering::SeqCst);
-                Ok::<(), std::io::Error>(())
-            },
-        )
-        .await;
-
-        assert!(result.is_err());
-        assert_eq!(recoveries.load(Ordering::SeqCst), 0);
+    #[test]
+    fn shutdown_reports_all_failures() {
+        assert!(shutdown_result([Ok(()), Ok(())]).is_ok());
+        let error = shutdown_result([
+            Err(anyhow::anyhow!("fetch proxy")),
+            Ok(()),
+            Err(anyhow::anyhow!("stale cgroup")),
+        ])
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "shutdown failed: fetch proxy; stale cgroup"
+        );
     }
 }

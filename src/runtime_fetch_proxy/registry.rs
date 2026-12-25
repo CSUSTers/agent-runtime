@@ -2,9 +2,7 @@ use super::{
     ProxyInner,
     lifecycle::{CommandBindingPhase, ControlReaderOutcome, GuardianReceipt, GuardianTaskOutcome},
 };
-use crate::{
-    exec::BashHealth, runtime_security::IssuedFetchCommand, workspace_budget::WorkspaceBudget,
-};
+use crate::{runtime_security::IssuedFetchCommand, workspace_budget::WorkspaceBudget};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, Weak},
@@ -33,7 +31,6 @@ pub(super) struct BindingContext {
     pub(super) phase: Arc<Mutex<CommandBindingPhase>>,
     pub(super) namespace_key: String,
     pub(super) workspace_budget: WorkspaceBudget,
-    pub(super) health: BashHealth,
     pub(super) issued: Option<IssuedFetchCommand>,
     pub(super) broker_socket: Option<PathBuf>,
     #[cfg(target_os = "linux")]

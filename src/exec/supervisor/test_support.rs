@@ -1,157 +1,78 @@
 use super::*;
+use crate::cgroup::CommandLimits;
+
+/// Command cgroups in an ordinary directory, with the control files that the kernel provides.
+pub(in crate::exec) fn fixture_cgroups(root: &Path) -> CgroupManager {
+    for (name, content) in [
+        ("cgroup.controllers", "pids memory cpu"),
+        ("cgroup.subtree_control", "pids memory cpu"),
+        ("cgroup.procs", ""),
+        ("cgroup.kill", ""),
+    ] {
+        std::fs::write(root.join(name), content).unwrap();
+    }
+    let limits = CommandLimits {
+        cleanup_timeout: Duration::from_millis(200),
+        ..CommandLimits::approved_defaults()
+    };
+    CgroupManager::validate_fixture(root, limits).unwrap()
+}
+
+/// Identity of the commands started with [`CommandSupervisor::start`].
+pub(in crate::exec) fn test_identity() -> CommandIdentity {
+    CommandIdentity::new("namespace", "run", "command")
+}
 
 impl CommandSupervisor {
-    #[cfg(all(feature = "c7-test-support", target_os = "linux"))]
-    pub(in crate::exec) fn test_production_with_spawn_controls(
-        cgroups: CgroupManager,
-        exec_helper: PathBuf,
-        spawn_controls: SpawnControls,
-    ) -> Self {
-        Self {
-            inner: Arc::new(SupervisorInner {
-                backend: SupervisorBackend::Production {
-                    cgroups,
-                    exec_helper,
-                    rlimits: RlimitSpec::approved_defaults(),
-                    spawn_controls,
-                },
-                sequence: AtomicU64::new(0),
-                health: BashHealth::ready(),
-                deferred: DeferredCleanupRegistry::default(),
-            }),
-        }
+    #[cfg(target_os = "linux")]
+    pub(in crate::exec) fn test_production(cgroups: CgroupManager, exec_helper: PathBuf) -> Self {
+        Self::with_backend(SupervisorBackend::Production(ProductionBackend {
+            cgroups,
+            exec_helper,
+            rlimits: RlimitSpec::approved_defaults(),
+        }))
     }
 
     pub fn test_direct() -> Self {
-        Self::test_direct_with_cpu_budget(None)
+        Self::test_direct_with_exec_status(DirectExecStatus::Payload(
+            status::EXEC_STATUS_READY.to_vec(),
+        ))
     }
 
-    pub(in crate::exec) fn test_direct_with_cpu_budget(cpu_budget: Option<Duration>) -> Self {
-        Self::test_direct_with_faults(cpu_budget, DirectSupervisorFaults::default())
+    pub(in crate::exec) fn test_direct_with_exec_status(exec_status: DirectExecStatus) -> Self {
+        Self::with_backend(SupervisorBackend::Direct(DirectBackend {
+            cgroups: None,
+            cpu_budget: Duration::MAX,
+            exec_status,
+        }))
     }
 
-    #[cfg(test)]
-    pub(in crate::exec) fn test_direct_with_exec_failure_stage(
-        stage: ExecInitFailureStage,
+    pub(in crate::exec) fn test_direct_with_cgroups(
+        cgroups: CgroupManager,
+        cpu_budget: Duration,
     ) -> Self {
-        Self::test_direct_with_faults(
-            None,
-            DirectSupervisorFaults {
-                exec_status: Some(DirectExecStatus::Failure(stage)),
-                ..DirectSupervisorFaults::default()
-            },
-        )
+        Self::with_backend(SupervisorBackend::Direct(DirectBackend {
+            cgroups: Some(cgroups),
+            cpu_budget,
+            exec_status: DirectExecStatus::Payload(status::EXEC_STATUS_READY.to_vec()),
+        }))
     }
 
-    #[cfg(test)]
-    pub(in crate::exec) fn test_direct_with_exec_status_payload(payload: Vec<u8>) -> Self {
-        Self::test_direct_with_faults(
-            None,
-            DirectSupervisorFaults {
-                exec_status: Some(DirectExecStatus::Payload(payload)),
-                ..DirectSupervisorFaults::default()
-            },
-        )
+    fn with_backend(backend: SupervisorBackend) -> Self {
+        Self::new(SupervisorInner {
+            backend: Arc::new(backend),
+            health: BashHealth::ready(),
+            leftovers: Leftovers::default(),
+        })
     }
 
-    #[cfg(test)]
-    pub(in crate::exec) fn test_direct_with_exec_status_timeout() -> Self {
-        Self::test_direct_with_faults(
-            None,
-            DirectSupervisorFaults {
-                exec_status: Some(DirectExecStatus::Pending),
-                ..DirectSupervisorFaults::default()
-            },
-        )
-    }
-
-    #[cfg(test)]
-    pub(in crate::exec) fn test_direct_with_exec_status_read_error() -> Self {
-        Self::test_direct_with_faults(
-            None,
-            DirectSupervisorFaults {
-                exec_status: Some(DirectExecStatus::ReadError),
-                ..DirectSupervisorFaults::default()
-            },
-        )
-    }
-
-    #[cfg(test)]
-    pub(in crate::exec) fn test_direct_with_helper_launch_failure(
-        fault: HelperLaunchFault,
-    ) -> Self {
-        Self::test_direct_with_faults(
-            None,
-            DirectSupervisorFaults {
-                helper_launch: Some(fault),
-                ..DirectSupervisorFaults::default()
-            },
-        )
-    }
-
-    #[cfg(test)]
-    pub(in crate::exec) fn test_direct_with_cgroup_create_failure() -> Self {
-        Self::test_direct_with_faults(
-            None,
-            DirectSupervisorFaults {
-                cgroup_create: true,
-                ..DirectSupervisorFaults::default()
-            },
-        )
-    }
-
-    #[cfg(test)]
-    pub(in crate::exec) fn test_direct_with_cpu_read_failure() -> Self {
-        Self::test_direct_with_faults(
-            Some(Duration::from_millis(20)),
-            DirectSupervisorFaults {
-                cpu_read: true,
-                ..DirectSupervisorFaults::default()
-            },
-        )
-    }
-
-    pub(in crate::exec) fn test_direct_with_trace(
-        cgroup_cleanup: bool,
-    ) -> (Self, Arc<Mutex<Vec<&'static str>>>) {
-        let trace = Arc::new(Mutex::new(Vec::new()));
-        let supervisor = Self::test_direct_with_faults(
-            None,
-            DirectSupervisorFaults {
-                trace: Some(Arc::clone(&trace)),
-                cgroup_cleanup,
-                ..DirectSupervisorFaults::default()
-            },
-        );
-        (supervisor, trace)
-    }
-
-    pub(in crate::exec) fn test_direct_with_cleanup_probe()
-    -> (Self, Arc<Mutex<Vec<&'static str>>>, Arc<CleanupProbe>) {
-        let trace = Arc::new(Mutex::new(Vec::new()));
-        let cleanup_probe = Arc::new(CleanupProbe::default());
-        let supervisor = Self::test_direct_with_faults(
-            None,
-            DirectSupervisorFaults {
-                trace: Some(Arc::clone(&trace)),
-                cleanup_probe: Some(Arc::clone(&cleanup_probe)),
-                ..DirectSupervisorFaults::default()
-            },
-        );
-        (supervisor, trace, cleanup_probe)
-    }
-
-    fn test_direct_with_faults(
-        cpu_budget: Option<Duration>,
-        faults: DirectSupervisorFaults,
-    ) -> Self {
-        Self {
-            inner: Arc::new(SupervisorInner {
-                backend: SupervisorBackend::Direct { cpu_budget, faults },
-                sequence: AtomicU64::new(0),
-                health: BashHealth::ready(),
-                deferred: DeferredCleanupRegistry::default(),
-            }),
-        }
+    pub(in crate::exec) async fn start(
+        &self,
+        target: ExecTarget,
+        env: Vec<(String, String)>,
+        timeout: Duration,
+    ) -> Result<CommandHandle, SupervisorError> {
+        self.start_command(test_identity(), target, env, timeout, 12_000, None)
+            .await
     }
 }

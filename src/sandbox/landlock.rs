@@ -1,4 +1,4 @@
-use crate::config::LandlockPolicy;
+use crate::{config::LandlockPolicy, exec::ReadonlyPath};
 use rustix::fs::{Mode, OFlags, open};
 use std::{
     io,
@@ -14,6 +14,7 @@ const REMOVE_DIR: u64 = 1 << 4;
 const REMOVE_FILE: u64 = 1 << 5;
 const MAKE_DIR: u64 = 1 << 7;
 const MAKE_REG: u64 = 1 << 8;
+const MAKE_SOCK: u64 = 1 << 9;
 const MAKE_FIFO: u64 = 1 << 10;
 const MAKE_SYM: u64 = 1 << 12;
 const REFER: u64 = 1 << 13;
@@ -21,6 +22,7 @@ const TRUNCATE: u64 = 1 << 14;
 const IOCTL_DEV: u64 = 1 << 15;
 const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1;
 const SCOPE_SIGNAL: u64 = 2;
+const SCOPE_ABI: u32 = 6;
 
 #[repr(C)]
 struct RulesetAttr {
@@ -43,11 +45,11 @@ pub fn probe_abi() -> io::Result<u32> {
     u32::try_from(abi).map_err(|_| io::Error::last_os_error())
 }
 
-pub fn apply_for_namespace(policy: LandlockPolicy) -> Result<u32, String> {
+pub fn apply_for_namespace(policy: LandlockPolicy, extra: &[ReadonlyPath]) -> io::Result<u32> {
     if policy == LandlockPolicy::Off {
         return Ok(0);
     }
-    match probe_abi().and_then(restrict) {
+    match probe_abi().and_then(|abi| restrict(abi, extra)) {
         Ok(abi) => Ok(abi),
         Err(error)
             if policy == LandlockPolicy::Auto
@@ -55,11 +57,11 @@ pub fn apply_for_namespace(policy: LandlockPolicy) -> Result<u32, String> {
         {
             Ok(0)
         }
-        Err(error) => Err(format!("Landlock: {error}")),
+        Err(error) => Err(error),
     }
 }
 
-fn restrict(abi: u32) -> io::Result<u32> {
+fn restrict(abi: u32, extra: &[ReadonlyPath]) -> io::Result<u32> {
     let handled_access_fs = match abi {
         0 => return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
         1 => REFER - 1,
@@ -70,18 +72,14 @@ fn restrict(abi: u32) -> io::Result<u32> {
     let attr = RulesetAttr {
         handled_access_fs,
         handled_access_net: 0,
-        scoped: if abi >= 6 {
+        scoped: if abi >= SCOPE_ABI {
             SCOPE_SIGNAL | SCOPE_ABSTRACT_UNIX_SOCKET
         } else {
             0
         },
     };
-    let fd = unsafe { libc::syscall(444, &attr, size_of::<RulesetAttr>(), 0_u32) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let ruleset = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-    let allow = |path: &str, access: u64| -> io::Result<()> {
+    let ruleset = create_ruleset(&attr)?;
+    let allow = |path: &Path, access: u64| -> io::Result<()> {
         let parent = open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?;
         let rule = PathBeneathAttr {
             allowed_access: access & handled_access_fs,
@@ -93,9 +91,9 @@ fn restrict(abi: u32) -> io::Result<u32> {
         Ok(())
     };
     let read = READ_FILE | READ_DIR;
-    for path in ["/workspace", "/tmp"] {
+    for path in ["/workspace", "/tmp", "/dev/shm"] {
         allow(
-            path,
+            Path::new(path),
             read | EXECUTE
                 | WRITE_FILE
                 | REMOVE_FILE
@@ -104,26 +102,57 @@ fn restrict(abi: u32) -> io::Result<u32> {
                 | MAKE_DIR
                 | MAKE_SYM
                 | MAKE_FIFO
+                | MAKE_SOCK
                 | REFER
                 | TRUNCATE,
         )?;
     }
-    for path in ["/bin", "/usr", "/lib", "/lib64"] {
+    for path in ["/bin", "/usr", "/lib", "/lib64", "/skills"] {
         if Path::new(path).try_exists()? {
-            allow(path, read | EXECUTE)?;
+            allow(Path::new(path), read | EXECUTE)?;
         }
     }
-    for path in ["/etc", "/skills", "/proc"] {
-        if path != "/skills" || Path::new(path).try_exists()? {
-            allow(path, read)?;
-        }
+    for ReadonlyPath { sandbox, .. } in extra {
+        // The kernel rejects rights for directories on a file.
+        let list = if sandbox.is_dir() { READ_DIR } else { 0 };
+        allow(sandbox, READ_FILE | EXECUTE | list)?;
     }
-    allow("/dev", READ_DIR)?;
+    for path in ["/etc", "/proc"] {
+        allow(Path::new(path), read)?;
+    }
+    // Names only. Every directory below allows this, too.
+    allow(Path::new("/"), READ_DIR)?;
     for path in ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"] {
-        allow(path, READ_FILE | WRITE_FILE | TRUNCATE)?;
+        allow(Path::new(path), READ_FILE | WRITE_FILE | TRUNCATE)?;
     }
+    enforce(&ruleset)?;
+    Ok(abi)
+}
+
+/// Keeps commands without their own PID namespace from signaling the runtime and other commands.
+/// Older kernels than 6.12 cannot do this.
+pub fn scope_signals(policy: LandlockPolicy) -> io::Result<()> {
+    if policy == LandlockPolicy::Off || !probe_abi().is_ok_and(|abi| abi >= SCOPE_ABI) {
+        return Ok(());
+    }
+    enforce(&create_ruleset(&RulesetAttr {
+        handled_access_fs: 0,
+        handled_access_net: 0,
+        scoped: SCOPE_SIGNAL | SCOPE_ABSTRACT_UNIX_SOCKET,
+    })?)
+}
+
+fn create_ruleset(attr: &RulesetAttr) -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::syscall(444, attr, size_of::<RulesetAttr>(), 0_u32) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+fn enforce(ruleset: &OwnedFd) -> io::Result<()> {
     if unsafe { libc::syscall(446, ruleset.as_raw_fd(), 0_u32) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(abi)
+    Ok(())
 }

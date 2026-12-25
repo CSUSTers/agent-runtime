@@ -1,8 +1,5 @@
 mod syscalls;
 
-#[cfg(all(feature = "c7-test-support", target_os = "linux"))]
-pub(crate) mod c7_test_support;
-
 use self::syscalls::RealFdSyscalls;
 use super::super::{COMMAND_CONTROL_FD, EXEC_CONFIG_FD, EXEC_STATUS_FD};
 use std::io;
@@ -75,6 +72,9 @@ pub(crate) trait FdSyscalls {
 ///
 /// Must only be invoked inside a single-threaded child immediately before `exec`, with three
 /// distinct open file descriptors owned by the caller for transfer to the helper process.
+/// Because the child may be forked from a multi-threaded process, this function and everything
+/// it calls must only make async-signal-safe calls: no allocation, no locks, no logging, no
+/// panics.
 pub unsafe fn install_exec_fds(
     config_source: i32,
     control_source: i32,

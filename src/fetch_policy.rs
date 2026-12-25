@@ -5,7 +5,7 @@ mod redirect;
 mod target;
 
 pub use budget::BudgetTracker;
-pub use header::{HeaderPolicy, ReviewedHeaders};
+pub use header::{DEFAULT_USER_AGENT, HeaderPolicy, ReviewedHeaders};
 pub use redirect::{BodyReplay, RedirectDecision, RedirectPolicy};
 pub use target::{
     ApprovedTarget, NeedsFreshResolution, Origin, RetryTarget, ReviewedTarget, TargetHost,
@@ -20,7 +20,6 @@ pub struct PolicyConfig {
     pub deny_cidrs: Vec<IpNet>,
     pub credential_header_names: Vec<String>,
     pub request_header_bytes: u64,
-    pub request_body_bytes: u64,
     pub response_header_bytes: u64,
     pub response_network_bytes: u64,
     pub response_decoded_bytes: u64,
@@ -34,7 +33,6 @@ impl PolicyConfig {
             deny_cidrs: Vec::new(),
             credential_header_names: Vec::new(),
             request_header_bytes: 32 * 1024,
-            request_body_bytes: 8 * 1024 * 1024,
             response_header_bytes: 32 * 1024,
             response_network_bytes: 16 * 1024 * 1024,
             response_decoded_bytes: 32 * 1024 * 1024,
@@ -58,7 +56,6 @@ pub enum PolicyCode {
     ForbiddenHeader,
     BudgetExceeded,
     DecompressionRatioExceeded,
-    ArithmeticOverflow,
     TooManyRedirects,
     HttpsDowngrade,
     BodyNotReplayable,

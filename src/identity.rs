@@ -1,4 +1,4 @@
-use crate::{CommonRequest, RuntimeError};
+use crate::{CommonRequest, RuntimeError, error::ErrorCode};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -56,12 +56,16 @@ fn validate_identity_value(
     maximum_bytes: usize,
 ) -> Result<(), RuntimeError> {
     if value.trim().is_empty() {
-        return Err(RuntimeError::bad_request(format!("{name} is empty")));
+        return Err(RuntimeError::new(
+            ErrorCode::InvalidArgument,
+            format!("{name} is empty"),
+        ));
     }
     if value.len() > maximum_bytes {
-        return Err(RuntimeError::bad_request(format!(
-            "{name} exceeds {maximum_bytes} bytes"
-        )));
+        return Err(RuntimeError::new(
+            ErrorCode::InvalidArgument,
+            format!("{name} exceeds {maximum_bytes} bytes"),
+        ));
     }
     Ok(())
 }

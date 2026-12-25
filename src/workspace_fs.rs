@@ -1,7 +1,11 @@
 use crate::{
     AppState, CommonRequest, EditRequest, GrepRequest, ReadBytesRequest, ReadRequest, ResetRequest,
     ResetResponse, RuntimeError, TextResponse, WriteBytesResponse, WriteRequest,
-    identity::RuntimeIdentity, scan, workspace_budget::Reservation,
+    error::ErrorCode,
+    identity::RuntimeIdentity,
+    namespace_gate::{NamespaceLease, spawn_leased_blocking},
+    scan,
+    workspace_budget::Reservation,
 };
 use axum::{
     body::Body,
@@ -80,7 +84,8 @@ pub(crate) fn is_dotenv_component(name: &OsStr) -> bool {
 
 pub(crate) fn reject_skills_dotenv(components: &[OsString]) -> Result<(), RuntimeError> {
     if components.iter().any(|c| is_dotenv_component(c)) {
-        return Err(RuntimeError::forbidden(
+        return Err(RuntimeError::new(
+            ErrorCode::PathNotAllowed,
             "access to skill .env files is forbidden",
         ));
     }
@@ -94,6 +99,16 @@ pub(crate) fn is_symlink_loop(error: &io::Error) -> bool {
 
 #[cfg(not(unix))]
 pub(crate) fn is_symlink_loop(_error: &io::Error) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn is_socket_open_error(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(rustix::io::Errno::NXIO.raw_os_error())
+}
+
+#[cfg(not(unix))]
+fn is_socket_open_error(_error: &io::Error) -> bool {
     false
 }
 
@@ -140,8 +155,12 @@ pub(crate) fn adjacent_temporary_name_io(destination: &OsStr) -> io::Result<OsSt
 }
 
 fn adjacent_temporary_name(destination: &OsStr) -> Result<OsString, RuntimeError> {
-    adjacent_temporary_name_io(destination)
-        .map_err(|_| RuntimeError::internal("create workspace temporary name failed"))
+    adjacent_temporary_name_io(destination).map_err(|_| {
+        RuntimeError::new(
+            ErrorCode::Internal,
+            "create workspace temporary name failed",
+        )
+    })
 }
 
 pub(crate) fn open_regular_file_nofollow(parent: &Dir, name: &OsStr) -> io::Result<std::fs::File> {
@@ -203,18 +222,25 @@ fn split_virtual_target(
     }
     if raw == "/skills" {
         if state.skills_root.is_none() {
-            return Err(RuntimeError::bad_request("skills root is disabled"));
+            return Err(RuntimeError::new(
+                ErrorCode::PathNotFound,
+                "skills root is disabled",
+            ));
         }
         return Ok((true, PathBuf::new()));
     }
     if let Some(rest) = raw.strip_prefix("/skills/") {
         if state.skills_root.is_none() {
-            return Err(RuntimeError::bad_request("skills root is disabled"));
+            return Err(RuntimeError::new(
+                ErrorCode::PathNotFound,
+                "skills root is disabled",
+            ));
         }
         return Ok((true, PathBuf::from(rest)));
     }
     if raw.starts_with('/') {
-        return Err(RuntimeError::forbidden(
+        return Err(RuntimeError::new(
+            ErrorCode::PathNotAllowed,
             "absolute paths must be under /workspace or /skills",
         ));
     }
@@ -228,13 +254,22 @@ fn split_virtual_target(
 }
 
 fn path_components(relative: &Path) -> Result<Vec<OsString>, RuntimeError> {
+    if relative.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(RuntimeError::new(
+            ErrorCode::InvalidArgument,
+            "path contains a NUL byte",
+        ));
+    }
     let mut components = Vec::new();
     for component in relative.components() {
         match component {
             Component::Normal(name) => components.push(name.to_os_string()),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(RuntimeError::forbidden("path traversal is not allowed"));
+                return Err(RuntimeError::new(
+                    ErrorCode::PathNotAllowed,
+                    "path traversal is not allowed",
+                ));
             }
         }
     }
@@ -247,36 +282,64 @@ fn workspace_write_components(
     raw: &str,
 ) -> Result<Vec<OsString>, RuntimeError> {
     let VirtualTarget::Workspace(components) = resolve_virtual_target(state, common, raw)? else {
-        return Err(RuntimeError::forbidden("skills are read-only"));
+        return Err(RuntimeError::new(
+            ErrorCode::PathNotAllowed,
+            "skills are read-only",
+        ));
     };
     if components.is_empty() {
-        return Err(RuntimeError::bad_request("write target must name a file"));
+        return Err(RuntimeError::new(
+            ErrorCode::WrongFileType,
+            "write target must name a file",
+        ));
     }
     Ok(components)
 }
 
-fn classify_nofollow_dir_error(error: io::Error) -> RuntimeError {
-    if error.kind() == io::ErrorKind::NotFound {
-        RuntimeError::bad_request(format!("path not found: {error}"))
-    } else if error.kind() == io::ErrorKind::NotADirectory || is_symlink_loop(&error) {
-        RuntimeError::forbidden(format!("resolved path escapes namespace: {error}"))
-    } else if error.kind() == io::ErrorKind::PermissionDenied {
-        RuntimeError::forbidden(format!("path access denied: {error}"))
-    } else {
-        RuntimeError::bad_request(format!("path cannot be opened: {error}"))
-    }
+/// Turns a file system error into the code that tells the caller what to do about it.
+fn io_error(context: &str, error: io::Error) -> RuntimeError {
+    use io::ErrorKind;
+
+    let code = match error.kind() {
+        ErrorKind::NotFound => {
+            return RuntimeError::new(
+                ErrorCode::PathNotFound,
+                format!("{context}: path not found"),
+            );
+        }
+        _ if is_symlink_loop(&error) => {
+            return RuntimeError::new(
+                ErrorCode::PathNotAllowed,
+                format!("{context}: path is a symbolic link"),
+            );
+        }
+        ErrorKind::PermissionDenied => ErrorCode::PermissionDenied,
+        // `open_regular_file_nofollow` reports special files as invalid input.
+        ErrorKind::NotADirectory | ErrorKind::IsADirectory | ErrorKind::InvalidInput => {
+            ErrorCode::WrongFileType
+        }
+        _ if is_socket_open_error(&error) => ErrorCode::WrongFileType,
+        ErrorKind::InvalidFilename => ErrorCode::NameTooLong,
+        ErrorKind::InvalidData => ErrorCode::NotUtf8,
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => ErrorCode::DiskFull,
+        _ => return RuntimeError::internal(context, error),
+    };
+    RuntimeError::new(code, format!("{context}: {error}"))
 }
 
-fn classify_nofollow_file_error(prefix: &str, error: io::Error) -> RuntimeError {
-    if error.kind() == io::ErrorKind::NotFound {
-        RuntimeError::bad_request(format!("{prefix}: path not found"))
-    } else if is_symlink_loop(&error) {
-        RuntimeError::forbidden(format!("{prefix}: path is a symbolic link"))
-    } else if error.kind() == io::ErrorKind::PermissionDenied {
-        RuntimeError::forbidden(format!("{prefix}: {error}"))
-    } else {
-        RuntimeError::bad_request(format!("{prefix}: {error}"))
+/// Opening a symbolic link and opening a regular file as a directory fail with the same system
+/// error, so the entry is inspected again to tell them apart.
+fn directory_error(parent: &Dir, name: &Path, error: io::Error) -> RuntimeError {
+    if parent
+        .symlink_metadata(name)
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        return RuntimeError::new(
+            ErrorCode::PathNotAllowed,
+            "resolved path escapes namespace: a directory in the path is a symbolic link",
+        );
     }
+    io_error("open directory failed", error)
 }
 
 pub(crate) fn open_workspace_namespace_nofollow(
@@ -285,9 +348,10 @@ pub(crate) fn open_workspace_namespace_nofollow(
     create_namespace: bool,
 ) -> Result<Dir, RuntimeError> {
     let root = Dir::open_ambient_dir(workspace_root, ambient_authority())
-        .map_err(|error| RuntimeError::internal(format!("open workspace root failed: {error}")))?;
-    open_or_create_dir_nofollow(&root, Path::new(namespace), create_namespace)
-        .map_err(classify_nofollow_dir_error)
+        .map_err(|error| RuntimeError::internal("open workspace root failed", error))?;
+    let namespace = Path::new(namespace);
+    open_or_create_dir_nofollow(&root, namespace, create_namespace)
+        .map_err(|error| directory_error(&root, namespace, error))
 }
 
 pub(crate) fn open_workspace_dir_nofollow(
@@ -299,8 +363,9 @@ pub(crate) fn open_workspace_dir_nofollow(
     let mut directory =
         open_workspace_namespace_nofollow(workspace_root, namespace, create_parents)?;
     for component in components {
-        directory = open_or_create_dir_nofollow(&directory, Path::new(component), create_parents)
-            .map_err(classify_nofollow_dir_error)?;
+        let component = Path::new(component);
+        directory = open_or_create_dir_nofollow(&directory, component, create_parents)
+            .map_err(|error| directory_error(&directory, component, error))?;
     }
     Ok(directory)
 }
@@ -313,27 +378,33 @@ fn open_workspace_file_parent_nofollow(
 ) -> Result<(Dir, OsString), RuntimeError> {
     let (file_name, parent_components) = components
         .split_last()
-        .ok_or_else(|| RuntimeError::bad_request("target must name a file"))?;
+        .ok_or_else(|| RuntimeError::new(ErrorCode::WrongFileType, "target must name a file"))?;
     let directory =
         open_workspace_dir_nofollow(workspace_root, namespace, parent_components, create_parents)?;
     Ok((directory, file_name.clone()))
 }
 
+fn skills_root_error(error: io::Error) -> RuntimeError {
+    if error.kind() == io::ErrorKind::NotFound {
+        RuntimeError::new(ErrorCode::PathNotFound, "skills root not found")
+    } else {
+        RuntimeError::new(ErrorCode::SkillsInvalid, "open skills root failed").with_source(error)
+    }
+}
+
 pub(crate) fn open_skills_root_nofollow(skills_root: &Path) -> Result<Dir, RuntimeError> {
     let Some(name) = skills_root.file_name() else {
-        return Dir::open_ambient_dir(skills_root, ambient_authority()).map_err(|error| {
-            RuntimeError::bad_request(format!("open skills root failed: {error}"))
-        });
+        return Dir::open_ambient_dir(skills_root, ambient_authority()).map_err(skills_root_error);
     };
     let parent = skills_root
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let parent_dir = Dir::open_ambient_dir(parent, ambient_authority())
-        .map_err(|error| RuntimeError::bad_request(format!("open skills root failed: {error}")))?;
+    let parent_dir =
+        Dir::open_ambient_dir(parent, ambient_authority()).map_err(skills_root_error)?;
     parent_dir
         .open_dir_nofollow(Path::new(name))
-        .map_err(classify_nofollow_dir_error)
+        .map_err(skills_root_error)
 }
 
 pub(crate) fn open_skills_dir_nofollow(
@@ -343,9 +414,10 @@ pub(crate) fn open_skills_dir_nofollow(
     reject_skills_dotenv(components)?;
     let mut directory = open_skills_root_nofollow(skills_root)?;
     for component in components {
+        let component = Path::new(component);
         directory = directory
-            .open_dir_nofollow(Path::new(component))
-            .map_err(classify_nofollow_dir_error)?;
+            .open_dir_nofollow(component)
+            .map_err(|error| directory_error(&directory, component, error))?;
     }
     Ok(directory)
 }
@@ -355,16 +427,16 @@ fn open_skills_file_parent_nofollow(
     components: &[OsString],
 ) -> Result<(Dir, OsString), RuntimeError> {
     reject_skills_dotenv(components)?;
-    let (file_name, parent_components) = components
-        .split_last()
-        .ok_or_else(|| RuntimeError::bad_request("read failed: path is a directory"))?;
+    let (file_name, parent_components) = components.split_last().ok_or_else(|| {
+        RuntimeError::new(ErrorCode::WrongFileType, "read failed: path is a directory")
+    })?;
     let directory = open_skills_dir_nofollow(skills_root, parent_components)?;
     Ok((directory, file_name.clone()))
 }
 
 pub(crate) struct LeasedByteStream {
     inner: tokio_util::io::ReaderStream<tokio::io::Take<tokio::fs::File>>,
-    _use_lease: tokio::sync::OwnedRwLockReadGuard<()>,
+    _use_lease: NamespaceLease,
 }
 
 impl futures_util::Stream for LeasedByteStream {
@@ -385,30 +457,38 @@ pub(crate) async fn open_workspace_file_stream(
     state: &AppState,
     req: &ReadBytesRequest,
     identity: &RuntimeIdentity,
-    use_lease: tokio::sync::OwnedRwLockReadGuard<()>,
+    use_lease: NamespaceLease,
 ) -> Result<Response<Body>, RuntimeError> {
     let max_bytes = match req.max_bytes {
-        Some(0) => return Err(RuntimeError::bad_request("max_bytes must be positive")),
+        Some(0) => {
+            return Err(RuntimeError::new(
+                ErrorCode::InvalidArgument,
+                "max_bytes must be positive",
+            ));
+        }
         Some(limit) => limit.min(READ_BYTES_HARD_MAX_BYTES),
         None => READ_BYTES_DEFAULT_MAX_BYTES,
     };
     let VirtualTarget::Workspace(components) =
         resolve_virtual_target(state, &req.common, &req.path)?
     else {
-        return Err(RuntimeError::forbidden(
+        return Err(RuntimeError::new(
+            ErrorCode::PathNotAllowed,
             "read_bytes is only allowed under /workspace",
         ));
     };
     if components.is_empty() {
-        return Err(RuntimeError::bad_request(
+        return Err(RuntimeError::new(
+            ErrorCode::WrongFileType,
             "read_bytes failed: path is a directory",
         ));
     }
 
     let workspace_root = state.workspace_root.clone();
     let namespace_key = identity.namespace_key().to_string();
-    let (std_file, file_len) =
-        tokio::task::spawn_blocking(move || -> Result<(std::fs::File, u64), RuntimeError> {
+    let (std_file, file_len) = spawn_leased_blocking(
+        Arc::clone(&use_lease),
+        move |_| -> Result<(std::fs::File, u64), RuntimeError> {
             let (parent, file_name) = open_workspace_file_parent_nofollow(
                 &workspace_root,
                 &namespace_key,
@@ -416,27 +496,30 @@ pub(crate) async fn open_workspace_file_stream(
                 false,
             )?;
             let std_file = open_regular_file_nofollow(&parent, &file_name)
-                .map_err(|error| classify_nofollow_file_error("read_bytes failed", error))?;
+                .map_err(|error| io_error("read_bytes failed", error))?;
             let file_len = std_file
                 .metadata()
-                .map_err(|error| RuntimeError::bad_request(format!("read_bytes failed: {error}")))?
+                .map_err(|error| io_error("read_bytes failed", error))?
                 .len();
             if file_len == 0 {
-                return Err(RuntimeError::bad_request(
+                return Err(RuntimeError::new(
+                    ErrorCode::InvalidArgument,
                     "read_bytes failed: file is empty",
                 ));
             }
             if file_len > max_bytes {
-                return Err(RuntimeError::payload_too_large(format!(
-                    "read_bytes failed: file size {file_len} exceeds max_bytes {max_bytes}"
-                )));
+                return Err(RuntimeError::new(
+                    ErrorCode::FileTooLarge,
+                    format!(
+                        "read_bytes failed: file size {file_len} exceeds max_bytes {max_bytes}"
+                    ),
+                ));
             }
             Ok((std_file, file_len))
-        })
-        .await
-        .map_err(|error| {
-            RuntimeError::internal(format!("workspace read_bytes task failed: {error}"))
-        })??;
+        },
+    )
+    .await
+    .map_err(|error| RuntimeError::internal("workspace read_bytes task failed", error))??;
 
     let tokio_file = tokio::fs::File::from_std(std_file);
     let limited = tokio_file.take(file_len);
@@ -449,29 +532,27 @@ pub(crate) async fn open_workspace_file_stream(
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::CONTENT_LENGTH, file_len.to_string())
         .body(Body::from_stream(stream))
-        .map_err(|error| {
-            RuntimeError::internal(format!("build read_bytes response failed: {error}"))
-        })
+        .map_err(|error| RuntimeError::internal("build read_bytes response failed", error))
 }
 
 pub(crate) async fn read_file(
     state: &AppState,
     req: &ReadRequest,
     identity: &RuntimeIdentity,
-    use_lease: tokio::sync::OwnedRwLockReadGuard<()>,
+    use_lease: NamespaceLease,
 ) -> Result<TextResponse, RuntimeError> {
     let max_output_chars = state.max_output_chars;
     let data = match resolve_virtual_target(state, &req.common, &req.path)? {
         VirtualTarget::Workspace(components) => {
             if components.is_empty() {
-                return Err(RuntimeError::bad_request(
+                return Err(RuntimeError::new(
+                    ErrorCode::WrongFileType,
                     "read failed: path is a directory",
                 ));
             }
             let workspace_root = state.workspace_root.clone();
             let namespace_key = identity.namespace_key().to_string();
-            scan::spawn_cancellable_blocking(move |cancel| {
-                let _use_lease = use_lease;
+            spawn_leased_blocking(use_lease, move |cancel| {
                 let (parent, file_name) = open_workspace_file_parent_nofollow(
                     &workspace_root,
                     &namespace_key,
@@ -479,39 +560,34 @@ pub(crate) async fn read_file(
                     false,
                 )?;
                 let mut file = open_regular_file_nofollow(&parent, &file_name)
-                    .map_err(|error| classify_nofollow_file_error("read failed", error))?;
+                    .map_err(|error| io_error("read failed", error))?;
                 scan::read_text_bounded_cancellable(&mut file, max_output_chars, &cancel)
-                    .map_err(|error| RuntimeError::bad_request(format!("read failed: {error}")))
+                    .map_err(|error| io_error("read failed", error))
             })
             .await
-            .map_err(|error| {
-                RuntimeError::internal(format!("workspace read task failed: {error}"))
-            })??
+            .map_err(|error| RuntimeError::internal("workspace read task failed", error))??
         }
         VirtualTarget::Skills(components) => {
             reject_skills_dotenv(&components)?;
             if components.is_empty() {
-                return Err(RuntimeError::bad_request(
+                return Err(RuntimeError::new(
+                    ErrorCode::WrongFileType,
                     "read failed: path is a directory",
                 ));
             }
-            let skills_root = state
-                .skills_root
-                .clone()
-                .ok_or_else(|| RuntimeError::bad_request("skills root is disabled"))?;
-            scan::spawn_cancellable_blocking(move |cancel| {
-                let _use_lease = use_lease;
+            let skills_root = state.skills_root.clone().ok_or_else(|| {
+                RuntimeError::new(ErrorCode::PathNotFound, "skills root is disabled")
+            })?;
+            spawn_leased_blocking(use_lease, move |cancel| {
                 let (parent, file_name) =
                     open_skills_file_parent_nofollow(&skills_root, &components)?;
                 let mut file = open_regular_file_nofollow(&parent, &file_name)
-                    .map_err(|error| classify_nofollow_file_error("read failed", error))?;
+                    .map_err(|error| io_error("read failed", error))?;
                 scan::read_text_bounded_cancellable(&mut file, max_output_chars, &cancel)
-                    .map_err(|error| RuntimeError::bad_request(format!("read failed: {error}")))
+                    .map_err(|error| io_error("read failed", error))
             })
             .await
-            .map_err(|error| {
-                RuntimeError::internal(format!("skills read task failed: {error}"))
-            })??
+            .map_err(|error| RuntimeError::internal("skills read task failed", error))??
         }
     };
     Ok(TextResponse {
@@ -526,10 +602,13 @@ pub(crate) async fn grep_files(
     state: &AppState,
     req: &GrepRequest,
     identity: &RuntimeIdentity,
-    use_lease: tokio::sync::OwnedRwLockReadGuard<()>,
+    use_lease: NamespaceLease,
 ) -> Result<TextResponse, RuntimeError> {
     if req.pattern.trim().is_empty() {
-        return Err(RuntimeError::bad_request("pattern is empty"));
+        return Err(RuntimeError::new(
+            ErrorCode::InvalidArgument,
+            "pattern is empty",
+        ));
     }
     let target = if req.path.trim().is_empty() {
         req.common.cwd.as_str()
@@ -544,15 +623,14 @@ pub(crate) async fn grep_files(
     let pattern = req.pattern.clone();
     let re = tokio::task::spawn_blocking(move || compile_grep_regex(&pattern))
         .await
-        .map_err(|error| RuntimeError::internal(format!("grep regex task failed: {error}")))??;
+        .map_err(|error| RuntimeError::internal("grep regex task failed", error))??;
 
     let max_output_chars = state.max_output_chars;
     let output = match virtual_target {
         VirtualTarget::Workspace(components) => {
             let workspace_root = state.workspace_root.clone();
             let namespace_key = identity.namespace_key().to_string();
-            scan::spawn_cancellable_blocking(move |cancel| {
-                let _use_lease = use_lease;
+            spawn_leased_blocking(use_lease, move |cancel| {
                 grep_target_nofollow_sync(
                     || open_workspace_namespace_nofollow(&workspace_root, &namespace_key, false),
                     |comps| {
@@ -572,17 +650,13 @@ pub(crate) async fn grep_files(
                 )
             })
             .await
-            .map_err(|error| {
-                RuntimeError::internal(format!("workspace grep task failed: {error}"))
-            })??
+            .map_err(|error| RuntimeError::internal("workspace grep task failed", error))??
         }
         VirtualTarget::Skills(components) => {
-            let skills_root = state
-                .skills_root
-                .clone()
-                .ok_or_else(|| RuntimeError::bad_request("skills root is disabled"))?;
-            scan::spawn_cancellable_blocking(move |cancel| {
-                let _use_lease = use_lease;
+            let skills_root = state.skills_root.clone().ok_or_else(|| {
+                RuntimeError::new(ErrorCode::PathNotFound, "skills root is disabled")
+            })?;
+            spawn_leased_blocking(use_lease, move |cancel| {
                 grep_target_nofollow_sync(
                     || open_skills_root_nofollow(&skills_root),
                     |comps| open_skills_file_parent_nofollow(&skills_root, comps),
@@ -595,9 +669,7 @@ pub(crate) async fn grep_files(
                 )
             })
             .await
-            .map_err(|error| {
-                RuntimeError::internal(format!("skills grep task failed: {error}"))
-            })??
+            .map_err(|error| RuntimeError::internal("skills grep task failed", error))??
         }
     };
     Ok(TextResponse {
@@ -617,11 +689,13 @@ fn compile_grep_regex(pattern: &str) -> Result<Regex, RuntimeError> {
     };
     match build(pattern) {
         Ok(re) => Ok(re),
-        Err(regex::Error::Syntax(_)) => build(&regex::escape(pattern))
-            .map_err(|e| RuntimeError::bad_request(format!("invalid pattern: {e}"))),
-        Err(error) => Err(RuntimeError::bad_request(format!(
-            "invalid pattern: {error}"
-        ))),
+        Err(regex::Error::Syntax(_)) => build(&regex::escape(pattern)).map_err(|e| {
+            RuntimeError::new(ErrorCode::InvalidPattern, format!("invalid pattern: {e}"))
+        }),
+        Err(error) => Err(RuntimeError::new(
+            ErrorCode::InvalidPattern,
+            format!("invalid pattern: {error}"),
+        )),
     }
 }
 
@@ -664,17 +738,18 @@ fn grep_target_nofollow_sync(
     let (parent, file_name) = open_parent(components)?;
     let metadata = parent
         .symlink_metadata(Path::new(&file_name))
-        .map_err(|error| {
-            classify_nofollow_file_error("grep target cannot be opened safely", error)
-        })?;
+        .map_err(|error| io_error("grep target cannot be opened safely", error))?;
     let file_type = metadata.file_type();
     if file_type.is_symlink() {
-        return Err(RuntimeError::forbidden("grep target is a symbolic link"));
+        return Err(RuntimeError::new(
+            ErrorCode::PathNotAllowed,
+            "grep target is a symbolic link",
+        ));
     }
     if file_type.is_dir() {
         let directory = parent
             .open_dir_nofollow(Path::new(&file_name))
-            .map_err(classify_nofollow_dir_error)?;
+            .map_err(|error| directory_error(&parent, Path::new(&file_name), error))?;
         truncated = grep_directory_nofollow(
             directory,
             relative,
@@ -686,9 +761,8 @@ fn grep_target_nofollow_sync(
             &mut budget,
         )?;
     } else if file_type.is_file() {
-        let mut file = open_regular_file_nofollow(&parent, &file_name).map_err(|error| {
-            classify_nofollow_file_error("grep target cannot be opened safely", error)
-        })?;
+        let mut file = open_regular_file_nofollow(&parent, &file_name)
+            .map_err(|error| io_error("grep target cannot be opened safely", error))?;
         truncated = scan::grep_reader_bounded(
             &mut file,
             &join_virtual_path(virtual_prefix, &relative),
@@ -697,11 +771,10 @@ fn grep_target_nofollow_sync(
             &mut output,
             max_output_chars,
         )
-        .map_err(|error| {
-            RuntimeError::bad_request(format!("grep target cannot be read safely: {error}"))
-        })?;
+        .map_err(|error| io_error("grep target cannot be read safely", error))?;
     } else {
-        return Err(RuntimeError::bad_request(
+        return Err(RuntimeError::new(
+            ErrorCode::WrongFileType,
             "grep target is not a regular file or directory",
         ));
     }
@@ -756,9 +829,9 @@ fn grep_directory_nofollow(
         }
         let mut child_dirs = Vec::new();
         {
-            let entries = directory.entries().map_err(|error| {
-                RuntimeError::internal(format!("grep directory failed: {error}"))
-            })?;
+            let entries = directory
+                .entries()
+                .map_err(|error| RuntimeError::internal("grep directory failed", error))?;
             for entry in entries {
                 if !budget.enter_entry() {
                     return Ok(true);
@@ -795,9 +868,7 @@ fn grep_directory_nofollow(
                         output,
                         max_output_chars,
                     )
-                    .map_err(|error| {
-                        RuntimeError::internal(format!("grep file failed: {error}"))
-                    })?;
+                    .map_err(|error| RuntimeError::internal("grep file failed", error))?;
                     if stopped {
                         return Ok(true);
                     }
@@ -822,23 +893,11 @@ pub(crate) async fn write_file(
     state: &AppState,
     req: WriteRequest,
     identity: &RuntimeIdentity,
-    use_lease: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
+    use_lease: NamespaceLease,
 ) -> Result<TextResponse, RuntimeError> {
     let components = workspace_write_components(state, &req.common, &req.path)?;
-    let target = workspace_host_path(state, identity.namespace_key(), &components);
     let content = req.content.into_bytes();
     let bytes = content.len();
-    let reservation = reserve_workspace_replace(
-        state,
-        target,
-        bytes,
-        Arc::clone(&use_lease),
-        #[cfg(test)]
-        state.namespace_use_test_hooks.clone(),
-        #[cfg(test)]
-        crate::namespace_gate::Operation::Write,
-    )
-    .await?;
     write_workspace_file_nofollow(
         state,
         identity.namespace_key(),
@@ -846,12 +905,7 @@ pub(crate) async fn write_file(
         content,
         "write failed",
         true,
-        reservation,
         use_lease,
-        #[cfg(test)]
-        state.namespace_use_test_hooks.clone(),
-        #[cfg(test)]
-        crate::namespace_gate::Operation::Write,
     )
     .await?;
     Ok(TextResponse {
@@ -865,7 +919,7 @@ pub(crate) async fn edit_file(
     state: &AppState,
     req: EditRequest,
     identity: &RuntimeIdentity,
-    use_lease: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
+    use_lease: NamespaceLease,
 ) -> Result<TextResponse, RuntimeError> {
     let components = workspace_write_components(state, &req.common, &req.path)?;
     let workspace_root = state.workspace_root.clone();
@@ -873,63 +927,51 @@ pub(crate) async fn edit_file(
     let read_components = components.clone();
     let patch_text = req.patch;
     let read_lease = Arc::clone(&use_lease);
-    let edited_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, RuntimeError> {
-        let _use_lease = read_lease;
-        let (parent, file_name) = open_workspace_file_parent_nofollow(
-            &workspace_root,
-            &namespace_key,
-            &read_components,
-            false,
-        )?;
-        let file = open_regular_file_nofollow(&parent, &file_name)
-            .map_err(|error| classify_nofollow_file_error("read before edit failed", error))?;
-        let file_len = file
-            .metadata()
-            .map_err(|error| {
-                RuntimeError::bad_request(format!("read before edit failed: {error}"))
-            })?
-            .len();
-        if file_len > MAX_EDIT_FILE_BYTES {
-            return Err(RuntimeError::payload_too_large(format!(
-                "edit failed: file size {file_len} exceeds max edit size {MAX_EDIT_FILE_BYTES}"
-            )));
-        }
-        let mut raw = Vec::with_capacity((file_len as usize).min(64 * 1024));
-        file.take(MAX_EDIT_FILE_BYTES + 1)
-            .read_to_end(&mut raw)
-            .map_err(|error| {
-                RuntimeError::bad_request(format!("read before edit failed: {error}"))
+    let edited_bytes =
+        spawn_leased_blocking(read_lease, move |_| -> Result<Vec<u8>, RuntimeError> {
+            let (parent, file_name) = open_workspace_file_parent_nofollow(
+                &workspace_root,
+                &namespace_key,
+                &read_components,
+                false,
+            )?;
+            let file = open_regular_file_nofollow(&parent, &file_name)
+                .map_err(|error| io_error("read before edit failed", error))?;
+            let file_len = file
+                .metadata()
+                .map_err(|error| {
+                    io_error("read before edit failed", error)
+                })?
+                .len();
+            if file_len > MAX_EDIT_FILE_BYTES {
+                return Err(RuntimeError::new(ErrorCode::FileTooLarge, format!(
+                    "edit failed: file size {file_len} exceeds max edit size {MAX_EDIT_FILE_BYTES}"
+                )));
+            }
+            let mut raw = Vec::with_capacity((file_len as usize).min(64 * 1024));
+            file.take(MAX_EDIT_FILE_BYTES + 1)
+                .read_to_end(&mut raw)
+                .map_err(|error| {
+                    io_error("read before edit failed", error)
+                })?;
+            if raw.len() as u64 > MAX_EDIT_FILE_BYTES {
+                return Err(RuntimeError::new(ErrorCode::FileTooLarge, format!(
+                    "edit failed: file exceeds max edit size {MAX_EDIT_FILE_BYTES}"
+                )));
+            }
+            let original = String::from_utf8(raw).map_err(|_| {
+                RuntimeError::new(ErrorCode::NotUtf8, "read before edit failed: file is not valid UTF-8")
             })?;
-        if raw.len() as u64 > MAX_EDIT_FILE_BYTES {
-            return Err(RuntimeError::payload_too_large(format!(
-                "edit failed: file exceeds max edit size {MAX_EDIT_FILE_BYTES}"
-            )));
-        }
-        let original = String::from_utf8(raw).map_err(|_| {
-            RuntimeError::bad_request("read before edit failed: file is not valid UTF-8")
-        })?;
-        let patch = Patch::from_str(&patch_text)
-            .map_err(|e| RuntimeError::bad_request(format!("invalid unified diff: {e}")))?;
-        let edited = diffy::apply(&original, &patch)
-            .map_err(|e| RuntimeError::bad_request(format!("apply patch failed: {e}")))?;
-        Ok(edited.into_bytes())
-    })
-    .await
-    .map_err(|error| RuntimeError::internal(format!("workspace edit task failed: {error}")))??;
+            let patch = Patch::from_str(&patch_text)
+                .map_err(|e| RuntimeError::new(ErrorCode::InvalidPatch, format!("invalid unified diff: {e}")))?;
+            let edited = diffy::apply(&original, &patch)
+                .map_err(|e| RuntimeError::new(ErrorCode::PatchConflict, format!("apply patch failed: {e}")))?;
+            Ok(edited.into_bytes())
+        })
+        .await
+        .map_err(|error| RuntimeError::internal("workspace edit task failed", error))??;
 
     let bytes = edited_bytes.len();
-    let target = workspace_host_path(state, identity.namespace_key(), &components);
-    let reservation = reserve_workspace_replace(
-        state,
-        target,
-        bytes,
-        Arc::clone(&use_lease),
-        #[cfg(test)]
-        state.namespace_use_test_hooks.clone(),
-        #[cfg(test)]
-        crate::namespace_gate::Operation::Edit,
-    )
-    .await?;
     write_workspace_file_nofollow(
         state,
         identity.namespace_key(),
@@ -937,12 +979,7 @@ pub(crate) async fn edit_file(
         edited_bytes,
         "write edited file failed",
         false,
-        reservation,
         use_lease,
-        #[cfg(test)]
-        state.namespace_use_test_hooks.clone(),
-        #[cfg(test)]
-        crate::namespace_gate::Operation::Edit,
     )
     .await?;
     Ok(TextResponse {
@@ -959,7 +996,7 @@ struct WriteBytesState {
     file: Option<cap_std::fs::File>,
     reservation: Option<Reservation>,
     committed: bool,
-    _use_lease: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
+    _use_lease: NamespaceLease,
 }
 
 impl Drop for WriteBytesState {
@@ -1001,17 +1038,19 @@ pub(crate) async fn write_workspace_bytes_stream(
     raw_path: &str,
     max_bytes: u64,
     identity: &RuntimeIdentity,
-    use_lease: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
+    use_lease: NamespaceLease,
     body: Body,
 ) -> Result<WriteBytesResponse, RuntimeError> {
     let VirtualTarget::Workspace(components) = resolve_virtual_target(state, common, raw_path)?
     else {
-        return Err(RuntimeError::forbidden(
+        return Err(RuntimeError::new(
+            ErrorCode::PathNotAllowed,
             "write_bytes is only allowed under /workspace",
         ));
     };
     if components.is_empty() {
-        return Err(RuntimeError::bad_request(
+        return Err(RuntimeError::new(
+            ErrorCode::WrongFileType,
             "write_bytes failed: path is a directory",
         ));
     }
@@ -1030,9 +1069,7 @@ pub(crate) async fn write_workspace_bytes_stream(
             true,
         )?;
         check_safe_write_destination(&parent, &file_name, "write_bytes failed")?;
-        let reservation = budget
-            .begin_replace(&target)
-            .map_err(budget_runtime_error)?;
+        let reservation = budget.begin_replace(&target)?;
         let temporary = adjacent_temporary_name(&file_name)?;
         let mut options = OpenOptions::new();
         options
@@ -1041,11 +1078,7 @@ pub(crate) async fn write_workspace_bytes_stream(
             .follow(FollowSymlinks::No);
         let file = parent
             .open_with(Path::new(&temporary), &options)
-            .map_err(|error| {
-                RuntimeError::forbidden(format!(
-                    "write_bytes failed: safe temp open failed: {error}"
-                ))
-            })?;
+            .map_err(|error| io_error("write_bytes failed", error))?;
         Ok(WriteBytesState {
             parent,
             file_name,
@@ -1057,9 +1090,7 @@ pub(crate) async fn write_workspace_bytes_stream(
         })
     })
     .await
-    .map_err(|error| {
-        RuntimeError::internal(format!("workspace write_bytes setup failed: {error}"))
-    })??;
+    .map_err(|error| RuntimeError::internal("workspace write_bytes setup failed", error))??;
 
     let mut guard = AsyncWriteBytesGuard {
         state: Some(opened),
@@ -1073,9 +1104,10 @@ pub(crate) async fn write_workspace_bytes_stream(
             Ok(chunk) => chunk,
             Err(error) => {
                 guard.abort().await;
-                return Err(RuntimeError::bad_request(format!(
-                    "write_bytes failed: read request body: {error}"
-                )));
+                return Err(RuntimeError::new(
+                    ErrorCode::BodyIncomplete,
+                    format!("write_bytes failed: read request body: {error}"),
+                ));
             }
         };
         if chunk.is_empty() {
@@ -1085,39 +1117,44 @@ pub(crate) async fn write_workspace_bytes_stream(
             Some(total) if total <= max_bytes => total,
             _ => {
                 guard.abort().await;
-                return Err(RuntimeError::payload_too_large(format!(
-                    "write_bytes failed: body exceeds max_bytes {max_bytes}"
-                )));
+                return Err(RuntimeError::new(
+                    ErrorCode::BodyTooLarge,
+                    format!("write_bytes failed: body exceeds max_bytes {max_bytes}"),
+                ));
             }
         };
         hasher.update(&chunk);
-        let mut write_state = guard
-            .state
-            .take()
-            .ok_or_else(|| RuntimeError::internal("write_bytes state unavailable"))?;
+        let mut write_state = guard.state.take().ok_or_else(|| {
+            RuntimeError::new(ErrorCode::Internal, "write_bytes state unavailable")
+        })?;
         let (write_state, write_res) = tokio::task::spawn_blocking(move || {
             let result = (|| {
                 write_state
                     .reservation
                     .as_mut()
-                    .ok_or_else(|| RuntimeError::internal("write_bytes reservation unavailable"))?
+                    .ok_or_else(|| {
+                        RuntimeError::new(
+                            ErrorCode::Internal,
+                            "write_bytes reservation unavailable",
+                        )
+                    })?
                     .reserve_total(next_total)
-                    .map_err(budget_runtime_error)?;
+                    .map_err(RuntimeError::from)?;
                 write_state
                     .file
                     .as_mut()
-                    .ok_or_else(|| RuntimeError::internal("write_bytes temp file unavailable"))?
+                    .ok_or_else(|| {
+                        RuntimeError::new(ErrorCode::Internal, "write_bytes temp file unavailable")
+                    })?
                     .write_all(&chunk)
-                    .map_err(|error| {
-                        RuntimeError::internal(format!("write_bytes failed: {error}"))
-                    })?;
+                    .map_err(|error| io_error("write_bytes failed", error))?;
                 Ok(())
             })();
             (write_state, result)
         })
         .await
         .map_err(|error| {
-            RuntimeError::internal(format!("workspace write_bytes write task failed: {error}"))
+            RuntimeError::internal("workspace write_bytes write task failed", error)
         })?;
         guard.state = Some(write_state);
         if let Err(error) = write_res {
@@ -1130,23 +1167,23 @@ pub(crate) async fn write_workspace_bytes_stream(
     let mut commit_state = guard
         .state
         .take()
-        .ok_or_else(|| RuntimeError::internal("write_bytes state unavailable"))?;
+        .ok_or_else(|| RuntimeError::new(ErrorCode::Internal, "write_bytes state unavailable"))?;
     tokio::task::spawn_blocking(move || -> Result<(), RuntimeError> {
         if bytes_written == 0 {
             commit_state
                 .reservation
                 .as_mut()
-                .ok_or_else(|| RuntimeError::internal("write_bytes reservation unavailable"))?
+                .ok_or_else(|| {
+                    RuntimeError::new(ErrorCode::Internal, "write_bytes reservation unavailable")
+                })?
                 .reserve_total(0)
-                .map_err(budget_runtime_error)?;
+                .map_err(RuntimeError::from)?;
         }
-        let file = commit_state
-            .file
-            .take()
-            .ok_or_else(|| RuntimeError::internal("write_bytes temp file unavailable"))?;
-        file.sync_all().map_err(|error| {
-            RuntimeError::internal(format!("write_bytes failed: sync temp failed: {error}"))
+        let file = commit_state.file.take().ok_or_else(|| {
+            RuntimeError::new(ErrorCode::Internal, "write_bytes temp file unavailable")
         })?;
+        file.sync_all()
+            .map_err(|error| io_error("write_bytes failed", error))?;
         drop(file);
         check_safe_write_destination(
             &commit_state.parent,
@@ -1160,24 +1197,18 @@ pub(crate) async fn write_workspace_bytes_stream(
                 &commit_state.parent,
                 Path::new(&commit_state.file_name),
             )
-            .map_err(|error| {
-                RuntimeError::internal(format!("write_bytes failed: atomic rename failed: {error}"))
-            })?;
+            .map_err(|error| io_error("write_bytes failed", error))?;
         commit_state.committed = true;
         if let Some(reservation) = commit_state.reservation.take() {
             reservation.commit();
         }
         sync_cap_directory(&commit_state.parent).map_err(|error| {
-            RuntimeError::internal(format!(
-                "write_bytes failed: sync directory failed: {error}"
-            ))
+            RuntimeError::internal("write_bytes failed: sync directory failed", error)
         })?;
         Ok(())
     })
     .await
-    .map_err(|error| {
-        RuntimeError::internal(format!("workspace write_bytes commit task failed: {error}"))
-    })??;
+    .map_err(|error| RuntimeError::internal("workspace write_bytes commit task failed", error))??;
 
     Ok(WriteBytesResponse {
         ok: true,
@@ -1187,63 +1218,24 @@ pub(crate) async fn write_workspace_bytes_stream(
     })
 }
 
-fn budget_runtime_error(error: crate::workspace_budget::WorkspaceBudgetError) -> RuntimeError {
-    if error.is_invalid_path() {
-        RuntimeError::forbidden(error.to_string())
-    } else {
-        RuntimeError::bad_request(error.to_string())
-    }
-}
-
 fn check_safe_write_destination(
     parent: &Dir,
     file_name: &OsStr,
     error_prefix: &'static str,
 ) -> Result<(), RuntimeError> {
     match parent.symlink_metadata(Path::new(file_name)) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-            Err(RuntimeError::forbidden(format!(
-                "{error_prefix}: destination is not a safe regular file"
-            )))
-        }
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(RuntimeError::new(
+            ErrorCode::PathNotAllowed,
+            format!("{error_prefix}: destination is a symbolic link"),
+        )),
+        Ok(metadata) if !metadata.is_file() => Err(RuntimeError::new(
+            ErrorCode::WrongFileType,
+            format!("{error_prefix}: destination is not a regular file"),
+        )),
         Ok(_) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(RuntimeError::forbidden(format!(
-            "{error_prefix}: inspect destination failed: {error}"
-        ))),
+        Err(error) => Err(io_error(error_prefix, error)),
     }
-}
-
-async fn reserve_workspace_replace(
-    state: &AppState,
-    path: PathBuf,
-    new_len: usize,
-    use_lease: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
-    #[cfg(test)] test_hooks: crate::namespace_gate::NamespaceUseTestHooks,
-    #[cfg(test)] operation: crate::namespace_gate::Operation,
-) -> Result<Reservation, RuntimeError> {
-    let budget = state.workspace_budget.clone();
-    let new_len = u64::try_from(new_len)
-        .map_err(|_| RuntimeError::bad_request("workspace capacity limit exceeded"))?;
-    tokio::task::spawn_blocking(move || {
-        #[cfg(test)]
-        let _reservation_completed = test_hooks.signal_on_drop(
-            operation,
-            crate::namespace_gate::Phase::ReservationWorkerCompleted,
-        );
-        let _use_lease = use_lease;
-        #[cfg(test)]
-        test_hooks.pause_blocking(
-            operation,
-            crate::namespace_gate::Phase::ReservationWorkerStarted,
-        );
-        let mut reservation = budget.begin_replace(path)?;
-        reservation.reserve_total(new_len)?;
-        Ok::<_, crate::workspace_budget::WorkspaceBudgetError>(reservation)
-    })
-    .await
-    .map_err(|_| RuntimeError::internal("workspace capacity check failed"))?
-    .map_err(budget_runtime_error)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1254,23 +1246,13 @@ async fn write_workspace_file_nofollow(
     content: Vec<u8>,
     error_prefix: &'static str,
     create_parents: bool,
-    reservation: Reservation,
-    use_lease: Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
-    #[cfg(test)] test_hooks: crate::namespace_gate::NamespaceUseTestHooks,
-    #[cfg(test)] operation: crate::namespace_gate::Operation,
+    use_lease: NamespaceLease,
 ) -> Result<usize, RuntimeError> {
     let workspace_root = state.workspace_root.clone();
+    let target = workspace_host_path(state, namespace_key, &components);
+    let budget = state.workspace_budget.clone();
     let namespace_key = namespace_key.to_string();
-    tokio::task::spawn_blocking(move || {
-        #[cfg(test)]
-        let _worker_completed =
-            test_hooks.signal_on_drop(operation, crate::namespace_gate::Phase::WorkerCompleted);
-        let _use_lease = use_lease;
-        #[cfg(test)]
-        test_hooks.pause_blocking(
-            operation,
-            crate::namespace_gate::Phase::BlockingWorkerStarted,
-        );
+    spawn_leased_blocking(use_lease, move |_| {
         let (parent, file_name) = open_workspace_file_parent_nofollow(
             &workspace_root,
             &namespace_key,
@@ -1278,33 +1260,27 @@ async fn write_workspace_file_nofollow(
             create_parents,
         )?;
         check_safe_write_destination(&parent, &file_name, error_prefix)?;
+        let reservation = budget.reserve_replace(target, content.len() as u64)?;
         let temporary = adjacent_temporary_name(&file_name)?;
         let mut options = OpenOptions::new();
         options
             .write(true)
             .create_new(true)
             .follow(FollowSymlinks::No);
-        let result = (|| {
+        let result = (|| -> Result<(), RuntimeError> {
             let mut file = parent
                 .open_with(Path::new(&temporary), &options)
-                .map_err(|error| {
-                    RuntimeError::forbidden(format!(
-                        "{error_prefix}: safe temp open failed: {error}"
-                    ))
-                })?;
+                .map_err(|error| io_error(error_prefix, error))?;
             file.write_all(&content)
-                .map_err(|error| RuntimeError::internal(format!("{error_prefix}: {error}")))?;
-            file.sync_all().map_err(|error| {
-                RuntimeError::internal(format!("{error_prefix}: sync temp failed: {error}"))
-            })?;
+                .map_err(|error| io_error(error_prefix, error))?;
+            file.sync_all()
+                .map_err(|error| io_error(error_prefix, error))?;
             parent
                 .rename(Path::new(&temporary), &parent, Path::new(&file_name))
-                .map_err(|error| {
-                    RuntimeError::internal(format!("{error_prefix}: atomic rename failed: {error}"))
-                })?;
+                .map_err(|error| io_error(error_prefix, error))?;
             reservation.commit();
             sync_cap_directory(&parent).map_err(|error| {
-                RuntimeError::internal(format!("{error_prefix}: sync directory failed: {error}"))
+                RuntimeError::internal(format!("{error_prefix}: sync directory failed"), error)
             })?;
             Ok(())
         })();
@@ -1315,7 +1291,7 @@ async fn write_workspace_file_nofollow(
         Ok(content.len())
     })
     .await
-    .map_err(|error| RuntimeError::internal(format!("workspace write task failed: {error}")))?
+    .map_err(|error| RuntimeError::internal("workspace write task failed", error))?
 }
 
 pub(crate) async fn reset_namespace(
@@ -1323,26 +1299,24 @@ pub(crate) async fn reset_namespace(
     req: &ResetRequest,
     identity: &RuntimeIdentity,
 ) -> Result<ResetResponse, RuntimeError> {
-    let workspace = namespace_workspace(state, identity.namespace_key());
-    ensure_reset_target(state, &workspace).await?;
+    // The key is a hash, so the paths below cannot leave the workspace root. If one of them was
+    // replaced by a symbolic link, only the link is removed.
+    let key = identity.namespace_key();
+    debug_assert!(key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let workspace = namespace_workspace(state, key);
     let removed = if tokio::fs::symlink_metadata(&workspace).await.is_ok() {
         remove_dir_all_permissive(workspace)
             .await
-            .map_err(|e| RuntimeError::internal(format!("reset workspace failed: {e}")))?;
+            .map_err(|e| RuntimeError::internal("reset workspace failed", e))?;
         true
     } else {
         false
     };
-    let jail_root = state
-        .workspace_root
-        .join(".runtime-jails")
-        .join(identity.namespace_key());
-    if ensure_optional_reset_target(state, &jail_root).await?
-        && tokio::fs::symlink_metadata(&jail_root).await.is_ok()
-    {
+    let jail_root = state.workspace_root.join(".runtime-jails").join(key);
+    if tokio::fs::symlink_metadata(&jail_root).await.is_ok() {
         remove_dir_all_permissive(jail_root)
             .await
-            .map_err(|e| RuntimeError::internal(format!("reset sandbox failed: {e}")))?;
+            .map_err(|e| RuntimeError::internal("reset sandbox failed", e))?;
     }
     Ok(ResetResponse {
         ok: true,
@@ -1394,37 +1368,4 @@ fn make_owner_dirs_removable(root: &Path) {
             }
         }
     }
-}
-
-async fn ensure_reset_target(state: &AppState, path: &Path) -> Result<(), RuntimeError> {
-    let canonical_root = tokio::fs::canonicalize(&state.workspace_root)
-        .await
-        .map_err(|e| RuntimeError::internal(format!("canonicalize workspace root failed: {e}")))?;
-    let existing = match tokio::fs::canonicalize(path).await {
-        Ok(path) => path,
-        Err(_) if path.starts_with(&state.workspace_root) => return Ok(()),
-        Err(e) => {
-            return Err(RuntimeError::internal(format!(
-                "canonicalize reset target failed: {e}"
-            )));
-        }
-    };
-    if existing == canonical_root {
-        return Err(RuntimeError::forbidden("refusing to reset workspace root"));
-    }
-    if existing.starts_with(canonical_root) {
-        Ok(())
-    } else {
-        Err(RuntimeError::forbidden(
-            "reset target escapes workspace root",
-        ))
-    }
-}
-
-async fn ensure_optional_reset_target(state: &AppState, path: &Path) -> Result<bool, RuntimeError> {
-    if tokio::fs::symlink_metadata(path).await.is_err() {
-        return Ok(false);
-    }
-    ensure_reset_target(state, path).await?;
-    Ok(true)
 }

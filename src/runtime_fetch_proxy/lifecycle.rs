@@ -69,7 +69,6 @@ impl CommandLifecycleLease {
                 phase: Arc::new(std::sync::Mutex::new(CommandBindingPhase::Active)),
                 namespace_key: crate::identity::namespace_storage_key("test-namespace"),
                 workspace_budget,
-                health: crate::exec::BashHealth::ready(),
                 issued: None,
                 broker_socket: Some(PathBuf::from("unused")),
                 #[cfg(target_os = "linux")]
@@ -118,13 +117,6 @@ impl CommandLifecycleLease {
     }
 
     pub async fn revoke_and_wait(&self) -> Result<BindingDrainReceipt, BindingDrainError> {
-        self.revoke_and_wait_with_slow_observer(|| {}).await
-    }
-
-    pub(crate) async fn revoke_and_wait_with_slow_observer(
-        &self,
-        on_slow_owner: impl FnOnce(),
-    ) -> Result<BindingDrainReceipt, BindingDrainError> {
         let Some(entry) = &self.entry else {
             return Ok(BindingDrainReceipt {
                 control_reader: ControlReaderOutcome::Completed,
@@ -150,8 +142,7 @@ impl CommandLifecycleLease {
             entry.control_cancel.cancel();
             entry.guardian_cancel.cancel();
         }
-        let mut slow_observer = Some(on_slow_owner);
-        let control_result = drain::await_control_reader(entry, &mut slow_observer).await;
+        let control_result = drain::await_control_reader(entry).await;
 
         #[cfg(target_os = "linux")]
         let sender_error = match entry.job_sender.lock() {
@@ -161,7 +152,7 @@ impl CommandLifecycleLease {
             }
             Err(_) => Some(BindingDrainError::StateUnavailable),
         };
-        let guardian_result = drain::await_guardian(entry, &mut slow_observer).await;
+        let guardian_result = drain::await_guardian(entry).await;
 
         let result = (|| {
             let guardian = match guardian_result? {
@@ -185,45 +176,24 @@ impl CommandLifecycleLease {
                 guardian,
             })
         })();
-        let receipt = match result {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                entry.context.health.latch_binding_drain_failure();
-                return Err(error);
+        let receipt = result?;
+        if let Some(proxy) = entry.proxy.upgrade() {
+            let mut registry = proxy
+                .registry
+                .lock()
+                .map_err(|_| BindingDrainError::StateUnavailable)?;
+            if registry
+                .get(&entry.command_id)
+                .is_some_and(|registered| Arc::ptr_eq(registered, entry))
+            {
+                registry.remove(&entry.command_id);
             }
-        };
-        let finalize = (|| {
-            if let Some(proxy) = entry.proxy.upgrade() {
-                let mut registry = proxy
-                    .registry
-                    .lock()
-                    .map_err(|_| BindingDrainError::StateUnavailable)?;
-                let mut phase = entry
-                    .context
-                    .phase
-                    .lock()
-                    .map_err(|_| BindingDrainError::StateUnavailable)?;
-                if registry
-                    .get(&entry.command_id)
-                    .is_some_and(|registered| Arc::ptr_eq(registered, entry))
-                {
-                    registry.remove(&entry.command_id);
-                }
-                *phase = CommandBindingPhase::Drained;
-            } else {
-                let mut phase = entry
-                    .context
-                    .phase
-                    .lock()
-                    .map_err(|_| BindingDrainError::StateUnavailable)?;
-                *phase = CommandBindingPhase::Drained;
-            }
-            Ok(())
-        })();
-        if let Err(error) = finalize {
-            entry.context.health.latch_binding_drain_failure();
-            return Err(error);
         }
+        *entry
+            .context
+            .phase
+            .lock()
+            .map_err(|_| BindingDrainError::StateUnavailable)? = CommandBindingPhase::Drained;
         Ok(receipt)
     }
 }

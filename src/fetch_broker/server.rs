@@ -1,6 +1,6 @@
 use super::{
     BrokerConfig, ConfigError, DedicatedResolver, PinnedConnector, PinnedHttpClient, Resolver,
-    admission::PreAuthAdmission, session, transport::BodyQueueMetrics,
+    admission::PreAuthAdmission, session,
 };
 use crate::{
     audit::{AuditError, AuditSink, JsonlAuditSink},
@@ -23,13 +23,16 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroize;
 
+#[cfg(target_os = "linux")]
+const COUNTER_REPORT_INTERVAL: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeerCred {
     pub uid: u32,
     pub gid: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct BrokerMetricsSnapshot {
     pub active_pre_auth: u64,
     pub rejected_pre_auth: u64,
@@ -37,8 +40,6 @@ pub struct BrokerMetricsSnapshot {
     pub body_frames_read: u64,
     pub resolver_calls: u64,
     pub connector_calls: u64,
-    pub queued_body_frames: u64,
-    pub max_queued_body_frames: u64,
 }
 
 #[derive(Default)]
@@ -49,7 +50,6 @@ pub(crate) struct BrokerMetrics {
     pub(crate) body_frames_read: AtomicU64,
     pub(crate) resolver_calls: AtomicU64,
     pub(crate) connector_calls: AtomicU64,
-    pub(crate) body_queue: Arc<BodyQueueMetrics>,
 }
 
 impl BrokerMetrics {
@@ -61,8 +61,6 @@ impl BrokerMetrics {
             body_frames_read: self.body_frames_read.load(Ordering::Relaxed),
             resolver_calls: self.resolver_calls.load(Ordering::Relaxed),
             connector_calls: self.connector_calls.load(Ordering::Relaxed),
-            queued_body_frames: self.body_queue.queued_frames(),
-            max_queued_body_frames: self.body_queue.max_queued_frames(),
         }
     }
 }
@@ -186,10 +184,16 @@ where
         let mut terminate = signal(SignalKind::terminate()).map_err(BrokerError::Io)?;
         let mut interrupt = signal(SignalKind::interrupt()).map_err(BrokerError::Io)?;
         let mut connections = JoinSet::new();
+        let mut counter_report = tokio::time::interval(COUNTER_REPORT_INTERVAL);
+        let mut reported = BrokerMetricsSnapshot::default();
         loop {
             let mut stream = tokio::select! {
                 _ = terminate.recv() => break,
                 _ = interrupt.recv() => break,
+                _ = counter_report.tick() => {
+                    self.report_counters(&mut reported);
+                    continue;
+                }
                 Some(_) = connections.join_next(), if !connections.is_empty() => continue,
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => stream,
@@ -236,12 +240,20 @@ where
             connections.abort_all();
             while connections.join_next().await.is_some() {}
         }
+        self.report_counters(&mut reported);
         Ok(())
     }
 
-    #[cfg(not(target_os = "linux"))]
-    pub async fn serve(&self) -> Result<(), BrokerError> {
-        Err(BrokerError::UnsupportedPlatform)
+    /// The broker has no HTTP endpoint for metrics, so its counters go to the log when they have
+    /// changed.
+    #[cfg(target_os = "linux")]
+    fn report_counters(&self, reported: &mut BrokerMetricsSnapshot) {
+        let current = self.metrics();
+        if current != *reported {
+            let counters = serde_json::to_string(&current).expect("numbers are valid JSON");
+            eprintln!("agent-fetch-broker: counters {counters}");
+            *reported = current;
+        }
     }
 }
 
@@ -285,7 +297,6 @@ pub enum BrokerError {
     Config(ConfigError),
     Audit(AuditError),
     Configuration(&'static str),
-    UnsupportedPlatform,
 }
 
 impl fmt::Display for BrokerError {
@@ -295,9 +306,6 @@ impl fmt::Display for BrokerError {
             Self::Config(error) => write!(formatter, "broker configuration failed: {error}"),
             Self::Audit(_) => formatter.write_str("broker audit initialization failed"),
             Self::Configuration(message) => formatter.write_str(message),
-            Self::UnsupportedPlatform => {
-                formatter.write_str("fetch broker production execution requires Linux")
-            }
         }
     }
 }

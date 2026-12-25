@@ -1,15 +1,20 @@
+#[cfg(any(test, target_os = "linux"))]
 use super::SupervisorError;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::SystemTime,
 };
 use tokio::sync::{Notify, watch};
 
-pub(super) const SHUTDOWN_REASON: &str = "bash unavailable: runtime is shutting down";
-const CLEANUP_REASON: &str = "bash unavailable: command cleanup failed";
-#[cfg(any(test, target_os = "linux", feature = "c7-test-support"))]
-const ENFORCEMENT_REASON: &str = "bash unavailable: command enforcement failed";
-const DURABILITY_REASON: &str = "bash unavailable: workspace durability failed";
+const DISABLED_SUMMARY: &str = "bash is disabled in the configuration of the runtime";
+const SHUTDOWN_SUMMARY: &str = "bash unavailable: runtime is shutting down";
+#[cfg(any(test, target_os = "linux"))]
+const CLEANUP_SUMMARY: &str = "bash unavailable: command cleanup failed";
+#[cfg(any(test, target_os = "linux"))]
+const SELF_CHECK_SUMMARY: &str = "bash unavailable: self-check failed";
+#[cfg(any(test, target_os = "linux"))]
+const ENFORCEMENT_SUMMARY: &str = "bash unavailable: command enforcement failed";
 
 #[derive(Clone)]
 pub struct BashHealth {
@@ -19,168 +24,239 @@ pub struct BashHealth {
 struct HealthInner {
     state: Mutex<HealthState>,
     drained: Notify,
+    became_unavailable: Notify,
+    /// Whether the first failure is logged.
+    #[cfg_attr(all(not(test), not(target_os = "linux")), allow(dead_code))]
+    log: bool,
+}
+
+impl HealthInner {
+    fn state(&self) -> MutexGuard<'_, HealthState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[derive(Clone)]
+struct Unavailable {
+    category: &'static str,
+    summary: &'static str,
+    detail: String,
+    since: SystemTime,
 }
 
 struct HealthState {
-    reason: Option<String>,
-    cleanup_failed: bool,
-    #[cfg(any(test, target_os = "linux", feature = "c7-test-support"))]
+    unavailable: Option<Unavailable>,
+    shutting_down: bool,
+    #[cfg(any(test, target_os = "linux"))]
     next_command_id: u64,
     active: HashMap<u64, watch::Sender<bool>>,
 }
 
-#[cfg(any(test, target_os = "linux", feature = "c7-test-support"))]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) struct ActiveCommandLease {
-    command_id: Option<u64>,
+    command_id: u64,
     inner: Arc<HealthInner>,
+}
+
+impl Unavailable {
+    fn new(category: &'static str, summary: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            category,
+            summary,
+            detail: detail.into(),
+            since: SystemTime::now(),
+        }
+    }
+
+    fn reason(&self) -> String {
+        if self.detail.is_empty() {
+            self.summary.to_string()
+        } else {
+            format!("{}: {}", self.summary, self.detail)
+        }
+    }
 }
 
 impl BashHealth {
     pub fn ready() -> Self {
-        Self::with_reason(None)
+        Self::with_state(None, true)
     }
 
-    pub fn unavailable(reason: impl Into<String>) -> Self {
-        Self::with_reason(Some(reason.into()))
+    /// For a self-check, whose caller reports the failure.
+    #[cfg(target_os = "linux")]
+    pub(super) fn unlogged() -> Self {
+        Self::with_state(None, false)
     }
 
-    fn with_reason(reason: Option<String>) -> Self {
+    /// `summary` is sent to callers of bash. `detail` may name host paths, so it is only reported
+    /// to the operator.
+    pub fn unavailable(summary: &'static str, detail: impl Into<String>) -> Self {
+        Self::with_state(Some(Unavailable::new("startup", summary, detail)), true)
+    }
+
+    pub fn disabled() -> Self {
+        Self::with_state(
+            Some(Unavailable::new("disabled", DISABLED_SUMMARY, "")),
+            true,
+        )
+    }
+
+    /// Whether bash is switched off on purpose.
+    pub fn is_disabled(&self) -> bool {
+        self.summary() == Some(DISABLED_SUMMARY)
+    }
+
+    fn with_state(unavailable: Option<Unavailable>, log: bool) -> Self {
         Self {
             inner: Arc::new(HealthInner {
                 state: Mutex::new(HealthState {
-                    reason,
-                    cleanup_failed: false,
-                    #[cfg(any(test, target_os = "linux", feature = "c7-test-support"))]
+                    unavailable,
+                    shutting_down: false,
+                    #[cfg(any(test, target_os = "linux"))]
                     next_command_id: 0,
                     active: HashMap::new(),
                 }),
                 drained: Notify::new(),
+                became_unavailable: Notify::new(),
+                log,
             }),
         }
     }
 
     pub fn is_ready(&self) -> bool {
-        self.inner
-            .state
-            .lock()
-            .is_ok_and(|state| state.reason.is_none())
+        self.inner.state().unavailable.is_none()
     }
 
+    /// Why bash is unavailable; empty while it is ready.
     pub fn reason(&self) -> String {
         self.inner
-            .state
-            .lock()
-            .ok()
-            .and_then(|state| state.reason.clone())
-            .unwrap_or_else(|| "bash unavailable: health state is poisoned".to_string())
+            .state()
+            .unavailable
+            .as_ref()
+            .map(Unavailable::reason)
+            .unwrap_or_default()
+    }
+
+    /// The part of the reason that callers of bash may see; `None` while bash is ready.
+    pub fn summary(&self) -> Option<&'static str> {
+        self.inner
+            .state()
+            .unavailable
+            .as_ref()
+            .map(|unavailable| unavailable.summary)
+    }
+
+    /// A short name for the kind of failure and the time when it happened; `None` while bash is
+    /// ready.
+    pub fn failure(&self) -> Option<(&'static str, SystemTime)> {
+        self.inner
+            .state()
+            .unavailable
+            .as_ref()
+            .map(|unavailable| (unavailable.category, unavailable.since))
     }
 
     pub fn active_command_count(&self) -> usize {
-        self.inner
-            .state
-            .lock()
-            .map(|state| state.active.len())
-            .unwrap_or(0)
+        self.inner.state().active.len()
     }
 
-    #[cfg(any(test, target_os = "linux", feature = "c7-test-support"))]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn register(
         &self,
         cancel: watch::Sender<bool>,
     ) -> Result<ActiveCommandLease, SupervisorError> {
-        let mut state = self.inner.state.lock().map_err(|_| {
-            SupervisorError::Unavailable("bash unavailable: health state is poisoned".to_string())
-        })?;
-        if let Some(reason) = &state.reason {
-            return Err(SupervisorError::Unavailable(reason.clone()));
+        let mut state = self.inner.state();
+        if let Some(unavailable) = &state.unavailable {
+            return Err(SupervisorError::Unavailable(unavailable.reason()));
         }
         let command_id = state.next_command_id;
-        state.next_command_id = state.next_command_id.wrapping_add(1);
+        state.next_command_id += 1;
         state.active.insert(command_id, cancel);
         Ok(ActiveCommandLease {
-            command_id: Some(command_id),
+            command_id,
             inner: Arc::clone(&self.inner),
         })
     }
 
     pub(super) fn begin_shutdown(&self) {
-        self.latch_and_cancel(SHUTDOWN_REASON, false);
+        self.inner.state().shutting_down = true;
+        self.make_unavailable(Unavailable::new("shutdown", SHUTDOWN_SUMMARY, ""));
     }
 
-    #[cfg(any(test, target_os = "linux", feature = "c7-test-support"))]
-    pub(super) fn latch_cleanup_failure(&self) {
-        self.latch_and_cancel(CLEANUP_REASON, true);
+    #[cfg(any(test, target_os = "linux"))]
+    pub(super) fn latch_cleanup_failure(&self, detail: impl Into<String>) {
+        self.latch(Unavailable::new("cleanup", CLEANUP_SUMMARY, detail));
     }
 
-    pub(crate) fn latch_binding_drain_failure(&self) {
-        self.latch_and_cancel(CLEANUP_REASON, true);
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn latch_enforcement_failure(&self, detail: impl Into<String>) {
+        self.latch(Unavailable::new("enforcement", ENFORCEMENT_SUMMARY, detail));
     }
 
-    #[cfg(any(test, target_os = "linux", feature = "c7-test-support"))]
-    pub(crate) fn latch_enforcement_failure(&self) {
-        self.latch_and_cancel(ENFORCEMENT_REASON, true);
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn latch_self_check_failure(&self, detail: impl Into<String>) {
+        self.latch(Unavailable::new("self_check", SELF_CHECK_SUMMARY, detail));
     }
 
-    pub(crate) fn latch_workspace_durability_failure(&self) {
-        self.latch(DURABILITY_REASON, true, false);
-    }
-
-    fn latch_and_cancel(&self, reason: &str, cleanup_failed: bool) {
-        self.latch(reason, cleanup_failed, true);
-    }
-
-    fn latch(&self, reason: &str, cleanup_failed: bool, cancel_active: bool) {
-        let Ok(mut state) = self.inner.state.lock() else {
-            return;
-        };
-        if state.reason.is_none() {
-            state.reason = Some(reason.to_string());
-        }
-        state.cleanup_failed |= cleanup_failed;
-        if cancel_active {
-            for cancel in state.active.values() {
-                let _ = cancel.send(true);
-            }
+    /// Makes bash available again. Does nothing while the runtime shuts down.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn recover(&self) {
+        let mut state = self.inner.state();
+        if !state.shutting_down {
+            state.unavailable = None;
         }
     }
 
-    pub(super) async fn wait_for_drain(&self) -> Result<(), SupervisorError> {
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn wait_until_unavailable(&self) {
         loop {
-            let notified = self.inner.drained.notified();
-            let (empty, cleanup_failed) = self
-                .inner
-                .state
-                .lock()
-                .map(|state| (state.active.is_empty(), state.cleanup_failed))
-                .map_err(|_| {
-                    SupervisorError::Cleanup(
-                        "command health state was poisoned during shutdown".to_string(),
-                    )
-                })?;
-            if empty {
-                return if cleanup_failed {
-                    Err(SupervisorError::Cleanup(
-                        "command cleanup failed during shutdown".to_string(),
-                    ))
-                } else {
-                    Ok(())
-                };
+            let became_unavailable = self.inner.became_unavailable.notified();
+            if !self.is_ready() {
+                return;
             }
-            notified.await;
+            became_unavailable.await;
+        }
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn latch(&self, failure: Unavailable) {
+        if self.make_unavailable(failure.clone()) && self.inner.log {
+            tracing::error!(
+                category = failure.category,
+                detail = %failure.detail,
+                "bash is unavailable from now on"
+            );
+        }
+    }
+
+    /// Cancels all commands. Returns whether bash was ready before; the first reason is kept.
+    fn make_unavailable(&self, unavailable: Unavailable) -> bool {
+        let mut state = self.inner.state();
+        for cancel in state.active.values() {
+            let _ = cancel.send(true);
+        }
+        let first = state.unavailable.is_none();
+        state.unavailable.get_or_insert(unavailable);
+        self.inner.became_unavailable.notify_waiters();
+        first
+    }
+
+    pub(crate) async fn wait_for_drain(&self) {
+        loop {
+            let drained = self.inner.drained.notified();
+            if self.active_command_count() == 0 {
+                return;
+            }
+            drained.await;
         }
     }
 }
 
-#[cfg(any(test, target_os = "linux", feature = "c7-test-support"))]
+#[cfg(any(test, target_os = "linux"))]
 impl Drop for ActiveCommandLease {
     fn drop(&mut self) {
-        let Some(command_id) = self.command_id.take() else {
-            return;
-        };
-        let Ok(mut state) = self.inner.state.lock() else {
-            return;
-        };
-        state.active.remove(&command_id);
+        let mut state = self.inner.state();
+        state.active.remove(&self.command_id);
         if state.active.is_empty() {
             self.inner.drained.notify_waiters();
         }

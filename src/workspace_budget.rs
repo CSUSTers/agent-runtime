@@ -1,3 +1,4 @@
+use crate::error::{ErrorCode, RuntimeError};
 use std::{
     collections::BTreeSet,
     fmt, fs, io,
@@ -23,6 +24,7 @@ struct BudgetInner {
 #[derive(Default)]
 struct BudgetState {
     baseline_bytes: Option<u64>,
+    last_measured_bytes: Option<u64>,
     pending_growth: u64,
     pending_temp_bytes: u64,
     destinations: BTreeSet<PathBuf>,
@@ -44,6 +46,7 @@ pub type Reservation = ReplaceReservation;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceBudgetError {
     kind: WorkspaceBudgetErrorKind,
+    source: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,13 +78,12 @@ impl WorkspaceBudget {
             root.as_ref().to_path_buf()
         } else {
             std::env::current_dir()
-                .map_err(|_| WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect))?
+                .map_err(WorkspaceBudgetError::inspect)?
                 .join(root)
         };
-        fs::create_dir_all(&root)
-            .map_err(|_| WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect))?;
+        fs::create_dir_all(&root).map_err(WorkspaceBudgetError::inspect)?;
         if fs::symlink_metadata(&root)
-            .map_err(|_| WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect))?
+            .map_err(WorkspaceBudgetError::inspect)?
             .file_type()
             .is_symlink()
         {
@@ -114,10 +116,11 @@ impl WorkspaceBudget {
             });
         loop {
             let (generation, needs_baseline) = {
-                let state =
-                    self.inner.state.lock().map_err(|_| {
-                        WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect)
-                    })?;
+                let state = self
+                    .inner
+                    .state
+                    .lock()
+                    .map_err(WorkspaceBudgetError::inspect)?;
                 if state.destinations.contains(&destination) {
                     return Err(WorkspaceBudgetError::new(
                         WorkspaceBudgetErrorKind::DestinationBusy,
@@ -138,7 +141,7 @@ impl WorkspaceBudget {
                 .inner
                 .state
                 .lock()
-                .map_err(|_| WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect))?;
+                .map_err(WorkspaceBudgetError::inspect)?;
             if state.destinations.contains(&destination) {
                 return Err(WorkspaceBudgetError::new(
                     WorkspaceBudgetErrorKind::DestinationBusy,
@@ -152,6 +155,7 @@ impl WorkspaceBudget {
                     && state.destinations.is_empty()
                 {
                     state.baseline_bytes = Some(baseline);
+                    state.last_measured_bytes = Some(baseline);
                 } else {
                     continue;
                 }
@@ -185,6 +189,12 @@ impl WorkspaceBudget {
 
     pub fn max_bytes(&self) -> u64 {
         self.inner.max_bytes
+    }
+
+    /// The size of all workspaces at the last write, without measuring it again. `None` until
+    /// the first write.
+    pub fn last_measured_bytes(&self) -> Option<u64> {
+        self.inner.state.lock().ok()?.last_measured_bytes
     }
 
     fn checked_path(&self, path: &Path) -> Result<PathBuf, WorkspaceBudgetError> {
@@ -223,8 +233,8 @@ impl WorkspaceBudget {
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-                Err(_) => {
-                    return Err(WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect));
+                Err(error) => {
+                    return Err(WorkspaceBudgetError::inspect(error));
                 }
             }
         }
@@ -246,7 +256,7 @@ impl ReplaceReservation {
         }
         let available = if additional_temp > 0 {
             let available = (self.inner.capacity_probe)(&self.inner.root)
-                .map_err(|_| WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect))?;
+                .map_err(WorkspaceBudgetError::inspect)?;
             Some(available)
         } else {
             None
@@ -255,7 +265,7 @@ impl ReplaceReservation {
             .inner
             .state
             .lock()
-            .map_err(|_| WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect))?;
+            .map_err(WorkspaceBudgetError::inspect)?;
         let baseline = state
             .baseline_bytes
             .ok_or_else(|| WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect))?;
@@ -311,6 +321,7 @@ impl ReplaceReservation {
                 *baseline = baseline
                     .saturating_sub(self.old_len)
                     .saturating_add(self.new_len);
+                state.last_measured_bytes = state.baseline_bytes;
             }
             state.pending_growth = state.pending_growth.saturating_sub(self.growth);
             state.pending_temp_bytes = state.pending_temp_bytes.saturating_sub(self.reserved_temp);
@@ -357,11 +368,33 @@ impl fmt::Debug for WorkspaceBudget {
 
 impl WorkspaceBudgetError {
     fn new(kind: WorkspaceBudgetErrorKind) -> Self {
-        Self { kind }
+        Self { kind, source: None }
     }
 
-    pub fn is_invalid_path(&self) -> bool {
-        self.kind == WorkspaceBudgetErrorKind::InvalidPath
+    fn inspect(source: impl ToString) -> Self {
+        Self {
+            kind: WorkspaceBudgetErrorKind::Inspect,
+            source: Some(source.to_string()),
+        }
+    }
+}
+
+impl From<WorkspaceBudgetError> for RuntimeError {
+    fn from(error: WorkspaceBudgetError) -> Self {
+        let code = match error.kind {
+            WorkspaceBudgetErrorKind::InvalidPath => ErrorCode::PathNotAllowed,
+            WorkspaceBudgetErrorKind::DestinationBusy => ErrorCode::DestinationBusy,
+            WorkspaceBudgetErrorKind::InvalidLimit | WorkspaceBudgetErrorKind::Inspect => {
+                ErrorCode::QuotaCheckFailed
+            }
+            WorkspaceBudgetErrorKind::LogicalCapacity => ErrorCode::QuotaExceeded,
+            WorkspaceBudgetErrorKind::FilesystemCapacity => ErrorCode::DiskFull,
+        };
+        Self {
+            code,
+            message: error.to_string(),
+            source: error.source,
+        }
     }
 }
 
@@ -419,14 +452,14 @@ fn workspace_size(
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) if is_tolerable_walk_error(&error, target_namespace_root) => continue,
-            Err(_) => return Err(WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect)),
+            Err(error) => return Err(WorkspaceBudgetError::inspect(error)),
         };
         if entry.file_type().is_file() {
             let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
                 Err(error) if is_tolerable_walk_error(&error, target_namespace_root) => continue,
-                Err(_) => {
-                    return Err(WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect));
+                Err(error) => {
+                    return Err(WorkspaceBudgetError::inspect(error));
                 }
             };
             total = total.checked_add(metadata.len()).ok_or_else(|| {
@@ -445,7 +478,9 @@ fn is_tolerable_walk_error(error: &walkdir::Error, target_namespace_root: Option
         return false;
     };
     match io_error.kind() {
-        io::ErrorKind::NotFound => true,
+        // A running command removed the directory or replaced it with something else.
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => true,
+        _ if crate::workspace_fs::is_symlink_loop(io_error) => true,
         io::ErrorKind::PermissionDenied => match (target_namespace_root, error.path()) {
             (Some(ns_root), Some(err_path)) => !err_path.starts_with(ns_root),
             (Some(_), None) => false,
@@ -462,7 +497,7 @@ fn existing_file_len(path: &Path) -> Result<u64, WorkspaceBudgetError> {
             WorkspaceBudgetErrorKind::InvalidPath,
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
-        Err(_) => Err(WorkspaceBudgetError::new(WorkspaceBudgetErrorKind::Inspect)),
+        Err(error) => Err(WorkspaceBudgetError::inspect(error)),
     }
 }
 

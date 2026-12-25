@@ -1,32 +1,36 @@
-use axum::{
-    Json, Router,
-    http::StatusCode,
-    response::{IntoResponse, Response},
-};
+// Some test helpers are used only by tests that need Linux.
+#![cfg_attr(all(test, not(target_os = "linux")), allow(dead_code))]
+
+use axum::Router;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 pub mod audit;
 mod bash;
-#[cfg(all(feature = "c7-test-support", target_os = "linux"))]
-pub mod c7_test_support;
 pub mod cgroup;
 pub mod config;
+mod duration;
+pub mod error;
 pub mod exec;
 pub mod fetch_auth;
 pub mod fetch_broker;
 pub mod fetch_cli;
 pub mod fetch_policy;
 pub mod fetch_protocol;
+pub mod healthcheck;
 mod http;
 pub mod identity;
+pub mod metrics;
 pub mod namespace_gate;
 mod runtime_env;
 pub mod runtime_fetch_proxy;
 pub mod runtime_security;
 pub mod sandbox;
 pub mod scan;
+#[cfg(target_os = "linux")]
+pub mod self_check;
+pub mod serve;
 pub mod skills;
 #[cfg(test)]
 mod tests;
@@ -34,9 +38,12 @@ pub mod trace;
 pub mod workspace_budget;
 mod workspace_fs;
 
+pub use error::RuntimeError;
+pub use http::RuntimeAuth;
+
 use config::{ConfiguredSandboxMode, LandlockPolicy};
 use exec::{BashHealth, CommandSupervisor};
-use fetch_protocol::SecretString;
+use metrics::Metrics;
 use namespace_gate::NamespaceGate;
 use runtime_fetch_proxy::RuntimeFetchProxy;
 use trace::JsonlTraceSink;
@@ -47,20 +54,20 @@ pub struct AppState {
     pub workspace_root: PathBuf,
     pub skills_root: Option<PathBuf>,
     pub skill_snapshot: skills::FrozenSkillSnapshot,
-    pub auth_token: Option<SecretString>,
+    pub auth: RuntimeAuth,
     pub max_output_chars: usize,
+    /// Every JSON body is buffered in memory up to this size.
+    pub max_json_body_bytes: usize,
     pub command_timeout: Duration,
     pub trace_sink: JsonlTraceSink,
+    pub metrics: Arc<Metrics>,
     pub bash_sandbox: ResolvedSandbox,
     pub command_supervisor: Option<CommandSupervisor>,
     pub bash_health: BashHealth,
     pub fetch_proxy: RuntimeFetchProxy,
     pub require_fetch_for_readiness: bool,
-    pub bash_readiness_error: String,
     pub workspace_budget: WorkspaceBudget,
     pub namespace_gate: NamespaceGate,
-    #[cfg(test)]
-    pub(crate) namespace_use_test_hooks: namespace_gate::NamespaceUseTestHooks,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -93,18 +100,27 @@ pub struct ResolvedSandbox {
     pub fallback_reason: Option<String>,
     pub landlock_abi: u32,
     pub landlock_error: Option<String>,
+    /// Commands cannot use 127.0.0.1.
+    pub loopback_error: Option<String>,
     pub ptrace_blocked: bool,
+    pub readonly_paths: Vec<exec::ReadonlyPath>,
+    /// This version of proot can end with the command. Older ones wait for background processes.
+    pub proot_kill_on_exit: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct SandboxProbeResult {
     pub namespace_ok: bool,
     pub namespace_error: Option<String>,
+    /// The probe itself did not work, so it is unknown whether namespaces do.
+    pub probe_error: Option<String>,
     pub landlock_abi: u32,
     pub landlock_ok: bool,
     pub landlock_error: Option<String>,
+    pub loopback_error: Option<String>,
     pub proot_ok: bool,
     pub proot_error: Option<String>,
+    pub proot_kill_on_exit: bool,
 }
 
 pub fn resolve_sandbox(
@@ -125,6 +141,7 @@ pub fn resolve_sandbox(
         _ if probe.namespace_ok => {
             resolved.effective = BashSandboxMode::Namespace;
             resolved.ptrace_blocked = true;
+            resolved.loopback_error = probe.loopback_error;
             match landlock_policy {
                 LandlockPolicy::Off => {}
                 _ if probe.landlock_ok => resolved.landlock_abi = probe.landlock_abi,
@@ -137,14 +154,18 @@ pub fn resolve_sandbox(
             }
             return Ok(resolved);
         }
+        _ if probe.probe_error.is_some() => return Err(probe.probe_error.unwrap_or_default()),
         _ => {
             let reason = probe
                 .namespace_error
                 .unwrap_or_else(|| "namespace unavailable".into());
-            if configured == ConfiguredSandboxMode::Namespace
-                || landlock_policy == LandlockPolicy::Required
-            {
+            if landlock_policy == LandlockPolicy::Required {
                 return Err(reason);
+            }
+            if configured == ConfiguredSandboxMode::Namespace {
+                return Err(format!(
+                    "{reason}; the host or the container must allow unprivileged user namespaces, or AGENT_RUNTIME_BASH_SANDBOX must be auto or proot, whose isolation is weaker"
+                ));
             }
             resolved.fallback_reason = Some(reason);
         }
@@ -159,6 +180,7 @@ pub fn resolve_sandbox(
         });
     }
     resolved.effective = BashSandboxMode::Proot;
+    resolved.proot_kill_on_exit = probe.proot_kill_on_exit;
     Ok(resolved)
 }
 
@@ -219,6 +241,8 @@ pub struct BashRequest {
     #[serde(default)]
     pub timeout: String,
     #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
     pub bash_env_version: Option<u32>,
     #[serde(default)]
     pub env: runtime_env::ApplicationEnv,
@@ -244,8 +268,6 @@ pub struct TextResponse {
     pub bytes: usize,
     #[serde(default)]
     pub truncated: bool,
-    #[serde(skip_serializing_if = "String::is_empty", default)]
-    pub error: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -259,13 +281,19 @@ pub struct WriteBytesResponse {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BashResponse {
     pub bash_env_version: u32,
+    /// See [`exec::Termination`].
+    pub termination: String,
     pub exit_code: i32,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub signal: Option<i32>,
     pub stdout: String,
     pub stderr: String,
     pub duration_ms: u128,
+    /// The timeout that was used.
+    pub timeout_ms: u64,
     pub truncated: bool,
-    #[serde(skip_serializing_if = "String::is_empty", default)]
-    pub error: String,
+    pub stdout_dropped_bytes: u64,
+    pub stderr_dropped_bytes: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -284,12 +312,23 @@ pub struct StatusResponse {
     pub bash_sandbox_landlock_abi: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bash_sandbox_landlock_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bash_sandbox_loopback_error: Option<String>,
     pub bash_sandbox_ptrace_blocked: bool,
+    pub bash_enabled: bool,
     pub bash_ready: bool,
+    /// Kind of failure that made bash unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bash_failure: Option<&'static str>,
+    /// Unix time of that failure in seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bash_failed_at: Option<u64>,
     pub fetch_enabled: bool,
     pub fetch_ready: bool,
     pub supervisor_dumpable: bool,
     pub policy_version: String,
+    /// Trace records that were lost. They do not affect `ok`.
+    pub trace_write_failures: u64,
     pub readiness_error: String,
 }
 
@@ -298,63 +337,6 @@ pub struct ResetResponse {
     pub ok: bool,
     pub namespace_hash: String,
     pub removed: bool,
-}
-
-#[derive(Debug)]
-pub struct RuntimeError {
-    pub(crate) status: StatusCode,
-    pub(crate) message: String,
-}
-
-impl RuntimeError {
-    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            message: message.into(),
-        }
-    }
-
-    pub(crate) fn forbidden(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::FORBIDDEN,
-            message: message.into(),
-        }
-    }
-
-    pub(crate) fn internal(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: message.into(),
-        }
-    }
-
-    pub(crate) fn unavailable(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: message.into(),
-        }
-    }
-
-    pub(crate) fn conflict(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::CONFLICT,
-            message: message.into(),
-        }
-    }
-
-    pub(crate) fn payload_too_large(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::PAYLOAD_TOO_LARGE,
-            message: message.into(),
-        }
-    }
-}
-
-impl IntoResponse for RuntimeError {
-    fn into_response(self) -> Response {
-        let body = Json(serde_json::json!({ "error": self.message }));
-        (self.status, body).into_response()
-    }
 }
 
 pub fn app(state: AppState) -> Router {

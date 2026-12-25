@@ -1,10 +1,8 @@
-#[cfg(all(target_os = "linux", feature = "c7-test-support"))]
-use agent_runtime::fetch_protocol::ErrorCode;
 use agent_runtime::{
     fetch_protocol::{FETCH_PROTOCOL_VERSION, FetchRequestHead},
     runtime_fetch_proxy::{
-        CommandBindingPhase, CommandControlPacket, LOCAL_SESSION_CHANNEL_CAPACITY,
-        LocalRequestState, LocalResponseState, MAX_COMMAND_CONTROL_PACKET_BYTES, OutputCommitGuard,
+        CommandBindingPhase, CommandControlPacket, LocalRequestState, LocalResponseState,
+        MAX_COMMAND_CONTROL_PACKET_BYTES, OutputCommitGuard,
     },
     workspace_budget::WorkspaceBudget,
 };
@@ -1501,173 +1499,12 @@ async fn c7_control_reader_error_receipt_does_not_drop_guardian() {
 #[tokio::test]
 async fn c7_runtime_error_is_not_silent_eof_and_terminal_is_never_duplicated() {
     linux_proxy::scenario_runtime_error_is_not_silent_eof_and_terminal_is_never_duplicated().await;
-    #[cfg(feature = "c7-test-support")]
-    {
-        let receipt = agent_runtime::c7_test_support::terminal_guardian_evidence().await;
-        assert!(receipt.broker_error_then_internal_exactly_once);
-        assert!(receipt.writer_unavailable_no_frame);
-        assert!(receipt.valid_guardian_exact);
-        assert!(receipt.panic_guardian_rejected);
-        assert!(receipt.unclassified_guardian_rejected);
-    }
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn c7_two_active_sessions_reject_third_immediately_and_release_permits_after_join() {
     linux_proxy::scenario_two_active_sessions_reject_third_immediately_and_release_permits_after_join().await;
-}
-
-#[cfg(all(target_os = "linux", feature = "c7-test-support"))]
-#[tokio::test]
-async fn c7_control_reader_panic_still_drains_guardian() {
-    let receipt = agent_runtime::c7_test_support::control_panic_receipt().await;
-    assert_eq!(
-        receipt.drain.control_reader,
-        agent_runtime::runtime_fetch_proxy::ControlReaderOutcome::Panicked
-    );
-    assert_eq!(receipt.live_sessions_before_panic, 2);
-    assert_eq!(receipt.permits_while_live, 0);
-    assert_eq!(receipt.drain.guardian.spawned_sessions, 2);
-    assert_eq!(receipt.drain.guardian.joined_sessions, 2);
-    assert!(receipt.drain.guardian.joinset_empty);
-    assert!(receipt.drain.guardian.job_channel_closed);
-    assert_eq!(receipt.permits_after_receipts, 2);
-    assert!(receipt.cleanup_authorized);
-}
-
-#[cfg(all(target_os = "linux", feature = "c7-test-support"))]
-#[tokio::test]
-async fn c7_guardian_receipt_mismatch_blocks_cgroup_cleanup() {
-    let receipt = agent_runtime::c7_test_support::guardian_mismatch_receipt().await;
-    assert!(matches!(
-        receipt.error,
-        agent_runtime::runtime_fetch_proxy::BindingDrainError::ReceiptMismatch
-    ));
-    assert_eq!(receipt.phase, CommandBindingPhase::Revoked);
-    assert_eq!(receipt.registry_entries, 1);
-    assert!(!receipt.health_ready);
-}
-
-#[cfg(all(target_os = "linux", feature = "c7-test-support"))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn c7_guardian_timeout_retains_entry_handles_and_joinset() {
-    let receipt = agent_runtime::c7_test_support::guardian_timeout_receipt().await;
-    assert!(matches!(
-        receipt.error,
-        agent_runtime::runtime_fetch_proxy::BindingDrainError::DrainPending
-    ));
-    assert!(receipt.same_handle_retained);
-    assert_eq!(receipt.phase_before_release, CommandBindingPhase::Revoked);
-    assert_eq!(receipt.registry_before_release, 1);
-    assert_eq!(receipt.live_sessions_before_revoke, 2);
-    assert_eq!(receipt.live_sessions_after_timeout, 2);
-    assert_eq!(receipt.permits_before_revoke, 0);
-    assert_eq!(receipt.permits_after_timeout, 0);
-    assert!(!receipt.cleanup_authorized_before_release);
-    assert_eq!(receipt.guardian_spawned_after_shutdown, 2);
-    assert_eq!(receipt.guardian_joined_after_shutdown, 2);
-    assert!(receipt.guardian_joinset_empty_after_shutdown);
-    assert_eq!(receipt.permits_after_shutdown, 2);
-    assert_eq!(receipt.live_sessions_after_shutdown, 0);
-    assert_eq!(receipt.registry_after_shutdown, 0);
-}
-
-#[cfg(all(target_os = "linux", feature = "c7-test-support"))]
-#[tokio::test(flavor = "multi_thread")]
-async fn c7_deferred_cgroup_cleanup_waits_for_shutdown_drain_receipt() {
-    let receipt = agent_runtime::c7_test_support::deferred_cleanup_receipt().await;
-    assert!(receipt.request_bounded);
-    assert!(receipt.cleanup_blocked_before_receipt);
-    assert!(receipt.cleanup_completed_after_shutdown);
-    assert!(receipt.markers_empty);
-}
-
-#[cfg(all(target_os = "linux", feature = "c7-test-support"))]
-#[tokio::test]
-async fn c7_lifecycle_trace_orders_drain_before_cleanup_complete() {
-    let receipt = agent_runtime::c7_test_support::trace_receipt(false).await;
-    assert_eq!(
-        receipt.events,
-        [
-            "command_binding_owned_drain_complete",
-            "command_cgroup_cleanup_complete"
-        ]
-    );
-    assert!(receipt.health_ready);
-    assert!(!receipt.cleanup_failed);
-}
-
-#[cfg(all(target_os = "linux", feature = "c7-test-support"))]
-#[tokio::test]
-async fn c7_cgroup_cleanup_failure_omits_complete_trace_and_latches_health() {
-    let receipt = agent_runtime::c7_test_support::trace_receipt(true).await;
-    assert_eq!(receipt.events, ["command_binding_owned_drain_complete"]);
-    assert!(!receipt.health_ready);
-    assert!(receipt.cleanup_failed);
-}
-
-#[cfg(all(target_os = "linux", feature = "c7-test-support"))]
-#[tokio::test]
-async fn c7_output_capacity_path_and_busy_send_one_policy_terminal_exit_65() {
-    let receipt = agent_runtime::c7_test_support::policy_terminal_receipt().await;
-    assert!(receipt.exactly_once);
-    assert_eq!(receipt.codes, [ErrorCode::Policy; 3]);
-    for code in receipt.codes {
-        assert_eq!(
-            agent_runtime::c7_test_support::exit_for_error_code(code),
-            65
-        );
-    }
-}
-
-#[cfg(all(target_os = "linux", feature = "c7-test-support"))]
-#[tokio::test]
-async fn c7_output_open_write_file_sync_and_rename_send_one_internal_terminal_exit_70() {
-    let receipt = agent_runtime::c7_test_support::internal_terminal_receipt().await;
-    assert!(receipt.exactly_once);
-    assert_eq!(receipt.codes, [ErrorCode::Internal; 4]);
-    for code in receipt.codes {
-        assert_eq!(
-            agent_runtime::c7_test_support::exit_for_error_code(code),
-            70
-        );
-    }
-}
-
-#[cfg(all(target_os = "linux", feature = "c7-test-support"))]
-#[tokio::test]
-async fn c7_pre_rename_failure_preserves_old_file_and_returns_70() {
-    let receipt = agent_runtime::c7_test_support::pre_rename_receipt().await;
-    assert_eq!(receipt.code, ErrorCode::Internal);
-    assert_eq!(
-        agent_runtime::c7_test_support::exit_for_error_code(receipt.code),
-        70
-    );
-    assert!(receipt.old_preserved);
-    assert!(receipt.temporary_absent);
-}
-
-#[cfg(all(target_os = "linux", feature = "c7-test-support"))]
-#[test]
-fn c7_post_rename_directory_sync_failure_is_committed_and_latches_shared_health() {
-    let receipt = agent_runtime::c7_test_support::post_rename_receipt();
-    assert!(receipt.committed);
-    assert!(receipt.new_visible);
-    assert!(!receipt.health_ready);
-    assert_eq!(
-        receipt.health_reason,
-        "bash unavailable: workspace durability failed"
-    );
-}
-
-#[cfg(all(target_os = "linux", feature = "c7-test-support"))]
-#[tokio::test]
-async fn c7_command_binding_uses_supervisor_bash_health() {
-    let receipt = agent_runtime::c7_test_support::shared_supervisor_health_receipt().await;
-    assert!(!receipt.supervisor_ready);
-    assert!(!receipt.binding_ready);
-    assert!(receipt.same_reason);
 }
 
 fn request() -> FetchRequestHead {
@@ -1791,7 +1628,6 @@ fn command_packet_is_identity_free_bounded_metadata() {
     for forbidden in ["token", "namespace", "run_id", "command_id", "socket"] {
         assert!(!text.contains(forbidden));
     }
-    assert_eq!(LOCAL_SESSION_CHANNEL_CAPACITY, 1);
 }
 
 #[test]

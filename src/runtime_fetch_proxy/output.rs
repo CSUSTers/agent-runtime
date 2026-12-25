@@ -1,6 +1,5 @@
 use super::{CommandBindingPhase, RuntimeFetchProxyError, output_error};
 use crate::{
-    exec::BashHealth,
     identity::namespace_storage_key,
     workspace_budget::{ReplaceReservation, WorkspaceBudget},
 };
@@ -26,21 +25,10 @@ pub struct OutputCommitGuard {
     file: Option<cap_std::fs::File>,
     total: u64,
     committed: bool,
-    health: BashHealth,
     directory_sync: Arc<DirectorySync>,
-    #[cfg(feature = "c7-test-support")]
-    fault: Option<OutputFault>,
 }
 
 type DirectorySync = dyn Fn(&Dir) -> io::Result<()> + Send + Sync;
-
-#[cfg(feature = "c7-test-support")]
-#[derive(Clone, Copy)]
-pub(in crate::runtime_fetch_proxy) enum OutputFault {
-    Write,
-    FileSync,
-    Rename,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputCommitOutcome {
@@ -55,42 +43,21 @@ impl OutputCommitGuard {
         budget: &WorkspaceBudget,
         phase: Arc<Mutex<CommandBindingPhase>>,
     ) -> Result<Self, RuntimeFetchProxyError> {
-        Self::new_with_health(
+        Self::with_namespace_key(
             workspace_root,
-            namespace,
+            &namespace_storage_key(namespace),
             output_path,
             budget,
             phase,
-            BashHealth::ready(),
         )
     }
 
-    pub(crate) fn new_with_health(
-        workspace_root: &Path,
-        namespace: &str,
-        output_path: &str,
-        budget: &WorkspaceBudget,
-        phase: Arc<Mutex<CommandBindingPhase>>,
-        health: BashHealth,
-    ) -> Result<Self, RuntimeFetchProxyError> {
-        let namespace_key = namespace_storage_key(namespace);
-        Self::new_with_health_and_namespace_key(
-            workspace_root,
-            &namespace_key,
-            output_path,
-            budget,
-            phase,
-            health,
-        )
-    }
-
-    pub(crate) fn new_with_health_and_namespace_key(
+    pub(crate) fn with_namespace_key(
         workspace_root: &Path,
         namespace_key: &str,
         output_path: &str,
         budget: &WorkspaceBudget,
         phase: Arc<Mutex<CommandBindingPhase>>,
-        health: BashHealth,
     ) -> Result<Self, RuntimeFetchProxyError> {
         Self::new_inner(
             workspace_root,
@@ -98,18 +65,15 @@ impl OutputCommitGuard {
             output_path,
             budget,
             phase,
-            health,
             Arc::new(crate::workspace_fs::sync_cap_directory),
         )
     }
-
     fn new_inner(
         workspace_root: &Path,
         namespace_key: &str,
         output_path: &str,
         budget: &WorkspaceBudget,
         phase: Arc<Mutex<CommandBindingPhase>>,
-        health: BashHealth,
         directory_sync: Arc<DirectorySync>,
     ) -> Result<Self, RuntimeFetchProxyError> {
         let relative = validate_workspace_output_path(output_path)?;
@@ -138,20 +102,11 @@ impl OutputCommitGuard {
             file: Some(file),
             total: 0,
             committed: false,
-            health,
             directory_sync,
-            #[cfg(feature = "c7-test-support")]
-            fault: None,
         })
     }
 
     pub fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeFetchProxyError> {
-        #[cfg(feature = "c7-test-support")]
-        if matches!(self.fault, Some(OutputFault::Write)) {
-            return Err(output_error(io::Error::other(
-                "injected output write failure",
-            )));
-        }
         self.total = self
             .total
             .checked_add(bytes.len() as u64)
@@ -173,12 +128,6 @@ impl OutputCommitGuard {
             .file
             .take()
             .ok_or_else(|| RuntimeFetchProxyError::new("output temporary file is unavailable"))?;
-        #[cfg(feature = "c7-test-support")]
-        if matches!(self.fault, Some(OutputFault::FileSync)) {
-            return Err(output_error(io::Error::other(
-                "injected output file sync failure",
-            )));
-        }
         file.sync_all().map_err(output_error)?;
         drop(file);
         let phase_lock = Arc::clone(&self.phase);
@@ -191,12 +140,6 @@ impl OutputCommitGuard {
             ));
         }
         reject_cap_destination(&self.parent, &self.destination_name)?;
-        #[cfg(feature = "c7-test-support")]
-        if matches!(self.fault, Some(OutputFault::Rename)) {
-            return Err(output_error(io::Error::other(
-                "injected output rename failure",
-            )));
-        }
         self.parent
             .rename(
                 Path::new(&self.temporary_name),
@@ -209,37 +152,11 @@ impl OutputCommitGuard {
             reservation.commit();
         }
         drop(phase);
-        if (self.directory_sync)(&self.parent).is_err() {
-            self.health.latch_workspace_durability_failure();
-            tracing::warn!("workspace output directory sync failed after committed rename");
+        // The file is complete and visible. Some file systems cannot sync a directory at all.
+        if let Err(error) = (self.directory_sync)(&self.parent) {
+            tracing::warn!(%error, "workspace output directory sync failed after committed rename");
         }
         Ok(OutputCommitOutcome::Committed)
-    }
-
-    #[cfg(feature = "c7-test-support")]
-    pub(in crate::runtime_fetch_proxy) fn set_fault(&mut self, fault: OutputFault) {
-        self.fault = Some(fault);
-    }
-
-    #[cfg(feature = "c7-test-support")]
-    pub(in crate::runtime_fetch_proxy) fn with_directory_sync_failure(
-        workspace_root: &Path,
-        namespace: &str,
-        output_path: &str,
-        budget: &WorkspaceBudget,
-        phase: Arc<Mutex<CommandBindingPhase>>,
-        health: BashHealth,
-    ) -> Result<Self, RuntimeFetchProxyError> {
-        let namespace_key = namespace_storage_key(namespace);
-        Self::new_inner(
-            workspace_root,
-            &namespace_key,
-            output_path,
-            budget,
-            phase,
-            health,
-            Arc::new(|_| Err(io::Error::other("injected directory sync failure"))),
-        )
     }
 }
 

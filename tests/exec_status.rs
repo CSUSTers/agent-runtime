@@ -1,6 +1,6 @@
 use agent_runtime::exec::{
-    EXEC_STARTUP_TIMEOUT, EXEC_STATUS_RECORD_BYTES, ExecInitStage, ExecStartupChannelError,
-    ExecStartupOutcome, ExecStatusRecord, await_exec_status, encode_exec_status_failure,
+    EXEC_STARTUP_TIMEOUT, ExecInitStage, ExecStartupChannelError, ExecStartupOutcome,
+    ExecStatusRecord, await_exec_status,
 };
 use std::time::Duration;
 use tokio::io::{AsyncWriteExt as _, duplex};
@@ -19,36 +19,38 @@ async fn helper_status_requires_ready_before_clean_eof_and_accepts_failures() {
             .unwrap(),
         ExecStartupOutcome::TargetExecSucceeded
     );
-    let mut reader = &[1, 2, 0, 0, 1, 1, 10, 0][..];
+    let mut reader = &[1, 2, 0, 0, 1, 1, 10, 2][..];
     assert_eq!(
         await_exec_status(&mut reader, EXEC_STARTUP_TIMEOUT)
             .await
             .unwrap(),
         ExecStartupOutcome::HelperFailed(ExecStatusRecord {
-            stage: ExecInitStage::TargetExec
+            stage: ExecInitStage::TargetExec,
+            errno: 2,
         })
     );
 
-    assert_eq!(EXEC_STATUS_RECORD_BYTES, 4);
-    assert_eq!(EXEC_STARTUP_TIMEOUT, Duration::from_secs(2));
     for stage in ExecInitStage::ALL {
+        let record = ExecStatusRecord { stage, errno: 13 };
         let (mut writer, mut reader) = duplex(64);
-        writer
-            .write_all(&encode_exec_status_failure(stage))
-            .await
-            .unwrap();
+        writer.write_all(&record.encode()).await.unwrap();
         drop(writer);
         assert_eq!(
             await_exec_status(&mut reader, Duration::from_millis(50))
                 .await
                 .unwrap(),
-            ExecStartupOutcome::HelperFailed(ExecStatusRecord { stage })
+            ExecStartupOutcome::HelperFailed(record)
         );
     }
 }
 
 #[tokio::test]
 async fn helper_status_rejects_malformed_truncated_multiple_and_timeout() {
+    let record = ExecStatusRecord {
+        stage: ExecInitStage::ConfigRead,
+        errno: 0,
+    }
+    .encode();
     for payload in [
         vec![0xa7],
         vec![1, 2, 0, 1],
@@ -57,12 +59,8 @@ async fn helper_status_rejects_malformed_truncated_multiple_and_timeout() {
         vec![1, 2, 0, 0, 1, 1, 9, 0],
         vec![1, 2, 0, 0, 1, 1, 10, 0, 0],
         vec![1, 1, 3, 0, 1, 1, 10, 0],
-        encode_exec_status_failure(ExecInitStage::ConfigRead)[..3].to_vec(),
-        [
-            encode_exec_status_failure(ExecInitStage::ConfigRead).as_slice(),
-            &[0],
-        ]
-        .concat(),
+        record[..3].to_vec(),
+        [record.as_slice(), &[0]].concat(),
     ] {
         let (mut writer, mut reader) = duplex(64);
         writer.write_all(&payload).await.unwrap();

@@ -1,20 +1,23 @@
 #![cfg(target_os = "linux")]
 
 use agent_runtime::{
-    config::LandlockPolicy,
+    BashSandboxMode, SandboxProbeResult,
+    config::{ConfiguredSandboxMode, LandlockPolicy},
     exec::{
         COMMAND_CONTROL_FD, DotenvMaskKind, DotenvMaskSpec, ExecInitStage, ExecSandboxSpec,
         ExecSpec, ExecStartupOutcome, ExecStatusRecord, NamespaceSandboxSpec, RlimitSpec,
         install_exec_fds, spawn_exec_helper,
     },
+    resolve_sandbox,
     sandbox::{
         SeccompProfile, apply_untrusted_seccomp_with, landlock,
         namespace::{ensure_anchored_jail_dir, probe_sandbox},
     },
 };
+use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
 use std::{
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
@@ -62,6 +65,11 @@ fn strict_namespace_syscalls() {
         libc::SYS_userfaultfd,
         libc::SYS_keyctl,
         libc::SYS_unshare,
+        libc::SYS_setns,
+        libc::SYS_io_uring_setup,
+        libc::SYS_bpf,
+        libc::SYS_pidfd_getfd,
+        libc::SYS_pidfd_send_signal,
         libc::SYS_rt_sigqueueinfo,
     ] {
         denied(syscall);
@@ -72,16 +80,21 @@ fn strict_namespace_syscalls() {
     for compat in [521, 539, 540] {
         denied(compat | 0x4000_0000);
     }
-    assert_eq!(
-        unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) },
-        -1
-    );
-    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+    for (family, allowed) in [
+        (libc::AF_UNIX, true),
+        (libc::AF_INET, true),
+        (libc::AF_INET6, true),
+        (libc::AF_NETLINK, false),
+        (libc::AF_PACKET, false),
+        (libc::AF_VSOCK, false),
+        (libc::AF_ALG, false),
+    ] {
+        let socket = unsafe { libc::socket(family, libc::SOCK_STREAM, 0) };
+        let error = io::Error::last_os_error().raw_os_error();
+        assert_eq!(socket != -1, allowed, "family {family}: {error:?}");
+        assert!(allowed || error == Some(libc::EPERM), "family {family}");
+    }
     if in_jail {
-        if landlock::probe_abi().is_ok() {
-            let error = std::os::unix::net::UnixListener::bind("/workspace/socket").unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        }
         assert_eq!(
             unsafe { libc::write(COMMAND_CONTROL_FD, b"ok".as_ptr().cast(), 2) },
             2
@@ -125,11 +138,17 @@ fn spec(root: &Path, id: &str, cwd: &str, command: &str, policy: LandlockPolicy)
                     relative_path: ".env".into(),
                     kind: DotenvMaskKind::File,
                 },
+                // Deleted after the skills were scanned.
+                DotenvMaskSpec {
+                    relative_path: "deleted.env".into(),
+                    kind: DotenvMaskKind::File,
+                },
                 DotenvMaskSpec {
                     relative_path: "sub/.env".into(),
                     kind: DotenvMaskKind::Directory,
                 },
             ],
+            readonly_paths: vec![],
             landlock: policy,
         }),
         cgroup_procs: root.join("cgroup.procs"),
@@ -190,6 +209,61 @@ fn check_control_and_seccomp(root: &Path, policy: LandlockPolicy) {
     assert_eq!(&reply, b"ok");
 }
 
+#[test]
+fn a_missing_system_call_is_named_as_the_reason() {
+    // The filter applies only to this new thread and to the probe that it starts.
+    let probe = std::thread::spawn(|| {
+        let filter: BpfProgram = SeccompFilter::new(
+            [(libc::SYS_mount_setattr, Vec::new())].into(),
+            SeccompAction::Allow,
+            SeccompAction::Errno(libc::ENOSYS as u32),
+            std::env::consts::ARCH.try_into().unwrap(),
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        seccompiler::apply_filter(&filter).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(probe_sandbox(
+                root.path(),
+                Path::new(HELPER),
+                LandlockPolicy::Auto,
+            ))
+    });
+    let reason = probe.join().unwrap().namespace_error.unwrap();
+    if reason.starts_with("NamespaceEnter: unshare:")
+        && std::env::var_os("AGENT_RUNTIME_TEST_REQUIRE_NAMESPACE").is_none()
+    {
+        let _ = writeln!(
+            io::stderr(),
+            "SKIP: unprivileged namespaces unavailable: {reason}"
+        );
+        return;
+    }
+    assert!(
+        reason.contains("mount_setattr: Function not implemented"),
+        "{reason}"
+    );
+
+    let resolve = |configured| {
+        let probe = SandboxProbeResult {
+            namespace_error: Some(reason.clone()),
+            proot_ok: true,
+            ..Default::default()
+        };
+        resolve_sandbox(configured, LandlockPolicy::Auto, probe)
+    };
+    let error = resolve(ConfiguredSandboxMode::Namespace).unwrap_err();
+    assert!(error.starts_with(&reason), "{error}");
+    let sandbox = resolve(ConfiguredSandboxMode::Auto).unwrap();
+    assert_eq!(sandbox.effective, BashSandboxMode::Proot);
+    assert_eq!(sandbox.fallback_reason, Some(reason));
+}
+
 #[tokio::test]
 async fn namespace_probe_and_real_commands() {
     let fixture = tempfile::tempdir().unwrap();
@@ -204,8 +278,13 @@ async fn namespace_probe_and_real_commands() {
     );
     if let Some(reason) = probe.namespace_error.as_deref()
         && reason.starts_with("NamespaceEnter: unshare:")
+        && std::env::var_os("AGENT_RUNTIME_TEST_REQUIRE_NAMESPACE").is_none()
     {
-        eprintln!("SKIP: unprivileged namespaces unavailable: {reason}");
+        // Unlike eprintln!, this is visible without --nocapture.
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIP: unprivileged namespaces unavailable: {reason}"
+        );
         return;
     }
     assert!(probe.namespace_ok, "{:?}", probe.namespace_error);
@@ -338,9 +417,31 @@ async fn namespace_probe_and_real_commands() {
     assert_eq!(
         failed.wait_for_startup().await.unwrap(),
         ExecStartupOutcome::HelperFailed(ExecStatusRecord {
-            stage: ExecInitStage::MountRoot
+            stage: ExecInitStage::MountRoot,
+            errno: libc::ENOTDIR as u8,
         })
     );
     assert_eq!(failed.child.wait().await.unwrap().code(), Some(78));
     assert_eq!(fs::read(root.join("other/secret")).unwrap(), b"secret");
+}
+
+#[tokio::test]
+async fn failed_probe_is_not_reported_as_missing_namespaces() {
+    let fixture = tempfile::tempdir().unwrap();
+    let missing = fixture.path().join("missing");
+    for (root, helper, expected) in [
+        (missing.as_path(), Path::new(HELPER), "missing"),
+        (
+            fixture.path(),
+            Path::new("/missing-helper"),
+            "/missing-helper",
+        ),
+        (fixture.path(), Path::new("/bin/false"), "exit status"),
+    ] {
+        let probe = probe_sandbox(root, helper, LandlockPolicy::Auto).await;
+        assert!(!probe.namespace_ok);
+        assert!(probe.namespace_error.is_none());
+        let error = probe.probe_error.unwrap();
+        assert!(error.contains(expected), "{error}");
+    }
 }

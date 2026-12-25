@@ -1,7 +1,5 @@
 #[cfg(target_os = "linux")]
 mod body;
-#[cfg(all(feature = "c7-test-support", target_os = "linux"))]
-pub mod c7_test_support;
 mod client;
 mod expression;
 mod parser;
@@ -15,11 +13,6 @@ use std::{fmt, path::PathBuf, time::Duration};
 pub use client::run_fetch;
 
 pub const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
-pub const EXIT_USAGE: i32 = FetchExit::Usage as i32;
-pub const EXIT_AUTH: i32 = FetchExit::Unavailable as i32;
-pub const EXIT_NETWORK_PROTOCOL: i32 = FetchExit::Unavailable as i32;
-pub const EXIT_STATUS: i32 = FetchExit::HttpStatus as i32;
-pub const EXIT_OUTPUT_IO: i32 = FetchExit::Internal as i32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]

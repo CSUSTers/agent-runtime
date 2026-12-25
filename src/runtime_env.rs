@@ -1,3 +1,4 @@
+use crate::error::{ErrorCode, RuntimeError};
 use crate::skills::{FrozenSkillSnapshot, is_canonical_skill_name};
 use serde::{Deserialize, Deserializer, de};
 use std::{
@@ -11,15 +12,21 @@ const MAX_ENV_ITEMS: usize = 64;
 const MAX_SKILL_LAYERS: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct EnvError(pub(crate) &'static str);
+pub(crate) struct EnvError(pub(crate) ErrorCode);
 
 impl fmt::Display for EnvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(self.0.as_str())
     }
 }
 
 impl std::error::Error for EnvError {}
+
+impl From<EnvError> for RuntimeError {
+    fn from(error: EnvError) -> Self {
+        Self::new(error.0, error.to_string())
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct ApplicationEnv(BTreeMap<String, String>);
@@ -131,7 +138,7 @@ pub(crate) fn validate_application_pair(name: &str, value: &str) -> Result<(), E
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
     {
-        return Err(EnvError("runtime_env_name"));
+        return Err(EnvError(ErrorCode::RuntimeEnvName));
     }
     let upper = name.to_ascii_uppercase();
     let reserved = [
@@ -183,17 +190,17 @@ pub(crate) fn validate_application_pair(name: &str, value: &str) -> Result<(), E
         "WGET_",
     ];
     if reserved.contains(&upper.as_str()) || prefixes.iter().any(|p| upper.starts_with(p)) {
-        return Err(EnvError("runtime_env_reserved"));
+        return Err(EnvError(ErrorCode::RuntimeEnvReserved));
     }
     if value.len() > 2048 || value.contains('\0') {
-        return Err(EnvError("runtime_env_value"));
+        return Err(EnvError(ErrorCode::RuntimeEnvValue));
     }
     Ok(())
 }
 
 fn validate_pairs(pairs: &[(&String, &String)]) -> Result<(), EnvError> {
     if pairs.len() > MAX_ENV_ITEMS {
-        return Err(EnvError("runtime_env_limit"));
+        return Err(EnvError(ErrorCode::RuntimeEnvLimit));
     }
     for (name, value) in pairs {
         validate_application_pair(name, value)?;
@@ -203,11 +210,11 @@ fn validate_pairs(pairs: &[(&String, &String)]) -> Result<(), EnvError> {
 
 fn check_json_budget<T: serde::Serialize + ?Sized>(pairs: &T) -> Result<(), EnvError> {
     if serde_json::to_vec(pairs)
-        .map_err(|_| EnvError("runtime_env_limit"))?
+        .map_err(|_| EnvError(ErrorCode::RuntimeEnvLimit))?
         .len()
         > MAX_ENV_BYTES
     {
-        return Err(EnvError("runtime_env_limit"));
+        return Err(EnvError(ErrorCode::RuntimeEnvLimit));
     }
     Ok(())
 }
@@ -217,17 +224,17 @@ pub(crate) fn validate_final_environment(env: &[(String, String)]) -> Result<(),
     let mut app_count = 0;
     for (name, value) in env {
         if !seen.insert(name) {
-            return Err(EnvError("runtime_env_duplicate"));
+            return Err(EnvError(ErrorCode::RuntimeEnvDuplicate));
         }
         match name.as_str() {
             "PATH" | "HOME" => {
                 if value.contains('\0') {
-                    return Err(EnvError("runtime_env_value"));
+                    return Err(EnvError(ErrorCode::RuntimeEnvValue));
                 }
             }
             "AGENT_FETCH_CONTROL_FD" => {
                 if value != "4" {
-                    return Err(EnvError("runtime_env_reserved"));
+                    return Err(EnvError(ErrorCode::RuntimeEnvReserved));
                 }
             }
             _ => {
@@ -237,7 +244,7 @@ pub(crate) fn validate_final_environment(env: &[(String, String)]) -> Result<(),
         }
     }
     if app_count > MAX_ENV_ITEMS {
-        return Err(EnvError("runtime_env_limit"));
+        return Err(EnvError(ErrorCode::RuntimeEnvLimit));
     }
     check_json_budget(env)
 }
@@ -252,10 +259,10 @@ pub(crate) fn resolve_environment(
     if version.is_some_and(|v| v != BASH_ENV_VERSION)
         || ((!env.0.is_empty() || !layers.is_empty()) && version != Some(BASH_ENV_VERSION))
     {
-        return Err(EnvError("runtime_env_version"));
+        return Err(EnvError(ErrorCode::RuntimeEnvVersion));
     }
     if layers.len() > MAX_SKILL_LAYERS {
-        return Err(EnvError("runtime_env_limit"));
+        return Err(EnvError(ErrorCode::RuntimeEnvLimit));
     }
     let mut names = BTreeSet::new();
     let mut pairs = Vec::new();
@@ -266,14 +273,14 @@ pub(crate) fn resolve_environment(
                 name,
                 skills
                     .skill_environment(name, skill_sha256)
-                    .ok_or(EnvError("runtime_env_skill"))?,
+                    .ok_or(EnvError(ErrorCode::RuntimeEnvSkill))?,
             ),
         };
         if !is_canonical_skill_name(name) {
-            return Err(EnvError("runtime_env_skill"));
+            return Err(EnvError(ErrorCode::RuntimeEnvSkill));
         }
         if !names.insert(name) {
-            return Err(EnvError("runtime_env_duplicate"));
+            return Err(EnvError(ErrorCode::RuntimeEnvDuplicate));
         }
         pairs.extend(values.0.iter());
         validate_pairs(&pairs)?;
@@ -291,39 +298,41 @@ pub(crate) fn resolve_environment(
 
 pub(crate) fn parse_dotenv(bytes: &[u8]) -> Result<ApplicationEnv, EnvError> {
     if bytes.len() > MAX_ENV_BYTES {
-        return Err(EnvError("runtime_env_limit"));
+        return Err(EnvError(ErrorCode::RuntimeEnvLimit));
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| EnvError("runtime_env_syntax"))?;
+    let text = std::str::from_utf8(bytes).map_err(|_| EnvError(ErrorCode::RuntimeEnvRequest))?;
     if text.contains('\0') {
-        return Err(EnvError("runtime_env_syntax"));
+        return Err(EnvError(ErrorCode::RuntimeEnvRequest));
     }
     let mut values = BTreeMap::new();
     for raw in text.split('\n') {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         if line.contains('\r') {
-            return Err(EnvError("runtime_env_syntax"));
+            return Err(EnvError(ErrorCode::RuntimeEnvRequest));
         }
         let line = line.trim_matches([' ', '\t']);
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (name, value) = line.split_once('=').ok_or(EnvError("runtime_env_syntax"))?;
+        let (name, value) = line
+            .split_once('=')
+            .ok_or(EnvError(ErrorCode::RuntimeEnvRequest))?;
         let name = name.trim_matches([' ', '\t']);
         let value = value.trim_matches([' ', '\t']);
         let value = if value.starts_with(['\'', '"']) {
             if value.len() < 2 || !value.ends_with(value.as_bytes()[0] as char) {
-                return Err(EnvError("runtime_env_syntax"));
+                return Err(EnvError(ErrorCode::RuntimeEnvRequest));
             }
             &value[1..value.len() - 1]
         } else {
             if value.ends_with(['\'', '"']) {
-                return Err(EnvError("runtime_env_syntax"));
+                return Err(EnvError(ErrorCode::RuntimeEnvRequest));
             }
             value
         };
         validate_application_pair(name, value)?;
         if values.insert(name.to_string(), value.to_string()).is_some() {
-            return Err(EnvError("runtime_env_duplicate"));
+            return Err(EnvError(ErrorCode::RuntimeEnvDuplicate));
         }
     }
     validate_pairs(&values.iter().collect::<Vec<_>>())?;

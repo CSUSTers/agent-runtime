@@ -6,7 +6,7 @@ impl CommandHandle {
         let result = self
             .result
             .take()
-            .ok_or_else(|| SupervisorError::Command("command was already awaited".to_string()))?;
+            .expect("the result is taken only by methods that consume the handle");
         result.await.map_err(|error| {
             SupervisorError::Command(format!("command supervisor failed: {error}"))
         })?
@@ -26,7 +26,7 @@ impl CommandHandle {
         let mut result = self
             .result
             .take()
-            .ok_or_else(|| SupervisorError::Command("command was already awaited".to_string()))?;
+            .expect("the result is taken only by methods that consume the handle");
         let completed = loop {
             if *caller_drop.borrow() {
                 break None;

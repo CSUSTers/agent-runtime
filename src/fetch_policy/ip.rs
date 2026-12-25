@@ -77,26 +77,14 @@ fn is_restricted_v6_enclosing(address: Ipv6Addr) -> bool {
         .any(|(network, prefix)| in_v6_prefix(value, network, prefix))
 }
 
+/// The IPv4 addresses that a public IPv6 address leads to.
 fn embedded_v4(address: Ipv6Addr) -> Vec<Ipv4Addr> {
     let value = u128::from(address);
     let octets = address.octets();
-    if in_v6_prefix(value, 0, 96) {
-        return vec![Ipv4Addr::new(
-            octets[12], octets[13], octets[14], octets[15],
-        )];
-    }
-    if in_v6_prefix(value, parse_v6("::ffff:0:0"), 96) {
-        return vec![Ipv4Addr::new(
-            octets[12], octets[13], octets[14], octets[15],
-        )];
-    }
     if in_v6_prefix(value, parse_v6("64:ff9b::"), 96) {
         return vec![Ipv4Addr::new(
             octets[12], octets[13], octets[14], octets[15],
         )];
-    }
-    if in_v6_prefix(value, parse_v6("64:ff9b:1::"), 48) {
-        return vec![Ipv4Addr::new(octets[6], octets[7], octets[9], octets[10])];
     }
     if in_v6_prefix(value, parse_v6("2002::"), 16) {
         return vec![Ipv4Addr::new(octets[2], octets[3], octets[4], octets[5])];

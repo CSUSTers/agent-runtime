@@ -1,4 +1,4 @@
-use super::{PolicyCode, PolicyConfig, PolicyError, policy_error};
+use super::{PolicyCode, PolicyConfig, PolicyError, budget::header_wire_bytes, policy_error};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use std::collections::HashSet;
 
@@ -34,7 +34,7 @@ impl ReviewedHeaders {
         for name in &self.sensitive {
             self.headers.remove(name);
         }
-        self.wire_bytes = map_wire_bytes(&self.headers)?;
+        self.wire_bytes = map_wire_bytes(&self.headers);
         Ok(self)
     }
 }
@@ -73,7 +73,7 @@ impl HeaderPolicy {
                 HeaderValue::from_static(DEFAULT_USER_AGENT),
             );
         }
-        let wire_bytes = map_wire_bytes(&headers)?;
+        let wire_bytes = map_wire_bytes(&headers);
         if wire_bytes > self.config.request_header_bytes {
             return Err(policy_error(
                 PolicyCode::BudgetExceeded,
@@ -150,30 +150,9 @@ fn is_forbidden(name: &HeaderName) -> bool {
     ) || name.starts_with("x-forwarded-")
 }
 
-fn checked_wire_add(
-    current: u64,
-    name: &HeaderName,
-    value: &HeaderValue,
-) -> Result<u64, PolicyError> {
-    let name_bytes = u64::try_from(name.as_str().len()).map_err(|_| overflow())?;
-    let value_bytes = u64::try_from(value.as_bytes().len()).map_err(|_| overflow())?;
-    current
-        .checked_add(name_bytes)
-        .and_then(|total| total.checked_add(2))
-        .and_then(|total| total.checked_add(value_bytes))
-        .and_then(|total| total.checked_add(2))
-        .ok_or_else(overflow)
-}
-
-fn map_wire_bytes(headers: &HeaderMap) -> Result<u64, PolicyError> {
-    headers.iter().try_fold(0_u64, |total, (name, value)| {
-        checked_wire_add(total, name, value)
-    })
-}
-
-fn overflow() -> PolicyError {
-    policy_error(
-        PolicyCode::ArithmeticOverflow,
-        "header byte accounting overflowed",
-    )
+fn map_wire_bytes(headers: &HeaderMap) -> u64 {
+    headers
+        .iter()
+        .map(|(name, value)| header_wire_bytes(name.as_str().as_bytes(), value.as_bytes()))
+        .sum()
 }

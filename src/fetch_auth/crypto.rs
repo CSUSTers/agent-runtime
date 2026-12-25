@@ -5,7 +5,7 @@ use zeroize::Zeroize;
 
 const HMAC_BLOCK_BYTES: usize = 64;
 const HMAC_SHA256_BYTES: usize = 32;
-const MIN_SIGNING_KEY_BYTES: usize = 32;
+pub(crate) const MIN_SIGNING_KEY_BYTES: usize = 32;
 
 #[derive(Clone)]
 pub(super) struct SigningKey {

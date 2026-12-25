@@ -29,19 +29,12 @@ async fn c7_guardian_timeout_retains_entry_handles_and_joinset() {
         .as_ref()
         .expect("guardian handle")
         .id();
-    let (slow_tx, slow_rx) = oneshot::channel();
 
-    let error = tokio::time::timeout(
-        Duration::from_secs(3),
-        lease.revoke_and_wait_with_slow_observer(|| {
-            let _ = slow_tx.send(());
-        }),
-    )
-    .await
-    .expect("drain must return within its strict bound")
-    .unwrap_err();
+    let error = tokio::time::timeout(Duration::from_secs(3), lease.revoke_and_wait())
+        .await
+        .expect("drain must return within its strict bound")
+        .unwrap_err();
 
-    slow_rx.await.unwrap();
     assert!(matches!(error, BindingDrainError::DrainPending));
     assert_eq!(lease.phase().unwrap(), Some(CommandBindingPhase::Revoked));
     assert_eq!(proxy.active_binding_count().unwrap(), 1);
@@ -85,7 +78,7 @@ async fn c7_control_reader_panic_still_drains_guardian() {
 }
 
 #[tokio::test]
-async fn c7_guardian_receipt_mismatch_blocks_cgroup_cleanup() {
+async fn c7_guardian_receipt_mismatch_is_an_error() {
     let control = tokio::spawn(async { Ok(ControlReport) });
     let guardian = tokio::spawn(async {
         Ok(GuardianReport {
@@ -145,7 +138,6 @@ fn test_proxy_lease(
             phase: Arc::new(Mutex::new(CommandBindingPhase::Active)),
             namespace_key: crate::identity::namespace_storage_key("test-namespace"),
             workspace_budget,
-            health: crate::exec::BashHealth::ready(),
             issued: None,
             broker_socket: Some(PathBuf::from("unused")),
             #[cfg(target_os = "linux")]

@@ -32,7 +32,7 @@ where
     A: AuditSink + 'static,
     Reader: AsyncRead + Unpin,
 {
-    let (sender, body) = body_channel(Arc::clone(&state.metrics.body_queue));
+    let (sender, body) = body_channel();
     let attempt_state = Arc::clone(&state);
     let attempt_request = request.request.clone();
     let mut attempt = Some(tokio::spawn(async move {
@@ -112,7 +112,7 @@ where
                 if !sender_closed {
                     match timeout_remaining(deadline, sender.send(chunk)).await {
                         Ok(Ok(())) => {}
-                        Ok(Err(())) => {
+                        Ok(Err(_)) => {
                             sender_closed = true;
                             if let Some(Err(failure)) = &attempt_result {
                                 abort_attempt(&mut attempt);

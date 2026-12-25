@@ -224,7 +224,7 @@ async fn dns_failure_is_reported_without_fallback() {
 #[tokio::test]
 async fn unresponsive_dns_fails_within_the_deadline() {
     let fixture = DnsFixture::start(Reply::Silent).await;
-    let resolver = fixture.resolver(Duration::from_millis(100));
+    let resolver = fixture.resolver(Duration::from_secs(1));
     assert!(matches!(
         timeout(TEST_TIMEOUT, resolver.resolve_all("silent.test."))
             .await

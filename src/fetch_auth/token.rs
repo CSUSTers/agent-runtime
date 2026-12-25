@@ -9,10 +9,11 @@ use super::{
     },
 };
 use crate::fetch_protocol::SecretString;
-use std::{fmt, time::SystemTime};
+use std::time::SystemTime;
 
 const HEADER: &[u8] = br#"{"alg":"HS256","typ":"JWT"}"#;
 
+#[derive(Debug)]
 pub struct TokenIssuer {
     signing_key: SigningKey,
 }
@@ -24,23 +25,17 @@ impl TokenIssuer {
         })
     }
 
-    pub fn issue(&self, claims: &FetchClaims) -> Result<SecretString, AuthError> {
+    pub fn issue(&self, claims: &FetchClaims) -> SecretString {
         let header = base64url_encode(HEADER);
-        let claims = serde_json::to_vec(claims)
-            .map_err(|_| AuthError::new(AuthErrorKind::MalformedToken))?;
+        let claims = serde_json::to_vec(claims).expect("claims are plain data");
         let claims = base64url_encode(&claims);
         let signing_input = format!("{header}.{claims}");
         let signature = base64url_encode(&self.signing_key.sign(signing_input.as_bytes()));
-        Ok(SecretString::new(format!("{signing_input}.{signature}")))
+        SecretString::new(format!("{signing_input}.{signature}"))
     }
 }
 
-impl fmt::Debug for TokenIssuer {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("TokenIssuer([REDACTED])")
-    }
-}
-
+#[derive(Debug)]
 pub struct TokenVerifier {
     signing_key: SigningKey,
     caps: BrokerAuthCaps,
@@ -77,19 +72,6 @@ impl TokenVerifier {
             .map_err(|_| AuthError::new(AuthErrorKind::MalformedToken))?;
 
         self.validate_claims(claims, now)
-    }
-
-    pub fn verify_for(
-        &self,
-        token: &SecretString,
-        now: SystemTime,
-        expected_identity: &CommandIdentity,
-    ) -> Result<VerifiedClaims, AuthError> {
-        let verified = self.verify(token, now)?;
-        if &verified.identity != expected_identity {
-            return Err(AuthError::new(AuthErrorKind::IdentityMismatch));
-        }
-        Ok(verified)
     }
 
     fn validate_claims(
@@ -129,16 +111,6 @@ impl TokenVerifier {
             },
             claims,
         })
-    }
-}
-
-impl fmt::Debug for TokenVerifier {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("TokenVerifier")
-            .field("signing_key", &"[REDACTED]")
-            .field("caps", &self.caps)
-            .finish()
     }
 }
 

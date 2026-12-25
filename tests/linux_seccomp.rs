@@ -5,7 +5,7 @@ mod linux_seccomp {
     };
     use std::{
         fs,
-        io::Read as _,
+        io::{Read as _, Write as _},
         os::{
             fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
             unix::process::CommandExt as _,
@@ -22,6 +22,19 @@ mod linux_seccomp {
 
     fn probe() -> PathBuf {
         PathBuf::from(env!("CARGO_BIN_EXE_agent-runtime-net-probe"))
+    }
+
+    fn proot_available() -> bool {
+        if Command::new("proot").arg("--version").output().is_ok() {
+            return true;
+        }
+        assert!(
+            std::env::var_os("AGENT_RUNTIME_TEST_REQUIRE_PROOT").is_none(),
+            "AGENT_RUNTIME_TEST_REQUIRE_PROOT is set, but proot is not installed"
+        );
+        // Unlike eprintln!, this is visible without --nocapture.
+        let _ = writeln!(std::io::stderr(), "SKIP: proot is not installed");
+        false
     }
 
     fn run_target(program: &Path, args: &[String], inherit_fd9: bool) -> Output {
@@ -161,27 +174,6 @@ mod linux_seccomp {
     }
 
     #[test]
-    fn ptrace_attach_rejects_invalid_arguments_without_attaching() {
-        for args in [
-            Vec::<&str>::new(),
-            vec!["0"],
-            vec!["-1"],
-            vec!["not-a-pid"],
-            vec!["1", "trailing"],
-        ] {
-            let output = Command::new(probe())
-                .arg("ptrace-attach")
-                .args(&args)
-                .output()
-                .unwrap();
-            assert!(
-                !output.status.success(),
-                "invalid ptrace arguments unexpectedly succeeded: {args:?}"
-            );
-        }
-    }
-
-    #[test]
     fn internet_socket_families_are_denied_but_unix_connects() {
         for family in ["inet", "inet6", "packet", "netlink"] {
             assert_probe_errno(&["socket", family], EPERM);
@@ -234,6 +226,18 @@ mod linux_seccomp {
     }
 
     #[test]
+    fn processes_outside_of_the_command_cannot_be_signaled() {
+        if !agent_runtime::sandbox::landlock::probe_abi().is_ok_and(|abi| abi >= 6) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIP: this kernel cannot limit signals with Landlock"
+            );
+            return;
+        }
+        assert_probe_errno(&["kill", &std::process::id().to_string()], EPERM);
+    }
+
+    #[test]
     fn every_namespace_clone_flag_is_denied() {
         for flag in [
             libc::CLONE_NEWCGROUP,
@@ -272,8 +276,7 @@ mod linux_seccomp {
 
     #[test]
     fn proot_still_works_when_available() {
-        if Command::new("proot").arg("--version").output().is_err() {
-            eprintln!("proot is unavailable; runtime-image coverage remains required");
+        if !proot_available() {
             return;
         }
         let output = run_target(

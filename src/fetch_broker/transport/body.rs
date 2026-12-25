@@ -6,71 +6,18 @@ use std::{
     fmt,
     net::IpAddr,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
     task::{Context, Poll},
 };
 use tokio::sync::mpsc;
 
-pub(crate) const UPLOAD_QUEUE_CAPACITY: usize = 4;
+const UPLOAD_QUEUE_CAPACITY: usize = 4;
 pub type ResponseStream = Pin<Box<dyn Stream<Item = Result<Bytes, ConnectError>> + Send>>;
 
-#[derive(Default)]
-pub(crate) struct BodyQueueMetrics {
-    queued_frames: AtomicU64,
-    max_queued_frames: AtomicU64,
-}
-
-impl BodyQueueMetrics {
-    pub(crate) fn queued_frames(&self) -> u64 {
-        self.queued_frames.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn max_queued_frames(&self) -> u64 {
-        self.max_queued_frames.load(Ordering::Relaxed)
-    }
-
-    fn queued(&self) {
-        let queued = self.queued_frames.fetch_add(1, Ordering::Relaxed) + 1;
-        self.max_queued_frames.fetch_max(queued, Ordering::Relaxed);
-    }
-
-    fn dequeued(&self) {
-        let _ = self
-            .queued_frames
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
-                Some(queued.saturating_sub(1))
-            });
-    }
-}
-
-pub(crate) struct BodySender {
-    sender: mpsc::Sender<Bytes>,
-    metrics: Arc<BodyQueueMetrics>,
-}
-
-impl BodySender {
-    pub(crate) async fn send(&self, chunk: Bytes) -> Result<(), ()> {
-        let permit = self.sender.reserve().await.map_err(|_| ())?;
-        self.metrics.queued();
-        permit.send(chunk);
-        Ok(())
-    }
-}
-
-pub struct BodyStream {
-    receiver: mpsc::Receiver<Bytes>,
-    metrics: Arc<BodyQueueMetrics>,
-}
+pub struct BodyStream(mpsc::Receiver<Bytes>);
 
 impl BodyStream {
     pub fn empty() -> Self {
-        let metrics = Arc::new(BodyQueueMetrics::default());
-        let (sender, receiver) = mpsc::channel(1);
-        drop(sender);
-        Self { receiver, metrics }
+        body_channel().1
     }
 }
 
@@ -78,37 +25,13 @@ impl Stream for BodyStream {
     type Item = Result<Bytes, ConnectError>;
 
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.receiver.poll_recv(context) {
-            Poll::Ready(Some(chunk)) => {
-                self.metrics.dequeued();
-                Poll::Ready(Some(Ok(chunk)))
-            }
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
+        self.0.poll_recv(context).map(|chunk| chunk.map(Ok))
     }
 }
 
-impl Drop for BodyStream {
-    fn drop(&mut self) {
-        let pending = self.receiver.len() as u64;
-        let _ = self.metrics.queued_frames.fetch_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |queued| Some(queued.saturating_sub(pending)),
-        );
-    }
-}
-
-pub(crate) fn body_channel(metrics: Arc<BodyQueueMetrics>) -> (BodySender, BodyStream) {
+pub(crate) fn body_channel() -> (mpsc::Sender<Bytes>, BodyStream) {
     let (sender, receiver) = mpsc::channel(UPLOAD_QUEUE_CAPACITY);
-    (
-        BodySender {
-            sender,
-            metrics: Arc::clone(&metrics),
-        },
-        BodyStream { receiver, metrics },
-    )
+    (sender, BodyStream(receiver))
 }
 
 #[derive(Clone, Debug)]

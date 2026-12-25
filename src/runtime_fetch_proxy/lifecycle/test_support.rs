@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    exec::BashHealth,
     runtime_fetch_proxy::registry::{BindingContext, ControlReport, GuardianReport},
     workspace_budget::WorkspaceBudget,
 };
@@ -10,7 +9,6 @@ use tokio_util::sync::CancellationToken;
 
 impl RuntimeFetchProxy {
     pub(crate) fn with_test_binding_for_tests<C, G>(
-        health: BashHealth,
         control: C,
         guardian: G,
     ) -> (Self, CommandLifecycleLease)
@@ -44,7 +42,6 @@ impl RuntimeFetchProxy {
                 phase: Arc::new(Mutex::new(CommandBindingPhase::Active)),
                 namespace_key: crate::identity::namespace_storage_key("test-namespace"),
                 workspace_budget,
-                health,
                 issued: None,
                 broker_socket: Some(PathBuf::from("unused")),
                 #[cfg(target_os = "linux")]

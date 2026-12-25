@@ -44,48 +44,24 @@ pub(super) async fn session_guardian(
                 let SessionJob {
                     packet,
                     permit,
-                    #[cfg(any(test, feature = "c7-test-support"))]
+                    #[cfg(test)]
                     fault,
                 } = job;
                 let session_context = Arc::clone(&context);
                 let session_cancel = cancel.child_token();
                 let task = sessions.spawn(async move {
-                    #[cfg(any(test, feature = "c7-test-support"))]
+                    #[cfg(test)]
                     match fault {
-                        #[cfg(test)]
                         Some(super::control::SessionFault::Panic) => {
                             panic!("injected session panic")
                         }
-                        #[cfg(test)]
                         Some(super::control::SessionFault::Uncategorized) => {
                             return Err(RuntimeFetchProxyError::new(
                                 "injected uncategorized session failure",
                             ));
                         }
-                        #[cfg(test)]
                         Some(super::control::SessionFault::Pending) => {
                             std::future::pending::<()>().await;
-                        }
-                        #[cfg(feature = "c7-test-support")]
-                        Some(super::control::SessionFault::PendingWithSignal(started)) => {
-                            started.notify_one();
-                            std::future::pending::<()>().await;
-                        }
-                        #[cfg(feature = "c7-test-support")]
-                        Some(super::control::SessionFault::Blocking(blocking)) => {
-                            blocking.wait()?;
-                        }
-                        #[cfg(feature = "c7-test-support")]
-                        Some(super::control::SessionFault::PanicWithSignal(started)) => {
-                            started.notify_one();
-                            panic!("c7 session panic");
-                        }
-                        #[cfg(feature = "c7-test-support")]
-                        Some(super::control::SessionFault::UncategorizedWithSignal(started)) => {
-                            started.notify_one();
-                            return Err(RuntimeFetchProxyError::new(
-                                "c7 uncategorized session failure",
-                            ));
                         }
                         None => {}
                     }

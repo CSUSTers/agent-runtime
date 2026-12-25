@@ -74,20 +74,6 @@ pub struct VerifiedClaims {
     pub identity: CommandIdentity,
 }
 
-impl VerifiedClaims {
-    pub fn claims(&self) -> &FetchClaims {
-        &self.claims
-    }
-
-    pub fn effective_limits(&self) -> &EffectiveLimits {
-        &self.effective_limits
-    }
-
-    pub fn identity(&self) -> &CommandIdentity {
-        &self.identity
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthErrorKind {
     InvalidSigningKey,
@@ -98,7 +84,6 @@ pub enum AuthErrorKind {
     IssuedInFuture,
     ProtocolVersionMismatch,
     PolicyVersionMismatch,
-    IdentityMismatch,
     ClaimsExceedBrokerCaps,
 }
 
@@ -128,7 +113,6 @@ impl fmt::Display for AuthError {
             AuthErrorKind::IssuedInFuture => "fetch token was issued too far in the future",
             AuthErrorKind::ProtocolVersionMismatch => "fetch token protocol version does not match",
             AuthErrorKind::PolicyVersionMismatch => "fetch token policy version does not match",
-            AuthErrorKind::IdentityMismatch => "fetch token command identity does not match",
             AuthErrorKind::ClaimsExceedBrokerCaps => "fetch token claims exceed broker caps",
         })
     }

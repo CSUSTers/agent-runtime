@@ -1,156 +1,102 @@
 use super::*;
-use crate::{
-    config::LandlockPolicy,
-    sandbox::{SeccompProfile, landlock, namespace},
-};
-use std::os::unix::process::CommandExt;
+use crate::sandbox::{SeccompProfile, landlock, namespace};
+use anyhow::Context as _;
+use std::{convert::Infallible, os::unix::process::CommandExt};
 
-#[cfg(test)]
-pub(super) mod test_support;
-
-trait ExecInitOps {
-    fn status_cloexec(&mut self) -> Result<(), ()>;
-    fn config_read(&mut self) -> Result<Vec<u8>, ()>;
-    fn config_decode(&mut self, payload: &[u8]) -> Result<ExecSpec, ()>;
-    fn config_close(&mut self) -> Result<(), ()>;
-    fn cgroup_join(&mut self, spec: &ExecSpec) -> Result<(), ()>;
-    fn capture_hard_nofile(&mut self) -> Result<libc::rlim_t, ()>;
-    fn close_inherited_fds(&mut self, hard_nofile: libc::rlim_t) -> Result<(), ()>;
-    fn namespace_enter(&mut self) -> Result<(), ()>;
-    fn mount_root(&mut self, spec: &NamespaceSandboxSpec) -> Result<(), ()>;
-    fn rlimit(&mut self, spec: &ExecSpec) -> Result<(), ()>;
-    fn no_new_privs(&mut self) -> Result<(), ()>;
-    fn landlock(&mut self, policy: LandlockPolicy) -> Result<(), ()>;
-    fn seccomp(&mut self, profile: SeccompProfile) -> Result<(), ()>;
-    fn status_ready(&mut self) -> Result<(), ()>;
-    fn target_exec(&mut self, spec: ExecSpec) -> Result<std::convert::Infallible, ()>;
-}
-
-pub fn exec_from_config_fd(fd: std::os::fd::RawFd) -> anyhow::Result<std::convert::Infallible> {
-    let mut ops = RealExecInitOps { config_fd: fd };
-    match run_exec_init(&mut ops) {
-        Ok(never) => match never {},
-        Err(stage) => report_exec_init_failure(stage),
-    }
-}
-
-fn run_exec_init<O: ExecInitOps>(ops: &mut O) -> Result<std::convert::Infallible, ExecInitStage> {
-    ops.status_cloexec()
-        .map_err(|()| ExecInitStage::StatusCloexec)?;
-    let mut payload = ops.config_read().map_err(|()| ExecInitStage::ConfigRead)?;
-    let spec = match ops.config_decode(&payload) {
-        Ok(spec) => spec,
-        Err(()) => {
-            payload.zeroize();
-            return Err(ExecInitStage::ConfigDecode);
-        }
+/// Reads the config of a command, builds its sandbox and executes it. Returns only after a
+/// failure, which is reported through the status pipe, with the details on stderr.
+pub fn exec_from_config_fd(fd: std::os::fd::RawFd) {
+    let mut stage = ExecInitStage::StatusCloexec;
+    let Err(error) = start_target(fd, &mut stage);
+    // First, because the runtime kills this process when it reads the status. Only the runtime
+    // reads this output, and it writes it to its log.
+    let _ = writeln!(io::stderr(), "agent-runtime-exec: {stage:?}: {error:#}");
+    let record = ExecStatusRecord {
+        stage,
+        errno: errno(&error),
     };
+    let _ = status::write_exec_status(EXEC_STATUS_FD, record.encode());
+}
+
+fn start_target(
+    config_fd: std::os::fd::RawFd,
+    stage: &mut ExecInitStage,
+) -> anyhow::Result<Infallible> {
+    // An executed target closes the status pipe, which tells the runtime that it has started.
+    set_descriptor_cloexec(EXEC_STATUS_FD)?;
+
+    *stage = ExecInitStage::ConfigRead;
+    let mut payload = read_bounded_exec_spec(config_fd, MAX_EXEC_SPEC_BYTES)?;
+    *stage = ExecInitStage::ConfigDecode;
+    // The message of serde can quote values of the environment.
+    let spec = serde_json::from_slice::<ExecSpec>(&payload)
+        .map_err(|error| anyhow::anyhow!("invalid config at column {}", error.column()));
     payload.zeroize();
-    ops.config_close()
-        .map_err(|()| ExecInitStage::ConfigClose)?;
-    ops.cgroup_join(&spec)
-        .map_err(|()| ExecInitStage::CgroupJoin)?;
-    let hard_nofile = ops
-        .capture_hard_nofile()
-        .map_err(|()| ExecInitStage::CloseInheritedFds)?;
-    ops.close_inherited_fds(hard_nofile)
-        .map_err(|()| ExecInitStage::CloseInheritedFds)?;
-    if let ExecSandboxSpec::Namespace(ns) = &spec.sandbox {
-        ops.namespace_enter()
-            .map_err(|()| ExecInitStage::NamespaceEnter)?;
-        ops.mount_root(ns).map_err(|()| ExecInitStage::MountRoot)?;
+    let spec = spec?;
+    *stage = ExecInitStage::ConfigClose;
+    if unsafe { libc::close(config_fd) } != 0 {
+        return Err(io::Error::last_os_error().into());
     }
-    ops.rlimit(&spec).map_err(|()| ExecInitStage::Rlimit)?;
-    ops.no_new_privs().map_err(|()| ExecInitStage::NoNewPrivs)?;
+
+    // Before any other process is created, so that the limits apply to all of them.
+    *stage = ExecInitStage::CgroupJoin;
+    join_cgroup(&spec.cgroup_procs)?;
+    // Before the namespaces: their monitor process stays outside and would keep the descriptors.
+    // Before the limits: close_range is complete, whatever the limit for open files is.
+    *stage = ExecInitStage::CloseInheritedFds;
+    sandbox::close_inherited_fds()?;
+    // Before the user namespace. In it, the kernel would count the processes of each command
+    // separately, but the limit is meant for all processes of this user together.
+    *stage = ExecInitStage::Rlimit;
+    apply_rlimits(&spec.rlimits)?;
+    if let ExecSandboxSpec::Namespace(ns) = &spec.sandbox {
+        *stage = ExecInitStage::NamespaceEnter;
+        namespace::enter_namespaces_and_fork(&[EXEC_STATUS_FD, COMMAND_CONTROL_FD])?;
+        // Signals to a process group ignore PID namespaces, and the monitor is in this one. Not
+        // done by the probe, because the runtime kills a hanging probe by its process group.
+        rustix::process::setsid().context("setsid")?;
+        // Most commands do not need it. The probe at startup has reported the reason.
+        let _ = namespace::enable_loopback();
+        *stage = ExecInitStage::MountRoot;
+        namespace::setup_pivot_root(ns)?;
+    }
+    *stage = ExecInitStage::NoNewPrivs;
+    sandbox::set_no_new_privs()?;
     let profile = match &spec.sandbox {
-        ExecSandboxSpec::Proot => SeccompProfile::ProotCompat,
+        ExecSandboxSpec::Proot { landlock } => {
+            *stage = ExecInitStage::Landlock;
+            landlock::scope_signals(*landlock)?;
+            SeccompProfile::ProotCompat
+        }
         ExecSandboxSpec::Namespace(ns) => {
-            ops.landlock(ns.landlock)
-                .map_err(|()| ExecInitStage::Landlock)?;
+            *stage = ExecInitStage::Landlock;
+            landlock::apply_for_namespace(ns.landlock, &ns.readonly_paths)?;
             SeccompProfile::StrictNamespace
         }
     };
-    ops.seccomp(profile).map_err(|()| ExecInitStage::Seccomp)?;
-    ops.status_ready().map_err(|()| ExecInitStage::TargetExec)?;
-    ops.target_exec(spec)
-        .map_err(|()| ExecInitStage::TargetExec)
+    *stage = ExecInitStage::WorkingDirectory;
+    std::env::set_current_dir(&spec.cwd)
+        .with_context(|| format!("enter {}", spec.cwd.display()))?;
+    // Last, because it forbids most of the steps above.
+    *stage = ExecInitStage::Seccomp;
+    sandbox::apply_untrusted_seccomp_with(profile)?;
+    *stage = ExecInitStage::TargetExec;
+    status::write_exec_status(EXEC_STATUS_FD, status::EXEC_STATUS_READY)?;
+    exec_target(spec)
 }
 
-struct RealExecInitOps {
-    config_fd: std::os::fd::RawFd,
-}
-
-impl ExecInitOps for RealExecInitOps {
-    fn status_cloexec(&mut self) -> Result<(), ()> {
-        set_descriptor_cloexec(EXEC_STATUS_FD).map_err(|_| ())
-    }
-
-    fn config_read(&mut self) -> Result<Vec<u8>, ()> {
-        read_bounded_exec_spec(self.config_fd, MAX_EXEC_SPEC_BYTES).map_err(|_| ())
-    }
-
-    fn config_decode(&mut self, payload: &[u8]) -> Result<ExecSpec, ()> {
-        serde_json::from_slice(payload).map_err(|_| ())
-    }
-
-    fn config_close(&mut self) -> Result<(), ()> {
-        if unsafe { libc::close(self.config_fd) } == 0 {
-            Ok(())
-        } else {
-            Err(())
-        }
-    }
-
-    fn cgroup_join(&mut self, spec: &ExecSpec) -> Result<(), ()> {
-        join_cgroup(&spec.cgroup_procs).map_err(|_| ())
-    }
-
-    fn capture_hard_nofile(&mut self) -> Result<libc::rlim_t, ()> {
-        sandbox::capture_hard_nofile().map_err(|_| ())
-    }
-
-    fn close_inherited_fds(&mut self, hard_nofile: libc::rlim_t) -> Result<(), ()> {
-        sandbox::close_inherited_fds_except(hard_nofile, &[COMMAND_CONTROL_FD, EXEC_STATUS_FD])
-            .map_err(|_| ())
-    }
-
-    fn namespace_enter(&mut self) -> Result<(), ()> {
-        namespace::enter_namespaces_and_fork(&[EXEC_STATUS_FD, COMMAND_CONTROL_FD]).map_err(|_| ())
-    }
-
-    fn mount_root(&mut self, spec: &NamespaceSandboxSpec) -> Result<(), ()> {
-        namespace::setup_pivot_root(spec).map_err(|_| ())
-    }
-
-    fn rlimit(&mut self, spec: &ExecSpec) -> Result<(), ()> {
-        apply_rlimits(&spec.rlimits).map_err(|_| ())
-    }
-
-    fn no_new_privs(&mut self) -> Result<(), ()> {
-        sandbox::set_no_new_privs().map_err(|_| ())
-    }
-
-    fn landlock(&mut self, policy: LandlockPolicy) -> Result<(), ()> {
-        landlock::apply_for_namespace(policy)
-            .map(|_| ())
-            .map_err(|_| ())
-    }
-
-    fn seccomp(&mut self, profile: SeccompProfile) -> Result<(), ()> {
-        match profile {
-            SeccompProfile::ProotCompat => sandbox::apply_untrusted_seccomp(),
-            SeccompProfile::StrictNamespace => sandbox::apply_untrusted_seccomp_with(profile),
-        }
-        .map_err(|_| ())
-    }
-
-    fn status_ready(&mut self) -> Result<(), ()> {
-        status::write_exec_status(EXEC_STATUS_FD, status::EXEC_STATUS_READY).map_err(|_| ())
-    }
-
-    fn target_exec(&mut self, spec: ExecSpec) -> Result<std::convert::Infallible, ()> {
-        exec_target(spec).map_err(|_| ())
-    }
+/// The system error behind `error`; 0 if there is none.
+fn errno(error: &anyhow::Error) -> u8 {
+    error
+        .chain()
+        .find_map(|cause| {
+            let io = cause.downcast_ref::<io::Error>();
+            let errno = cause.downcast_ref::<rustix::io::Errno>();
+            io.and_then(io::Error::raw_os_error)
+                .or(errno.map(|errno| errno.raw_os_error()))
+        })
+        .and_then(|errno| u8::try_from(errno).ok())
+        .unwrap_or(0)
 }
 
 fn set_descriptor_cloexec(fd: i32) -> io::Result<()> {
@@ -166,13 +112,6 @@ fn set_descriptor_cloexec(fd: i32) -> io::Result<()> {
         return Err(io::Error::other("status descriptor is not CLOEXEC"));
     }
     Ok(())
-}
-
-fn report_exec_init_failure<T>(stage: ExecInitStage) -> anyhow::Result<T> {
-    let _ = write_exec_status_failure(EXEC_STATUS_FD, stage);
-    Err(anyhow::anyhow!(
-        "exec helper enforcement initialization failed"
-    ))
 }
 
 fn read_bounded_exec_spec(fd: std::os::fd::RawFd, limit: usize) -> anyhow::Result<Vec<u8>> {
@@ -203,17 +142,19 @@ fn join_cgroup(cgroup_procs: &Path) -> anyhow::Result<()> {
     if cgroup_procs.file_name().and_then(|name| name.to_str()) != Some("cgroup.procs") {
         anyhow::bail!("exec config cgroup path must end in cgroup.procs");
     }
-    let mut file = std::fs::OpenOptions::new().write(true).open(cgroup_procs)?;
-    write!(file, "{}", std::process::id())?;
-    Ok(())
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(cgroup_procs)
+        .and_then(|mut file| write!(file, "{}", std::process::id()))
+        .with_context(|| format!("write {}", cgroup_procs.display()))
 }
 
 fn apply_rlimits(limits: &RlimitSpec) -> anyhow::Result<()> {
-    for (resource, value) in [
-        (libc::RLIMIT_NPROC, limits.nproc),
-        (libc::RLIMIT_NOFILE, limits.nofile),
-        (libc::RLIMIT_FSIZE, limits.fsize_bytes),
-        (libc::RLIMIT_CORE, limits.core_bytes),
+    for (name, resource, value) in [
+        ("RLIMIT_NPROC", libc::RLIMIT_NPROC, limits.nproc),
+        ("RLIMIT_NOFILE", libc::RLIMIT_NOFILE, limits.nofile),
+        ("RLIMIT_FSIZE", libc::RLIMIT_FSIZE, limits.fsize_bytes),
+        ("RLIMIT_CORE", libc::RLIMIT_CORE, limits.core_bytes),
     ] {
         let value = libc::rlim_t::try_from(value)?;
         let rlimit = libc::rlimit {
@@ -221,7 +162,8 @@ fn apply_rlimits(limits: &RlimitSpec) -> anyhow::Result<()> {
             rlim_max: value,
         };
         if unsafe { libc::setrlimit(resource, &rlimit) } != 0 {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("set {name} to {value}"));
         }
     }
     Ok(())
@@ -231,8 +173,39 @@ fn exec_target(spec: ExecSpec) -> anyhow::Result<std::convert::Infallible> {
     validate_environment(&spec.env)?;
     let mut command = std::process::Command::new(&spec.program);
     command.args(&spec.args);
-    command.current_dir(&spec.cwd);
     command.env_clear();
     command.envs(spec.env);
-    Err(command.exec().into())
+    Err(command.exec()).with_context(|| format!("execute {}", spec.program.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd as _;
+
+    #[test]
+    fn helper_bounded_reader_accepts_limit_and_rejects_next_byte() {
+        let fixture = tempfile::tempdir().unwrap();
+        let payload = fixture.path().join("exec-payload");
+        std::fs::write(&payload, vec![b'x'; MAX_EXEC_SPEC_BYTES]).unwrap();
+        let input = std::fs::File::open(&payload).unwrap();
+        assert_eq!(
+            read_bounded_exec_spec(input.as_raw_fd(), MAX_EXEC_SPEC_BYTES)
+                .unwrap()
+                .len(),
+            MAX_EXEC_SPEC_BYTES
+        );
+        std::fs::write(&payload, vec![b'x'; MAX_EXEC_SPEC_BYTES + 1]).unwrap();
+        let input = std::fs::File::open(&payload).unwrap();
+        assert!(read_bounded_exec_spec(input.as_raw_fd(), MAX_EXEC_SPEC_BYTES).is_err());
+    }
+
+    #[test]
+    fn errno_is_found_behind_context() {
+        let io = Err::<(), _>(io::Error::from_raw_os_error(libc::EAGAIN)).context("fork");
+        assert_eq!(errno(&io.unwrap_err()), libc::EAGAIN as u8);
+        let rustix = Err::<(), _>(rustix::io::Errno::NOENT).context("open");
+        assert_eq!(errno(&rustix.unwrap_err()), libc::ENOENT as u8);
+        assert_eq!(errno(&anyhow::anyhow!("no system error")), 0);
+    }
 }

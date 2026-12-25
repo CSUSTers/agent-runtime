@@ -1,18 +1,18 @@
 #[cfg(target_os = "linux")]
 use super::status::{EXEC_STATUS_READ_BYTES, decode_payload};
 use super::{ExecStartupChannelError, ExecStartupOutcome};
-#[cfg(any(test, feature = "c7-test-support"))]
+#[cfg(test)]
 use std::pin::Pin;
 use std::time::Duration;
-#[cfg(any(test, feature = "c7-test-support"))]
+#[cfg(test)]
 use tokio::io::AsyncRead;
 
 pub(super) enum ExecStartupStatusReader {
     #[cfg(target_os = "linux")]
     Descriptor(tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>, Duration),
-    #[cfg(any(test, feature = "c7-test-support"))]
+    #[cfg(test)]
     Stream(Pin<Box<dyn AsyncRead + Send>>),
-    #[cfg(all(not(test), not(target_os = "linux"), not(feature = "c7-test-support")))]
+    #[cfg(all(not(test), not(target_os = "linux")))]
     #[allow(dead_code)]
     Unsupported,
 }
@@ -33,12 +33,12 @@ impl ExecStartupStatusReader {
         match self {
             #[cfg(target_os = "linux")]
             Self::Descriptor(_, timeout) => *timeout,
-            #[cfg(any(not(target_os = "linux"), test, feature = "c7-test-support"))]
+            #[cfg(any(not(target_os = "linux"), test))]
             _ => super::EXEC_STARTUP_TIMEOUT,
         }
     }
 
-    #[cfg(any(test, feature = "c7-test-support"))]
+    #[cfg(test)]
     pub(super) fn from_stream(stream: Pin<Box<dyn AsyncRead + Send>>) -> Self {
         Self::Stream(stream)
     }
@@ -56,9 +56,9 @@ impl ExecStartupStatusReader {
         match self {
             #[cfg(target_os = "linux")]
             Self::Descriptor(descriptor, _) => read_descriptor_to_eof(descriptor).await,
-            #[cfg(any(test, feature = "c7-test-support"))]
+            #[cfg(test)]
             Self::Stream(stream) => super::status::read_async_to_eof(stream).await,
-            #[cfg(all(not(test), not(target_os = "linux"), not(feature = "c7-test-support")))]
+            #[cfg(all(not(test), not(target_os = "linux")))]
             Self::Unsupported => Err(ExecStartupChannelError::ReadFailed(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "exec startup status requires Linux",

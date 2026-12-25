@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    exec::BashHealth,
     fetch_protocol::{FETCH_PROTOCOL_VERSION, FetchRequestHead},
     runtime_fetch_proxy::{
         CommandBindingPhase, CommandControlPacket, control::ReceivedControlPacket,
@@ -26,7 +25,6 @@ async fn real_guardian_session_panic_and_error_block_success_receipt() {
             phase: Arc::new(Mutex::new(CommandBindingPhase::Active)),
             namespace_key: crate::identity::namespace_storage_key("guardian-test"),
             workspace_budget: budget,
-            health: BashHealth::ready(),
             issued: None,
             broker_socket: Some(PathBuf::from("unused")),
             session_permits: Arc::clone(&permits),
@@ -77,7 +75,6 @@ async fn real_guardian_holds_two_permits_until_join_receipts_are_consumed() {
         phase: Arc::new(Mutex::new(CommandBindingPhase::Active)),
         namespace_key: crate::identity::namespace_storage_key("guardian-permits"),
         workspace_budget: budget,
-        health: BashHealth::ready(),
         issued: None,
         broker_socket: Some(PathBuf::from("unused")),
         session_permits: Arc::clone(&permits),

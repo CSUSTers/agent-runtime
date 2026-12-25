@@ -4,12 +4,10 @@ use std::{
     fmt, io,
     path::Path,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod binding;
-#[cfg(all(feature = "c7-test-support", target_os = "linux"))]
-pub mod c7_test_support;
 #[cfg(target_os = "linux")]
 mod control;
 #[cfg(target_os = "linux")]
@@ -37,13 +35,12 @@ pub use protocol::{
     CommandControlPacket, LocalRequestState, LocalResponseState, MAX_COMMAND_CONTROL_PACKET_BYTES,
 };
 
-pub const LOCAL_SESSION_CHANNEL_CAPACITY: usize =
-    crate::fetch_protocol::LOCAL_SESSION_CHANNEL_CAPACITY;
 pub const COMMAND_CONTROL_CANCEL_GRACE: Duration = Duration::from_millis(100);
 pub const MAX_COMMAND_CONTROL_PACKETS: usize = 20;
 pub const MAX_ACTIVE_LOCAL_SESSIONS: usize = 2;
 pub const SESSION_JOB_CHANNEL_CAPACITY: usize = 2;
 const OWNER_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+const PROBE_REUSE: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct RuntimeFetchProxyError {
@@ -130,6 +127,7 @@ struct ProxyInner {
     mode: ProxyMode,
     workspace_budget: WorkspaceBudget,
     registry: Mutex<HashMap<String, Arc<registry::BindingEntry>>>,
+    last_probe: tokio::sync::Mutex<Option<(Instant, bool)>>,
 }
 
 impl RuntimeFetchProxy {
@@ -139,6 +137,7 @@ impl RuntimeFetchProxy {
                 mode: ProxyMode::Disabled,
                 workspace_budget,
                 registry: Mutex::new(HashMap::new()),
+                last_probe: tokio::sync::Mutex::new(None),
             }),
         }
     }
@@ -149,6 +148,7 @@ impl RuntimeFetchProxy {
                 mode: ProxyMode::Enabled(security),
                 workspace_budget,
                 registry: Mutex::new(HashMap::new()),
+                last_probe: tokio::sync::Mutex::new(None),
             }),
         }
     }
@@ -177,6 +177,20 @@ impl RuntimeFetchProxy {
             ProxyMode::Disabled => false,
             ProxyMode::Enabled(security) => security.probe().await,
         }
+    }
+
+    /// Like `probe`, but reuses a result of the last few seconds. Concurrent callers wait for the
+    /// same probe, so callers without a token cannot keep the broker busy.
+    pub async fn recently_ready(&self) -> bool {
+        let mut last_probe = self.inner.last_probe.lock().await;
+        if let Some((at, ready)) = *last_probe
+            && at.elapsed() < PROBE_REUSE
+        {
+            return ready;
+        }
+        let ready = self.probe().await;
+        *last_probe = Some((Instant::now(), ready));
+        ready
     }
 
     pub fn policy_version(&self) -> &str {

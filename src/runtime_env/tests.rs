@@ -131,7 +131,7 @@ fn ordered_layers_base_override_and_invalid_shadowed_values() {
     };
     assert_eq!(
         resolve(&env(json!({"A":"ok"})), &[bad]).unwrap_err().0,
-        "runtime_env_reserved"
+        ErrorCode::RuntimeEnvReserved
     );
     assert!(
         resolve(
@@ -164,7 +164,7 @@ fn versions_shapes_and_duplicate_json_keys_fail_closed() {
             resolve_environment(version, &env(json!({"A":"x"})), &[], &skills, vec![])
                 .unwrap_err()
                 .0,
-            "runtime_env_version"
+            ErrorCode::RuntimeEnvVersion
         );
     }
     resolve_environment(None, &ApplicationEnv::default(), &[], &skills, vec![]).unwrap();
@@ -176,7 +176,7 @@ fn versions_shapes_and_duplicate_json_keys_fail_closed() {
         resolve(&ApplicationEnv::default(), &[missing])
             .unwrap_err()
             .0,
-        "runtime_env_skill"
+        ErrorCode::RuntimeEnvSkill
     );
     let path = SkillEnvLayer::BotLocal {
         name: "../outside".into(),
@@ -184,7 +184,7 @@ fn versions_shapes_and_duplicate_json_keys_fail_closed() {
     };
     assert_eq!(
         resolve(&ApplicationEnv::default(), &[path]).unwrap_err().0,
-        "runtime_env_skill"
+        ErrorCode::RuntimeEnvSkill
     );
 }
 
@@ -221,7 +221,7 @@ fn budgets_include_overridden_items_escaping_and_internal_environment() {
     pairs[3].1.push('x');
     assert_eq!(
         validate_final_environment(&pairs).unwrap_err().0,
-        "runtime_env_limit"
+        ErrorCode::RuntimeEnvLimit
     );
     pairs[3].1.pop();
     let app = ApplicationEnv(pairs.into_iter().collect());

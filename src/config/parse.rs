@@ -1,4 +1,5 @@
 use super::{ConfigError, ConfiguredSandboxMode, LandlockPolicy};
+use crate::fetch_auth::MIN_SIGNING_KEY_BYTES;
 use serde::Deserialize;
 use std::{fs, io::Read, path::PathBuf, time::Duration};
 
@@ -46,8 +47,8 @@ pub(super) fn sandbox_config(
         .map(read_runtime_file)
         .transpose()?
         .unwrap_or_default();
-    let mut mode = ConfiguredSandboxMode::Auto;
-    let mut policy = LandlockPolicy::Auto;
+    let mut mode = ConfiguredSandboxMode::default();
+    let mut policy = LandlockPolicy::default();
     for value in file
         .bash_sandbox
         .into_iter()
@@ -147,7 +148,7 @@ pub(crate) fn bounded_number<T>(
     maximum: T,
 ) -> Result<T, ConfigError>
 where
-    T: std::str::FromStr + PartialEq + PartialOrd + From<u8> + Copy,
+    T: std::str::FromStr + PartialEq + PartialOrd + From<u8> + Copy + std::fmt::Display,
 {
     let Some(raw) = get(name) else {
         return Ok(default);
@@ -158,7 +159,7 @@ where
         .map_err(|_| ConfigError::new(format!("{name} must be a positive integer")))?;
     if raw.trim().is_empty() || value == T::from(0) || value > maximum {
         return Err(ConfigError::new(format!(
-            "{name} is outside the approved range"
+            "{name} must be between 1 and {maximum}"
         )));
     }
     Ok(value)
@@ -171,7 +172,7 @@ pub(crate) fn bounded_nonnegative_number<T>(
     maximum: T,
 ) -> Result<T, ConfigError>
 where
-    T: std::str::FromStr + PartialOrd + Copy,
+    T: std::str::FromStr + PartialOrd + Copy + std::fmt::Display,
 {
     let Some(raw) = get(name) else {
         return Ok(default);
@@ -182,7 +183,7 @@ where
         .map_err(|_| ConfigError::new(format!("{name} must be a non-negative integer")))?;
     if trimmed.is_empty() || value > maximum {
         return Err(ConfigError::new(format!(
-            "{name} is outside the approved range"
+            "{name} must be between 0 and {maximum}"
         )));
     }
     Ok(value)
@@ -204,10 +205,10 @@ pub(crate) fn load_signing_key(path: &PathBuf, owner: &str) -> Result<Vec<u8>, C
             "AGENT_FETCH_HMAC_KEY_FILE cannot be read at {owner} startup"
         ))
     })?;
-    if key.is_empty() {
-        return Err(ConfigError::new(
-            "AGENT_FETCH_HMAC_KEY_FILE must not contain an empty key",
-        ));
+    if key.len() < MIN_SIGNING_KEY_BYTES {
+        return Err(ConfigError::new(format!(
+            "AGENT_FETCH_HMAC_KEY_FILE must contain at least {MIN_SIGNING_KEY_BYTES} bytes"
+        )));
     }
     Ok(key)
 }
@@ -271,5 +272,23 @@ pub(super) fn optional_bool(
         Some(_) => Err(ConfigError::new(format!(
             "{name} must be exactly true or false"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_signing_key_error_names_the_minimum_length() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fetch.key");
+        fs::write(&path, [b'k'; 31]).unwrap();
+        assert_eq!(
+            load_signing_key(&path, "runtime").unwrap_err().to_string(),
+            "AGENT_FETCH_HMAC_KEY_FILE must contain at least 32 bytes"
+        );
+        fs::write(&path, [b'k'; 32]).unwrap();
+        assert_eq!(load_signing_key(&path, "runtime").unwrap(), [b'k'; 32]);
     }
 }
