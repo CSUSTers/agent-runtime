@@ -22,12 +22,13 @@ pub const GREP_MAX_DEPTH: usize = 128;
 pub const GREP_MAX_SHOWN_BYTES: usize = 1000;
 const SHOWN_BYTES_BEFORE_MATCH: usize = 200;
 
-/// Why a search did not look at everything. Only the first two let it continue.
+/// Why a search did not look at everything. Only the first three let it continue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchLimit {
     LongLine,
     Depth,
+    Unreadable,
     Entries,
     Bytes,
     Time,
@@ -39,6 +40,7 @@ impl SearchLimit {
         match self {
             Self::LongLine => "only the first 64 KiB of some lines were searched",
             Self::Depth => "directories deeper than 128 levels were skipped",
+            Self::Unreadable => "some files or directories could not be read",
             Self::Entries => "stopped after 10000 files and directories",
             Self::Bytes => "stopped after 32 MiB",
             Self::Time => "stopped after 2 seconds",
@@ -168,11 +170,12 @@ impl ScanBudget {
     pub(crate) fn unreadable(&mut self, path: &Path, error: &io::Error) {
         if matches!(
             error.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::IsADirectory
         ) || is_symlink_loop(error)
         {
             return;
         }
+        self.skipped(SearchLimit::Unreadable);
         self.unreadable += 1;
         self.first_unreadable
             .get_or_insert_with(|| (path.to_path_buf(), error.to_string()));

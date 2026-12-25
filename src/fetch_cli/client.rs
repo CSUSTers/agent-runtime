@@ -26,7 +26,7 @@ use tokio::{
 };
 
 #[cfg(target_os = "linux")]
-const NO_MORE_REQUESTS: &str = "the runtime takes no more requests, this command may have used up its number of fetch requests";
+const NO_MORE_REQUESTS: &str = "the runtime takes no more requests from this command";
 
 #[cfg(target_os = "linux")]
 pub(crate) async fn send_frame(

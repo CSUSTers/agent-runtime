@@ -69,7 +69,8 @@ impl NewOutput {
     /// Leaves everything behind the first `limit` bytes for the next read. Returns whether there is
     /// something.
     pub(crate) fn truncate(&mut self, limit: usize) -> bool {
-        let mut room = limit;
+        // Any character fits. Otherwise the next read would start at the same one again, forever.
+        let mut room = limit.max(4);
         let mut is_cut = false;
         self.chunks.retain_mut(|(stream, bytes)| {
             if bytes.len() <= room {

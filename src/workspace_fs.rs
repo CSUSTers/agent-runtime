@@ -101,7 +101,7 @@ pub(crate) fn is_dotenv_component(name: &OsStr) -> bool {
     name == OsStr::new(".env")
 }
 
-pub(crate) fn reject_skills_dotenv(components: &[OsString]) -> Result<(), RuntimeError> {
+fn reject_skills_dotenv(components: &[OsString]) -> Result<(), RuntimeError> {
     if components.iter().any(|c| is_dotenv_component(c)) {
         return Err(RuntimeError::new(
             ErrorCode::PathNotAllowed,
@@ -877,12 +877,16 @@ fn grep_target(
             skipped,
             &mut budget,
             |entry, budget| {
-                if entry.file_type.is_file()
-                    && let Ok(file) = open_regular_file_nofollow(entry.parent, entry.name)
-                {
-                    search(file, &entry.relative, budget)?;
+                if !entry.file_type.is_file() {
+                    return Ok(());
                 }
-                Ok(())
+                match open_regular_file_nofollow(entry.parent, entry.name) {
+                    Ok(file) => search(file, &entry.relative, budget),
+                    Err(error) => {
+                        budget.unreadable(&entry.relative, &error);
+                        Ok(())
+                    }
+                }
             },
         )?;
     } else {
@@ -1026,10 +1030,11 @@ pub(crate) fn walk_directory(
                 }
                 let mut file_type = entry.file_type().unwrap_or(FileType::unknown());
                 // Some file systems do not tell the type together with the name.
-                if file_type == FileType::unknown()
-                    && let Ok(metadata) = entry.metadata()
-                {
-                    file_type = metadata.file_type();
+                if file_type == FileType::unknown() {
+                    match entry.metadata() {
+                        Ok(metadata) => file_type = metadata.file_type(),
+                        Err(error) => budget.unreadable(&frame.relative.join(&name), &error),
+                    }
                 }
                 let entry = WalkEntry {
                     parent: &frame.directory,

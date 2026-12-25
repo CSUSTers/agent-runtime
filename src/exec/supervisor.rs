@@ -129,13 +129,9 @@ impl CommandSupervisor {
     }
 
     /// Waits until another command may run. The caller keeps the slot until everything that the
-    /// command used has been cleaned up. For `background`, see [`CommandOptions::background`].
-    pub async fn command_slot(
-        &self,
-        namespace_key: &str,
-        background: bool,
-    ) -> Result<CommandSlot, SupervisorError> {
-        self.slots.acquire(namespace_key, background).await
+    /// command used has been cleaned up.
+    pub async fn command_slot(&self, namespace_key: &str) -> Result<CommandSlot, SupervisorError> {
+        self.slots.acquire(namespace_key).await
     }
 
     pub fn health(&self) -> BashHealth {

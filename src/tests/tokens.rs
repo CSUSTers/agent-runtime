@@ -60,7 +60,7 @@ fn any_request(method: &str, path: &str, namespace: Option<&str>) -> Request<Bod
         "/v1/write" => json!({"path": "file", "content": "old"}),
         "/mcp" => {
             let write = json!({"name": "write", "arguments": {"path": "file", "content": "old"}});
-            json!({"id": 1, "method": "tools/call", "params": write})
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": write})
         }
         _ => json!({"path": "file"}),
     };
@@ -127,7 +127,7 @@ async fn the_other_endpoints_need_another_token() {
 }
 
 #[tokio::test]
-async fn expired_changed_and_foreign_tokens_are_refused_everywhere() {
+async fn expired_changed_and_foreign_tokens_are_refused() {
     let issue = |key: &SigningKey, namespace: &str, expires_in_secs: i64| {
         let claims = NamespaceClaims {
             namespace: namespace.to_string(),
@@ -163,18 +163,14 @@ async fn expired_changed_and_foreign_tokens_are_refused_everywhere() {
     ];
 
     let app = app(state_with_token(MAIN_TOKEN));
-    for (path, _) in [namespace_routes(), main_token_routes()].concat() {
+    // One endpoint for every token and one for the main token only. src/tests/auth.rs tests that
+    // all of them check the token.
+    for (method, path) in [("POST", "/v1/stat"), ("GET", "/v1/status")] {
         for (problem, token) in &invalid {
-            for method in ["GET", "POST"] {
-                let request = any_request(method, path, Some("ns"));
-                let (status, body) = send(&app, token, request).await;
-                assert_eq!(
-                    status,
-                    StatusCode::UNAUTHORIZED,
-                    "{problem}: {method} {path}"
-                );
-                assert_eq!(body["error"], "unauthorized", "{problem}");
-            }
+            let request = any_request(method, path, Some("ns"));
+            let (status, body) = send(&app, token, request).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{problem}: {path}");
+            assert_eq!(body["error"], "unauthorized", "{problem}");
         }
     }
     let request = any_request("POST", "/v1/stat", Some("ns"));
@@ -309,7 +305,7 @@ async fn mcp_clients_get_namespace_and_policy_from_the_token() {
     assert!(file.exists());
 
     let request = |method: &str, params: Value| {
-        let body = json!({"id": 1, "method": method, "params": params});
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
         request_with_json("/mcp", body)
     };
     let (_, body) = send(&app, &token, request("tools/list", json!({}))).await;

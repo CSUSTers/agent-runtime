@@ -138,8 +138,7 @@ pub struct CommandOptions {
     /// Whether [`CommandHandle::take_stdin`] returns a pipe. Otherwise the command reads an empty
     /// input.
     pub stdin: bool,
-    /// For commands that may run for a long time. The CPU budget does not count for them, and all
-    /// of them together leave one slot free for others.
+    /// For commands that may run for a long time. The CPU budget does not count for them.
     pub background: bool,
 }
 

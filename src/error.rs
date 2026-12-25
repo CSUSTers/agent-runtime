@@ -14,7 +14,8 @@ macro_rules! error_codes {
         }
 
         impl ErrorCode {
-            pub const ALL: &[Self] = &[$(Self::$code,)+];
+            #[cfg(test)]
+            pub(crate) const ALL: &[Self] = &[$(Self::$code,)+];
 
             pub fn as_str(self) -> &'static str {
                 match self {
@@ -82,7 +83,6 @@ error_codes! {
     BashDisabled, "bash_disabled", NOT_IMPLEMENTED, false;
     BashUnavailable, "bash_unavailable", SERVICE_UNAVAILABLE, true;
     ExecNotFound, "exec_not_found", NOT_FOUND, false;
-    TooManyExecs, "too_many_execs", TOO_MANY_REQUESTS, false;
     ExecExited, "exec_exited", CONFLICT, false;
     StdinClosed, "stdin_closed", CONFLICT, false;
     // Skills and environment variables

@@ -16,7 +16,7 @@ use axum::{
     routing::post,
 };
 use data_encoding::BASE64;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
@@ -41,11 +41,33 @@ pub(super) fn routes() -> Vec<Route> {
 
 #[derive(Deserialize)]
 struct Message {
+    #[serde(rename = "jsonrpc", deserialize_with = "check_version")]
+    _jsonrpc: (),
     /// A notification has none. It gets no answer.
-    id: Option<Value>,
+    #[serde(default, deserialize_with = "present_id")]
+    id: Option<Id>,
     method: String,
     #[serde(default)]
     params: Value,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Id {
+    Integer(i64),
+    String(String),
+}
+
+fn check_version<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    match &*String::deserialize(deserializer)? {
+        "2.0" => Ok(()),
+        _ => Err(D::Error::custom("not version 2.0")),
+    }
+}
+
+/// `null` is not the same as no id: it is invalid.
+fn present_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Id>, D::Error> {
+    Id::deserialize(deserializer).map(Some)
 }
 
 /// Why a request has no result.
@@ -66,7 +88,7 @@ impl From<RuntimeError> for Failure {
         match error.code {
             ErrorCode::InvalidJson => protocol_error(bad_request, PARSE_ERROR, &error.message),
             ErrorCode::InvalidBody => {
-                let message = "request body must be a single JSON-RPC request or notification";
+                let message = "request body must be a single JSON-RPC 2.0 request or notification";
                 protocol_error(bad_request, INVALID_REQUEST, message)
             }
             // It is about a header. Some clients hide the text if the status is not 200.
@@ -91,7 +113,7 @@ async fn handler(
             let Some(id) = &message.id else {
                 return Ok(StatusCode::ACCEPTED.into_response());
             };
-            response["id"] = id.clone();
+            response["id"] = json!(id);
             answer(state, caller, &headers, &message).await
         }
         Err(error) => Err(error.into()),

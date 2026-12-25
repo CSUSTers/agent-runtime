@@ -258,6 +258,52 @@ async fn bodies_that_are_no_message_are_refused() {
 }
 
 #[tokio::test]
+async fn invalid_requests_do_not_run_a_tool() {
+    let state = test_state();
+    let file = test_workspace(&state, "ns").join("file");
+    let app = app(state);
+    let write = |jsonrpc: Option<Value>, id: Option<Value>| {
+        let params = call_tool("write", json!({"path": "file", "content": "text"}));
+        let mut body = json!({"method": "tools/call", "params": params});
+        for (name, value) in [("jsonrpc", jsonrpc), ("id", id)] {
+            if let Some(value) = value {
+                body[name] = value;
+            }
+        }
+        with_header(request_with_json("/mcp", body), "x-runtime-namespace", "ns")
+    };
+    let version = || Some(json!("2.0"));
+    for (jsonrpc, id) in [
+        (None, Some(json!(1))),
+        (Some(json!("1.0")), Some(json!(1))),
+        (Some(json!(2.0)), Some(json!(1))),
+        (None, None),
+        (version(), Some(json!(null))),
+        (version(), Some(json!({}))),
+        (version(), Some(json!([1]))),
+        (version(), Some(json!(true))),
+        (version(), Some(json!(1.5))),
+    ] {
+        let case = format!("{jsonrpc:?} {id:?}");
+        let (status, answer) = send(&app, write(jsonrpc, id)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+        assert_eq!(answer["error"]["code"], -32600, "{case}");
+        assert!(!file.exists(), "{case}");
+    }
+    // A notification has no answer, so it cannot call a tool.
+    let response = app.clone().oneshot(write(version(), None)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(!file.exists());
+
+    for id in [json!(-1), json!("")] {
+        let (status, answer) = send(&app, write(version(), Some(id.clone()))).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["id"], id);
+        assert!(file.exists());
+    }
+}
+
+#[tokio::test]
 async fn headers_have_to_repeat_the_body() {
     let app = app(test_state());
     let request = || modern("tools/call", call_tool("list", json!({})));

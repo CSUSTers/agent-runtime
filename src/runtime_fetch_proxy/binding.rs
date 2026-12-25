@@ -4,12 +4,9 @@ use super::{CommandLifecycleLease, RuntimeFetchProxy, RuntimeFetchProxyError};
 use crate::exec::ExecSandboxSpec;
 #[cfg(target_os = "linux")]
 use crate::{
-    fetch_limits::{DEFAULT_CONCURRENCY, DEFAULT_REQUESTS},
-    fetch_policy::NO_FETCH_POLICY,
-    fetch_protocol::FetchCredentials,
-    identity::namespace_storage_key,
-    runtime_security::IssuedFetchCommand,
-    workspace_budget::WorkspaceBudget,
+    fetch_limits::DEFAULT_CONCURRENCY, fetch_policy::NO_FETCH_POLICY,
+    fetch_protocol::FetchCredentials, identity::namespace_storage_key,
+    runtime_security::IssuedFetchCommand, workspace_budget::WorkspaceBudget,
 };
 use std::time::Duration;
 #[cfg(target_os = "linux")]
@@ -80,11 +77,9 @@ impl RuntimeFetchProxy {
                     (Some(issued), Some(security.socket_path().to_path_buf()))
                 }
             };
-            let (max_concurrency, max_requests) = issued
+            let max_concurrency = issued
                 .as_ref()
-                .map_or((DEFAULT_CONCURRENCY, DEFAULT_REQUESTS), |issued| {
-                    (issued.claims.max_concurrency, issued.claims.max_requests)
-                });
+                .map_or(DEFAULT_CONCURRENCY, |issued| issued.claims.max_concurrency);
             let max_concurrency = usize::from(max_concurrency);
             let lifecycle = self.inner.lifecycle.for_command();
             let context = Arc::new(CommandContext {
@@ -100,7 +95,6 @@ impl RuntimeFetchProxy {
             lifecycle.spawn(super::control::serve_requests(
                 runtime_endpoint,
                 context,
-                max_requests,
                 max_concurrency + super::MAX_QUEUED_SESSIONS,
             ));
             Ok(CommandLaunch {

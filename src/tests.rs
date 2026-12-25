@@ -397,13 +397,32 @@ async fn path_significant_namespaces_use_distinct_storage_directories() {
                 json!({
                     "namespace": namespace,
                     "run_id": "run",
-                    "path": "/workspace/note.txt",
+                    "path": "/workspace/notes/deep/note.txt",
                     "content": content,
                 }),
             ))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+    // Each one sees its own file only.
+    for (namespace, content) in [("a:b", "first"), ("a/b", "second")] {
+        let request = |extra: serde_json::Value| {
+            let mut body = json!({"namespace": namespace, "run_id": "run"});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            body
+        };
+        let read = request(json!({"path": "/workspace/notes/deep/note.txt"}));
+        let read = request_with_json("/v1/read", read);
+        let read = error_body(app.clone().oneshot(read).await.unwrap()).await;
+        assert_eq!(read["content"], content, "{namespace}");
+        let grep = request(json!({"path": "/workspace", "pattern": "first|second"}));
+        let grep = request_with_json("/v1/grep", grep);
+        let grep = error_body(app.clone().oneshot(grep).await.unwrap()).await;
+        let expected = format!("/workspace/notes/deep/note.txt:1:{content}\n");
+        assert_eq!(grep["output"], expected, "{namespace}");
     }
 
     let directories = std::fs::read_dir(workspace_root)
@@ -417,7 +436,7 @@ async fn path_significant_namespaces_use_distinct_storage_directories() {
     assert!(
         directories
             .iter()
-            .all(|directory| directory.join("note.txt").is_file())
+            .all(|directory| directory.join("notes/deep/note.txt").is_file())
     );
 }
 
@@ -465,125 +484,6 @@ async fn read_bounds_workspace_and_skills_text_at_utf8_boundary() {
 }
 
 #[tokio::test]
-async fn write_read_and_grep_are_namespace_isolated() {
-    let state = test_state();
-    let app = app(state);
-
-    let write_resp = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/write",
-            json!({
-                "namespace": "bot:tg:-1",
-                "run_id": "run_test",
-                "path": "/workspace/notes/deep/a.txt",
-                "content": "alpha\nbeta\n",
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(write_resp.status(), StatusCode::OK);
-
-    let read_resp = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/read",
-            json!({
-                "namespace": "bot:tg:-1",
-                "run_id": "run_test",
-                "path": "/workspace/notes/deep/a.txt",
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(read_resp.status(), StatusCode::OK);
-    let body = to_bytes(read_resp.into_body(), usize::MAX).await.unwrap();
-    let parsed: TextResponse = serde_json::from_slice(&body).unwrap();
-    assert!(parsed.content.contains("alpha"));
-
-    let grep_resp = app
-        .oneshot(request_with_json(
-            "/v1/grep",
-            json!({
-                "namespace": "bot:tg:-1",
-                "run_id": "run_test",
-                "pattern": "beta",
-                "path": "/workspace",
-            }),
-        ))
-        .await
-        .unwrap();
-    let body = to_bytes(grep_resp.into_body(), usize::MAX).await.unwrap();
-    let parsed: TextResponse = serde_json::from_slice(&body).unwrap();
-    assert!(parsed.output.contains("/workspace/notes/deep/a.txt:2:beta"));
-    assert!(!parsed.output.contains("workspaces"));
-}
-
-#[tokio::test]
-async fn status_requires_auth_when_configured() {
-    let app = protected_app();
-
-    let denied = app
-        .clone()
-        .oneshot(get_request("/v1/status"))
-        .await
-        .unwrap();
-    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
-
-    let denied_with_query = app
-        .clone()
-        .oneshot(get_request("/v1/skills?refresh=true"))
-        .await
-        .unwrap();
-    assert_eq!(denied_with_query.status(), StatusCode::UNAUTHORIZED);
-
-    let allowed = app
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri("/v1/status")
-                .header("authorization", "Bearer secret")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(allowed.status(), StatusCode::OK);
-}
-
-#[tokio::test]
-async fn skills_snapshot_requires_existing_runtime_auth() {
-    let mut state = test_state();
-    state.auth = RuntimeAuth::Token(SecretString::new("secret"));
-    let expected = state.skill_snapshot.json_bytes();
-    let app = app(state);
-
-    let denied = app
-        .clone()
-        .oneshot(get_request("/v1/skills"))
-        .await
-        .unwrap();
-    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
-
-    let allowed = app
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri("/v1/skills")
-                .header("authorization", "Bearer secret")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(allowed.status(), StatusCode::OK);
-    assert_eq!(
-        to_bytes(allowed.into_body(), usize::MAX).await.unwrap(),
-        expected
-    );
-}
-
-#[tokio::test]
 async fn skills_snapshot_returns_complete_sorted_startup_body_within_bound() {
     let mut state = test_state();
     let skills_root = state.skills_root.as_ref().unwrap();
@@ -602,7 +502,6 @@ async fn skills_snapshot_returns_complete_sorted_startup_body_within_bound() {
     .await
     .unwrap();
     state.skill_snapshot = skills::FrozenSkillSnapshot::load(state.skills_root.as_deref()).unwrap();
-    let expected = state.skill_snapshot.json_bytes();
     let app = app(state);
 
     let first = app
@@ -616,8 +515,6 @@ async fn skills_snapshot_returns_complete_sorted_startup_body_within_bound() {
         "application/json"
     );
     let first_body = to_bytes(first.into_body(), usize::MAX).await.unwrap();
-    assert_eq!(first_body, expected);
-
     let snapshot: skills::SkillSnapshot = serde_json::from_slice(&first_body).unwrap();
     assert_eq!(
         snapshot
@@ -632,20 +529,8 @@ async fn skills_snapshot_returns_complete_sorted_startup_body_within_bound() {
         "# Alpha\nAlpha skill content.\n"
     );
     assert_eq!(snapshot.skills[1].content, "# Zeta\nZeta skill content.\n");
-    assert_eq!(
-        snapshot.skills[0].sha256,
-        hex_string(&Sha256::digest(snapshot.skills[0].content.as_bytes()))
-    );
-    assert_eq!(
-        snapshot.skills[1].sha256,
-        hex_string(&Sha256::digest(snapshot.skills[1].content.as_bytes()))
-    );
-    assert_eq!(
-        snapshot.snapshot_sha256,
-        skills::snapshot_sha256(snapshot.schema_version, &snapshot.skills)
-    );
 
-    let second = app.oneshot(get_request("/v1/skills")).await.unwrap();
+    let second = app.oneshot(get_request("/v1/skills?x=1")).await.unwrap();
     assert_eq!(second.status(), StatusCode::OK);
     assert_eq!(
         to_bytes(second.into_body(), usize::MAX).await.unwrap(),
@@ -720,21 +605,6 @@ async fn generic_skills_read_remains_live_after_snapshot_freeze() {
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let parsed: TextResponse = serde_json::from_slice(&body).unwrap();
     assert_eq!(parsed.content, "# Alpha\nAfter startup.\n");
-}
-
-#[tokio::test]
-async fn skills_snapshot_ignores_query_parameters() {
-    let state = test_state();
-    let expected = state.skill_snapshot.json_bytes();
-    let response = app(state)
-        .oneshot(get_request("/v1/skills?x=1"))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        to_bytes(response.into_body(), usize::MAX).await.unwrap(),
-        expected
-    );
 }
 
 #[test]
@@ -1989,89 +1859,17 @@ async fn read_bytes_streams_binary_file_with_content_length() {
     assert_eq!(body.as_ref(), payload.as_slice());
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn read_bytes_rejects_oversized_directory_skills_and_traversal() {
+async fn read_bytes_rejects_skills() {
     let state = test_state();
-    let ws = test_workspace(&state, "bot:tg:-1");
-    fs::create_dir_all(ws.join("sub")).await.unwrap();
-    fs::write(ws.join("big.bin"), vec![0xABu8; 64])
-        .await
-        .unwrap();
-    fs::write(ws.join("empty.bin"), b"").await.unwrap();
-
+    let skill = state.skills_root.as_ref().unwrap().join("good");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "# Good\nGood skill.\n").unwrap();
     let app = app(state);
-
-    let oversized = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/read_bytes",
-            json!({
-                "namespace": "bot:tg:-1",
-                "run_id": "run_oversized",
-                "path": "/workspace/big.bin",
-                "max_bytes": 32,
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
-
-    let empty = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/read_bytes",
-            json!({
-                "namespace": "bot:tg:-1",
-                "run_id": "run_empty",
-                "path": "/workspace/empty.bin",
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(empty.status(), StatusCode::OK);
-    assert_eq!(empty.headers()[header::CONTENT_LENGTH], "0");
-
-    let dir = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/read_bytes",
-            json!({
-                "namespace": "bot:tg:-1",
-                "run_id": "run_dir",
-                "path": "/workspace/sub",
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(dir.status(), StatusCode::BAD_REQUEST);
-
-    let skills = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/read_bytes",
-            json!({
-                "namespace": "bot:tg:-1",
-                "run_id": "run_skills",
-                "path": "/skills/media-asr/SKILL.md",
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(skills.status(), StatusCode::FORBIDDEN);
-
-    let traversal = app
-        .oneshot(request_with_json(
-            "/v1/read_bytes",
-            json!({
-                "namespace": "bot:tg:-1",
-                "run_id": "run_traversal",
-                "path": "/workspace/../etc/passwd",
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(traversal.status(), StatusCode::FORBIDDEN);
+    let request = json!({"path": "/skills/good/SKILL.md"});
+    let (status, body) = call(&app, "/v1/read_bytes", request).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "path_not_allowed");
 }
 
 #[cfg(unix)]

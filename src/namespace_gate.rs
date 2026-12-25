@@ -1,8 +1,8 @@
 use crate::scan::{CancellableBlocking, spawn_cancellable_blocking};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     pin::pin,
-    sync::{Arc, Mutex, PoisonError, Weak, atomic::AtomicBool},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, atomic::AtomicBool},
     time::Duration,
 };
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
@@ -10,11 +10,48 @@ use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 /// Marks a namespace as in use. A reset is refused while any clone is alive.
 pub type NamespaceLease = Arc<OwnedRwLockReadGuard<()>>;
 /// Keeps everybody else away from a namespace while it is reset or deleted.
-pub type ResetLease = OwnedRwLockWriteGuard<()>;
+pub struct ResetLease {
+    // Dropped first, so another reset is refused until this one has ended completely.
+    _uses: OwnedRwLockWriteGuard<()>,
+    _claim: ResetClaim,
+}
 
 #[derive(Clone, Default)]
 pub struct NamespaceGate {
     locks: Arc<Mutex<HashMap<String, Weak<RwLock<()>>>>>,
+    resets: Resets,
+}
+
+/// The namespaces for which a reset runs or waits.
+#[derive(Clone, Default)]
+struct Resets(Arc<Mutex<HashSet<String>>>);
+
+impl Resets {
+    fn keys(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `None` if there is a reset already. A second one in the queue would delete what requests
+    /// between the two have written.
+    fn claim(&self, key: &str) -> Option<ResetClaim> {
+        let is_first = self.keys().insert(key.to_string());
+        is_first.then(|| ResetClaim {
+            resets: self.clone(),
+            key: key.to_string(),
+        })
+    }
+}
+
+/// Ends with the reset, also if it gives up or is canceled.
+struct ResetClaim {
+    resets: Resets,
+    key: String,
+}
+
+impl Drop for ResetClaim {
+    fn drop(&mut self) {
+        self.resets.keys().remove(&self.key);
+    }
 }
 
 impl NamespaceGate {
@@ -23,7 +60,12 @@ impl NamespaceGate {
     }
 
     pub fn try_acquire_reset(&self, key: &str) -> Option<ResetLease> {
-        self.lock_for(key).try_write_owned().ok()
+        let claim = self.resets.claim(key)?;
+        let uses = self.lock_for(key).try_write_owned().ok()?;
+        Some(ResetLease {
+            _uses: uses,
+            _claim: claim,
+        })
     }
 
     /// Fails only while a reset runs or waits.
@@ -40,13 +82,13 @@ impl NamespaceGate {
             .is_some_and(|lock| lock.strong_count() != 0)
     }
 
-    /// Whether `try_acquire_reset` fails because of another reset.
+    /// Whether a reset runs or waits, so that another one is refused.
     pub fn is_resetting(&self, key: &str) -> bool {
-        // Only a reset that has the write lock or waits for it can block a reader.
-        self.lock_for(key).try_read_owned().is_err()
+        self.resets.keys().contains(key)
     }
 
-    /// Waits for the end of all uses, but not longer than `limit`. New uses wait behind it.
+    /// Waits for the end of all uses, but not longer than `limit`. New uses wait behind it. Does not
+    /// wait for another reset.
     /// `end_uses` is called repeatedly, because a request can get its lease just before that and
     /// start something afterwards.
     pub(crate) async fn acquire_reset(
@@ -55,6 +97,7 @@ impl NamespaceGate {
         limit: Duration,
         end_uses: impl Fn(),
     ) -> Option<ResetLease> {
+        let claim = self.resets.claim(key)?;
         let mut lock = pin!(self.lock_for(key).write_owned());
         let mut give_up = pin!(tokio::time::sleep(limit));
         let mut repeat = tokio::time::interval(Duration::from_millis(50));
@@ -62,7 +105,7 @@ impl NamespaceGate {
             tokio::select! {
                 // The first poll puts the reset into the queue.
                 biased;
-                lease = &mut lock => return Some(lease),
+                uses = &mut lock => return Some(ResetLease { _uses: uses, _claim: claim }),
                 () = &mut give_up => return None,
                 _ = repeat.tick() => end_uses(),
             }
@@ -71,10 +114,10 @@ impl NamespaceGate {
 
     fn lock_for(&self, key: &str) -> Arc<RwLock<()>> {
         let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
-        locks.retain(|_, lock| lock.strong_count() != 0);
         if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
             return lock;
         }
+        locks.retain(|_, lock| lock.strong_count() != 0);
         let lock = Arc::new(RwLock::new(()));
         locks.insert(key.to_string(), Arc::downgrade(&lock));
         lock
@@ -116,6 +159,34 @@ mod tests {
 
         drop(active);
         assert!(gate.try_acquire_reset("active").is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_reset_refuses_others_until_it_ends() {
+        let gate = NamespaceGate::default();
+        let active = gate.acquire_use("active").await;
+        let limit = Duration::from_secs(30);
+        let wait = || gate.acquire_reset("active", limit, || {});
+
+        // One gives up, one is canceled.
+        let (first, second) = tokio::join!(biased; wait(), wait());
+        assert!(first.is_none() && second.is_none());
+        assert!(!gate.is_resetting("active"));
+        let canceled = tokio::time::timeout(Duration::from_secs(1), wait());
+        assert!(canceled.await.is_err());
+        assert!(!gate.is_resetting("active"));
+
+        let second = async {
+            assert!(gate.is_resetting("active"));
+            assert!(gate.try_acquire_reset("active").is_none());
+            assert!(wait().await.is_none());
+            drop(active);
+        };
+        let (first, ()) = tokio::join!(biased; wait(), second);
+        assert!(gate.is_resetting("active"));
+        assert!(wait().await.is_none());
+        drop(first.unwrap());
+        assert!(wait().await.is_some());
     }
 
     #[tokio::test]

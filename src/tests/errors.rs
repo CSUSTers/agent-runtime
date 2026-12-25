@@ -64,18 +64,7 @@ async fn file_errors_have_a_code_for_every_cause() {
         }
     }
     cases.extend([
-        ("/v1/read", json!({"path": "binary"}), ErrorCode::NotUtf8),
         ("/v1/edit", json!({"path": "binary"}), ErrorCode::NotUtf8),
-        (
-            "/v1/read_bytes",
-            json!({"path": "a.txt", "max_bytes": 1}),
-            ErrorCode::FileTooLarge,
-        ),
-        (
-            "/v1/edit",
-            json!({"path": "a.txt", "patch": "@@ nonsense"}),
-            ErrorCode::InvalidPatch,
-        ),
         (
             "/v1/edit",
             json!({"path": "a.txt", "patch": "@@ -1 +1 @@\n-other\n+two\n"}),

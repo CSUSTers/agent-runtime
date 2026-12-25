@@ -290,9 +290,10 @@ mod real_cgroup {
             &cgroup_root(),
             env!("CARGO_BIN_EXE_agent-runtime-exec").into(),
         );
-        let use_memory = |supervisor: &CommandSupervisor, name: &str, mib: u64| {
+        // `tail` keeps all of it in memory until `reader` reads.
+        let use_memory = |supervisor: &CommandSupervisor, name: &str, mib: u64, reader: &str| {
             let command = format!(
-                "echo before; head -c {mib}M /dev/zero | tail -c {mib}M | {{ sleep 1; wc -c; }}; echo after"
+                "echo before; head -c {mib}M /dev/zero | tail -c {mib}M | {{ {reader}; }}; echo after"
             );
             let supervisor = supervisor.clone();
             let identity = CommandIdentity::new("probe", "memory", name);
@@ -314,7 +315,7 @@ mod real_cgroup {
             }
         };
 
-        let output = use_memory(&supervisor, "one", 400).await;
+        let output = use_memory(&supervisor, "one", 400, "wc -c").await;
         assert_eq!(output.termination, Termination::OutOfMemory);
         assert!(output.usage.memory_peak_bytes.unwrap() > 200 << 20);
         assert_eq!(output.stdout, "before\n");
@@ -330,13 +331,32 @@ mod real_cgroup {
         };
         let helper = env!("CARGO_BIN_EXE_agent-runtime-exec").into();
         supervisor = CommandSupervisor::production(config, helper).unwrap();
-        let (first, second) = tokio::join!(
-            use_memory(&supervisor, "first", 700),
-            use_memory(&supervisor, "second", 700),
+        // The smaller one has all of its memory and waits when the larger one starts. If both still
+        // needed more, the kernel could kill both.
+        let fixture = tempfile::tempdir().unwrap();
+        let (ready, go) = (fixture.path().join("ready"), fixture.path().join("go"));
+        let reader = format!(
+            "mkfifo {go}; head -c 1 > /dev/null; touch {ready}; read -r _ < {go}; wc -c",
+            go = go.display(),
+            ready = ready.display(),
         );
-        let mut ends = [first.termination, second.termination];
-        ends.sort_by_key(|end| end.exit_code());
-        assert_eq!(ends, [Termination::OutOfMemory, Termination::Exited(0)]);
+        let larger = async {
+            let start = std::time::Instant::now();
+            while !ready.exists() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "it has no memory"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let output = use_memory(&supervisor, "larger", 800, "wc -c").await;
+            tokio::fs::write(&go, "\n").await.unwrap();
+            output
+        };
+        let (smaller, larger) =
+            tokio::join!(use_memory(&supervisor, "smaller", 350, &reader), larger);
+        assert_eq!(larger.termination, Termination::OutOfMemory);
+        assert_eq!(smaller.termination, Termination::Exited(0));
         assert!(supervisor.health().is_ready());
     }
 

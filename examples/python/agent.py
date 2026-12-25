@@ -49,8 +49,8 @@ def model(messages, tools):
 def run_agent(task, namespace, run_id):
     tools = runtime("/v1/tools")["tools"]
     commands = runtime("/v1/capabilities")["commands"]
-    # A command can wait in a queue before it runs.
-    timeout = (commands["queue_ms"] + commands["timeout_ms"]) / 1000 + 10
+    # A command can wait in a queue before it runs, and `bash_output` can wait for 30 seconds.
+    timeout = max((commands["queue_ms"] + commands["timeout_ms"]) / 1000 + 10, 35)
     messages = [{"role": "user", "content": task}]
     while True:
         answer = model(messages, tools)

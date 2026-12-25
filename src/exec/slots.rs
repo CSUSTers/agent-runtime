@@ -25,7 +25,6 @@ struct Queue {
 
 struct Command {
     namespace_key: String,
-    background: bool,
 }
 
 /// Allows one command to run. Others can take its place when this is dropped.
@@ -51,14 +50,12 @@ impl Slots {
     pub(super) async fn acquire(
         &self,
         namespace_key: &str,
-        background: bool,
     ) -> Result<CommandSlot, SupervisorError> {
         // If the caller goes away, this takes the command out of the queue.
         let slot = CommandSlot {
             slots: self.clone(),
             command: Arc::new(Command {
                 namespace_key: namespace_key.to_string(),
-                background,
             }),
         };
         let (start, started) = oneshot::channel();
@@ -90,12 +87,8 @@ impl Slots {
         }
     }
 
-    /// Background commands leave one slot free, unless there is only one.
     fn may_run(&self, command: &Command, running: &[Arc<Command>]) -> bool {
-        let in_background = running.iter().filter(|command| command.background).count();
-        running.len() < self.max
-            && (!command.background || in_background < self.max.saturating_sub(1).max(1))
-            && !self.namespace_is_full(&command.namespace_key, running)
+        running.len() < self.max && !self.namespace_is_full(&command.namespace_key, running)
     }
 
     fn namespace_is_full(&self, namespace_key: &str, running: &[Arc<Command>]) -> bool {
@@ -124,7 +117,6 @@ mod tests {
     use tokio::time::{Instant, sleep};
 
     const QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
-    const BACKGROUND: bool = true;
 
     fn slots(max: usize, max_per_namespace: usize) -> Slots {
         Slots {
@@ -136,41 +128,14 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn background_commands_leave_one_slot_free() {
-        let slots = slots(3, 1);
-        let first = slots.acquire("a", BACKGROUND).await.unwrap();
-        let _second = slots.acquire("b", BACKGROUND).await.unwrap();
-        let mut third = pin!(slots.acquire("c", BACKGROUND));
-        assert!(poll!(&mut third).is_pending());
-
-        // The waiting command takes no place, not even in its own namespace.
-        for namespace in ["c", "d"] {
-            let short = slots.acquire(namespace, false);
-            assert!(short.await.is_ok(), "{namespace}");
-        }
-        assert!(poll!(&mut third).is_pending());
-        drop(first);
-        assert!(poll!(&mut third).is_ready());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_background_command_can_use_the_only_slot() {
-        let slots = slots(1, usize::MAX);
-        let _slot = slots.acquire("a", BACKGROUND).await.unwrap();
-        let error = slots.acquire("b", false).await.err().unwrap();
-        assert_eq!(error.to_string(), "too many commands are running");
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn a_namespace_that_waits_for_its_own_limit_holds_no_slot() {
         let slots = slots(3, 1);
-        let _background = slots.acquire("a", BACKGROUND).await.unwrap();
-        let mut waiting = pin!(slots.acquire("a", false));
+        let _running = slots.acquire("a").await.unwrap();
+        let mut waiting = pin!(slots.acquire("a"));
         assert!(poll!(&mut waiting).is_pending());
-        // In this order, because short commands do not count for the limit of background commands.
         let _others = (
-            slots.acquire("b", false).await.unwrap(),
-            slots.acquire("c", BACKGROUND).await.unwrap(),
+            slots.acquire("b").await.unwrap(),
+            slots.acquire("c").await.unwrap(),
         );
         assert_eq!(
             waiting.await.err().unwrap().to_string(),
@@ -181,11 +146,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn commands_start_in_the_order_in_which_they_came() {
         let slots = slots(2, 1);
-        let running = slots.acquire("a", false).await.unwrap();
-        let other = slots.acquire("b", false).await.unwrap();
-        let mut second_of_a = pin!(slots.acquire("a", false));
-        let mut first_of_c = pin!(slots.acquire("c", false));
-        let mut first_of_d = pin!(slots.acquire("d", false));
+        let running = slots.acquire("a").await.unwrap();
+        let other = slots.acquire("b").await.unwrap();
+        let mut second_of_a = pin!(slots.acquire("a"));
+        let mut first_of_c = pin!(slots.acquire("c"));
+        let mut first_of_d = pin!(slots.acquire("d"));
         assert!(poll!(&mut second_of_a).is_pending());
         assert!(poll!(&mut first_of_c).is_pending());
         assert!(poll!(&mut first_of_d).is_pending());
@@ -203,10 +168,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_queue_time_covers_all_limits_together() {
         let slots = slots(2, 1);
-        let running = slots.acquire("a", false).await.unwrap();
-        let _other = slots.acquire("b", false).await.unwrap();
-        let mut next = pin!(slots.acquire("c", false));
-        let mut waiting = pin!(slots.acquire("a", false));
+        let running = slots.acquire("a").await.unwrap();
+        let _other = slots.acquire("b").await.unwrap();
+        let mut next = pin!(slots.acquire("c"));
+        let mut waiting = pin!(slots.acquire("a"));
         let started = Instant::now();
         assert!(poll!(&mut next).is_pending());
         assert!(poll!(&mut waiting).is_pending());
@@ -223,12 +188,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn nothing_is_kept_for_commands_that_are_gone() {
         let slots = slots(1, 1);
-        let running = slots.acquire("a", false).await.unwrap();
+        let running = slots.acquire("a").await.unwrap();
         {
-            let mut canceled = pin!(slots.acquire("a", false));
+            let mut canceled = pin!(slots.acquire("a"));
             assert!(poll!(&mut canceled).is_pending());
         }
-        assert!(slots.acquire("b", false).await.is_err());
+        assert!(slots.acquire("b").await.is_err());
         assert!(slots.lock().waiting.is_empty());
         drop(running);
         assert!(slots.lock().running.is_empty());

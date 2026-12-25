@@ -479,6 +479,12 @@ impl ReplaceReservation {
             .saturating_sub(self.old_len)
             .saturating_sub(self.growth);
         let additional_temp = new_len.saturating_sub(self.reserved_temp);
+        // Not under the lock, because a slow file system would stop the writes of all namespaces.
+        let available = if additional_temp > 0 {
+            (self.inner.capacity_probe)(&self.inner.root).map_err(WorkspaceBudgetError::inspect)?
+        } else {
+            u64::MAX
+        };
         let mut state = lock(&self.inner.state);
         if additional_growth > 0 {
             let limit = state.namespace_max_bytes;
@@ -503,16 +509,10 @@ impl ReplaceReservation {
                 ));
             }
         }
-        if additional_temp > 0 {
-            // Both numbers are read under the lock: a write that ends in between would be missing
-            // in one of them.
-            let available = (self.inner.capacity_probe)(&self.inner.root)
-                .map_err(WorkspaceBudgetError::inspect)?;
-            if state.unwritten.saturating_add(additional_temp) > available {
-                return Err(WorkspaceBudgetError::new(
-                    WorkspaceBudgetErrorKind::FilesystemCapacity,
-                ));
-            }
+        if state.unwritten.saturating_add(additional_temp) > available {
+            return Err(WorkspaceBudgetError::new(
+                WorkspaceBudgetErrorKind::FilesystemCapacity,
+            ));
         }
         state.unwritten += additional_temp;
         state.update(&self.key, |account| account.reserved += additional_growth);
@@ -731,6 +731,7 @@ mod tests {
         assert_ne!(first.is_ok(), second.is_ok());
         drop(first);
         drop(second);
+        assert!(budget.reserve_replace("third", 10).is_ok());
     }
 
     #[test]

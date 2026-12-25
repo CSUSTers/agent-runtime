@@ -557,7 +557,6 @@ impl RuntimeConfig {
             }
             capabilities["exec"] = json!({
                 "timeout_ms": self.exec_limits.timeout.as_millis(),
-                "max_per_namespace": self.exec_limits.max_per_namespace,
                 "output_bytes": self.exec_limits.output_bytes,
                 "retention_ms": self.exec_limits.retention.as_millis(),
             });
@@ -612,12 +611,6 @@ fn exec_limits(get: &impl Fn(&str) -> Option<String>) -> Result<ExecLimits, Conf
         max_secs,
     )?;
     Ok(ExecLimits {
-        max_per_namespace: bounded_number(
-            get,
-            "AGENT_RUNTIME_EXEC_MAX_PER_NAMESPACE",
-            defaults.max_per_namespace,
-            MAX_EXECS,
-        )?,
         timeout: Duration::from_secs(bounded_number(
             get,
             "AGENT_RUNTIME_EXEC_TIMEOUT_SECS",

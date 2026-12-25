@@ -89,9 +89,9 @@ impl WriteTarget {
     ) -> Result<AtomicReplace, RuntimeError> {
         let reservation = self.register()?;
         let (parent, file_name) = self.open_parent(self.expected_sha256.is_none())?;
-        // Reports a directory or a link as such, and not as content that has changed.
-        check_safe_write_destination(&parent, &file_name, context)?;
         if self.expected_sha256.is_some() {
+            // Reports a directory or a link as such, and not as content that has changed.
+            check_safe_write_destination(&parent, &file_name, context)?;
             let actual = open_regular_file_nofollow(&parent, &file_name)
                 .and_then(|file| hash_file(file, cancel))
                 .map_err(|error| self.missing_is_changed(io_error(context, error)))?;

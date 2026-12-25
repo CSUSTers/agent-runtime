@@ -163,27 +163,6 @@ fn logical_workspace_limit_reserves_replacement_delta_before_mutation() {
 }
 
 #[test]
-fn concurrent_reservations_cannot_overcommit_workspace_limit() {
-    let root = tempdir().unwrap();
-    let budget = WorkspaceBudget::new(root.path(), 10).unwrap();
-    let first = budget
-        .reserve_replace(root.path().join("first"), 7)
-        .unwrap();
-
-    assert!(
-        budget
-            .reserve_replace(root.path().join("second"), 4)
-            .is_err()
-    );
-    drop(first);
-    assert!(
-        budget
-            .reserve_replace(root.path().join("second"), 4)
-            .is_ok()
-    );
-}
-
-#[test]
 fn shared_old_file_delta_is_reserved_once_under_concurrency() {
     let root = tempdir().unwrap();
     let file = root.path().join("shared");

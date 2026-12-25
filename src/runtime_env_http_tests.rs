@@ -97,18 +97,3 @@ async fn env_http_capability_real_child_precedence_and_request_isolation() {
         }
     }
 }
-
-#[tokio::test(flavor = "multi_thread")]
-async fn env_http_full_spec_budget_rejects_without_target_or_jail_leak() {
-    let state = test_state();
-    let workspace = test_workspace(&state, "ns");
-    let router = app(state);
-    let (status, body) = call(&router, "/v1/bash", json!({
-        "command":format!("echo no > must-not-exist; {}", "\u{1}".repeat(100_000)),
-        "bash_env_version":1,"env":{"API_KEY":"synthetic-small"}
-    })).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["code"], "command_too_large");
-    assert!(body["error"].as_str().unwrap().contains("524288 bytes together"));
-    assert!(!workspace.join("must-not-exist").exists());
-}

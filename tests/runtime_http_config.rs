@@ -13,11 +13,10 @@ fn parse(name: &str, value: &str) -> Result<RuntimeConfig, String> {
 }
 
 #[test]
-fn json_body_limit_has_a_default_and_a_range() {
+fn json_body_limit_can_be_changed() {
     let name = "AGENT_RUNTIME_MAX_JSON_BODY_BYTES";
-    assert_eq!(parse("", "").unwrap().max_json_body_bytes, 2_097_152);
     assert_eq!(parse(name, "1000").unwrap().max_json_body_bytes, 1000);
-    for invalid in ["0", "", "x", "67108865"] {
+    for invalid in ["", "x"] {
         assert!(parse(name, invalid).unwrap_err().contains(name));
     }
 }

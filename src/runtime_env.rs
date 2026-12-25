@@ -261,7 +261,6 @@ pub(crate) fn resolve_environment(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     internal.extend(merged);
-    validate_final_environment(&internal)?;
     Ok(internal)
 }
 

@@ -21,15 +21,14 @@ pub(super) struct ReceivedControlPacket {
     pub(super) stream: OwnedFd,
 }
 
-/// Starts a session for every request of the command until it has used up its number of requests
-/// or closes its end.
+/// Starts a session for every request of the command until it closes its end. The broker counts
+/// them.
 pub(super) async fn serve_requests(
     endpoint: AsyncFd<OwnedFd>,
     context: Arc<CommandContext>,
-    max_requests: u16,
     max_sessions: usize,
 ) {
-    for _ in 0..max_requests {
+    loop {
         let packet = match receive_control_packet(&endpoint).await {
             Ok(packet) => packet,
             Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,

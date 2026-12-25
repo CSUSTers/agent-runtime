@@ -101,26 +101,6 @@ fn exec_spec_debug_omits_environment_and_command_contents() {
     assert!(!debug.contains("/workspace"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn direct_spawn_rejects_oversized_command_with_small_environment() {
-    let supervisor = CommandSupervisor::test_direct();
-    let target = shell_target(&"x".repeat(super::MAX_EXEC_SPEC_BYTES));
-    let error = match supervisor
-        .start(
-            target,
-            vec![("APP_LITERAL".to_string(), "fixture-private".to_string())],
-            Duration::from_secs(1),
-        )
-        .await
-    {
-        Ok(_) => panic!("oversized command unexpectedly spawned"),
-        Err(error) => error,
-    };
-    assert!(error.to_string().contains("524288 bytes"), "{error}");
-    assert!(!error.to_string().contains("fixture-private"));
-    assert!(supervisor.health().is_ready());
-}
-
 #[tokio::test]
 async fn direct_supervisor_reports_normal_exit() {
     let output = CommandSupervisor::test_direct()

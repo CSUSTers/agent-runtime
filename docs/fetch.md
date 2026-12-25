@@ -149,7 +149,7 @@ fetch proxy -- git clone https://code.example/project.git
 | 字段 | 含义 |
 | --- | --- |
 | `allow_hosts` | 只允许这些站点。`*.code.example` 不包括 `code.example` 自己。没有写端口时是 80 和 443，其他端口写成 `code.example:8443`。没有这个字段时，允许所有公网站点 |
-| `credentials` | broker 给发往这个站点的 HTTPS 请求加上请求头，命令看不到值。值来自文件 `value_file`，或者来自[启动命令的请求](#每个用户自己的凭据)。站点必须在 `allow_hosts` 里。每次请求单独判断：重定向到别的站点时不带，重定向到这个站点时会加上。使用这个策略的命令收不到 `Set-Cookie` |
+| `credentials` | broker 给发往这个站点的 HTTPS 请求加上请求头，命令看不到值。值来自文件 `value_file`，或者来自[启动命令的请求](#每个用户自己的凭据)。策略必须写 `allow_hosts`，可以是空的 `[]`。站点必须在 `allow_hosts` 里，或者是 `private_targets` 里的一个服务。每次请求单独判断：重定向到别的站点时不带，重定向到这个站点时会加上。使用这个策略的命令收不到 `Set-Cookie` |
 | `private_targets` | 允许访问一个内网服务：`host`、`port`、它的地址所在的 `cidrs`，以及可选的 `ca_file`，内容是额外信任的 CA 证书，只用于这个服务。`cidrs` 必须在 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`100.64.0.0/10` 或 `fc00::/7` 里面。`AGENT_FETCH_DENY_CIDRS` 和云的元数据地址仍然禁止 |
 | `allow_connect` | 允许 `fetch proxy`，需要 `allow_hosts` |
 
@@ -229,6 +229,8 @@ broker 给每个请求写两行 JSON：开始时一行 `start`，结束时一行
 
 默认不轮转，示例的配置文件里设置成每个文件 100 MiB，保留 5 个旧文件。
 
+次数用完之后被拒绝的请求也有这两行。命令不停地重试时，审计文件增长得很快，所以应该打开轮转。
+
 ## 排查
 
 命令的标准错误、`/v1/status` 的 `readiness_error` 和 `fetch_warning`，以及 broker 的日志里都有原因。
@@ -241,4 +243,4 @@ broker 给每个请求写两行 JSON：开始时一行 `start`，结束时一行
 | 所有域名都解析失败 | `AGENT_FETCH_DNS_SERVERS` 不通，或者被防火墙禁止 |
 | 退出码 65，内网地址 | 这是默认行为。需要访问时，用 `private_targets` |
 | 公网站点也报告 `target resolves to a restricted address` | DNS 返回了保留地址。常见原因是主机上的代理软件用 `198.18.0.0/15` 里的假地址回答所有 DNS 查询。让 broker 的 DNS 查询绕过它，或者换一个返回真实地址的 DNS 服务器 |
-| 请求次数用完 | 调高两边的 `MAX_REQUESTS`。一条后台命令从头到尾共用一个次数 |
+| 请求次数用完 | 调高两边的 `MAX_REQUESTS`，较小的一个有效。一条后台命令从头到尾共用一个次数 |

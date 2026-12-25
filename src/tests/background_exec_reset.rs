@@ -104,7 +104,7 @@ async fn exec_in_the_queue_prevents_a_reset_but_is_not_named() {
     let mut state = test_state();
     let limit = Duration::from_secs(20);
     let supervisor = CommandSupervisor::test_direct().with_max_concurrent(1, limit);
-    let slot = supervisor.command_slot("other", false).await.unwrap();
+    let slot = supervisor.command_slot("other").await.unwrap();
     state.bash_health = supervisor.health();
     state.command_supervisor = Some(supervisor);
     let execs = state.execs.clone();
@@ -124,6 +124,30 @@ async fn exec_in_the_queue_prevents_a_reset_but_is_not_named() {
     // No endpoint knows the id before the command runs.
     assert!(reset.1.get("exec_ids").is_none(), "{}", reset.1);
     assert_eq!(create.0, StatusCode::OK, "{}", create.1);
+}
+
+#[tokio::test]
+async fn repeated_reset_does_not_delete_what_was_written_after_the_first() {
+    let state = test_state();
+    let workspace = test_workspace(&state, "ns");
+    let app = app(state);
+    let (upload, finish) = stalled_upload(&app, "ns", "upload.bin", 10).await;
+
+    let reset = || call(&app, "/v1/reset", json!({"stop_execs": true}));
+    let write = json!({"path": "new.txt", "content": "text"});
+    let write = call(&app, "/v1/write", write);
+    // They are polled in this order, so all three arrive before the upload ends.
+    let end_upload = async { drop(finish) };
+    let (first, write, repeated, ()) = tokio::join!(biased; reset(), write, reset(), end_upload);
+
+    assert_eq!(repeated.0, StatusCode::CONFLICT);
+    assert_eq!(repeated.1["code"], "reset_in_progress");
+    assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+    assert_eq!(write.0, StatusCode::OK, "{}", write.1);
+    assert_eq!(upload.await.unwrap(), StatusCode::OK);
+    assert!(!workspace.join("upload.bin").exists());
+    assert_eq!(std::fs::read(workspace.join("new.txt")).unwrap(), b"text");
+    assert_eq!(reset().await.0, StatusCode::OK);
 }
 
 #[tokio::test(start_paused = true)]

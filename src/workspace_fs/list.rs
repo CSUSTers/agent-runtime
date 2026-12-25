@@ -98,8 +98,9 @@ fn list_tree(
                 budget.stop(SearchLimit::Entries);
                 return Ok(());
             }
-            if let Ok(metadata) = entry.parent.symlink_metadata(entry.name) {
-                entries.push(file_info(target, &entry.relative, &metadata));
+            match entry.parent.symlink_metadata(entry.name) {
+                Ok(metadata) => entries.push(file_info(target, &entry.relative, &metadata)),
+                Err(error) => budget.unreadable(&entry.relative, &error),
             }
             Ok(())
         },
@@ -160,14 +161,15 @@ fn list_page(
         .last()
         .filter(|_| truncated)
         .map(|name| crate::hex_string(name.as_encoded_bytes()));
-    let entries = names
-        .iter()
-        .filter_map(|name| {
-            // Missing when it was removed in the meantime.
-            let metadata = directory.symlink_metadata(name).ok()?;
-            Some(file_info(target, &relative.join(name), &metadata))
-        })
-        .collect();
+    let mut entries = Vec::with_capacity(names.len());
+    for name in &names {
+        match directory.symlink_metadata(name) {
+            Ok(metadata) => entries.push(file_info(target, &relative.join(name), &metadata)),
+            // Removed in the meantime.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(read_error(error)),
+        }
+    }
     Ok(ListResponse {
         ok: true,
         entries,

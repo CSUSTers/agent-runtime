@@ -356,81 +356,12 @@ mod linux_proxy {
     }
 
     #[tokio::test]
-    async fn malformed_truncated_zero_and_extra_rights_count_toward_twenty_and_sessions_stay_at_two()
-     {
+    async fn sessions_stay_at_two() {
         let fixture = tempfile::tempdir().unwrap();
         let workspace = fixture.path().join("workspaces");
         std::fs::create_dir(&workspace).unwrap();
         let socket = fixture.path().join("broker.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let connects = Arc::new(AtomicUsize::new(0));
-        let observed = Arc::clone(&connects);
-        let broker = tokio::spawn(async move {
-            let mut streams = Vec::new();
-            while let Ok(Ok((stream, _))) =
-                tokio::time::timeout(Duration::from_millis(300), listener.accept()).await
-            {
-                observed.fetch_add(1, Ordering::SeqCst);
-                streams.push(stream);
-            }
-        });
         let proxy = enabled_proxy(&socket, &workspace);
-        let launch = proxy
-            .bind_command(
-                "namespace",
-                "run",
-                "packet-limit".to_string(),
-                Duration::from_secs(5),
-            )
-            .unwrap();
-        for _ in 0..17 {
-            send_control_packet(launch.control_source.as_raw_fd(), b"{}", &[]).unwrap();
-        }
-        let (_first, first_right) = local_session_pair();
-        let (_second, second_right) = local_session_pair();
-        send_control_packet(
-            launch.control_source.as_raw_fd(),
-            b"{}",
-            &[first_right.as_raw_fd(), second_right.as_raw_fd()],
-        )
-        .unwrap();
-        let (_truncated_local, truncated_right) = local_session_pair();
-        send_control_packet(
-            launch.control_source.as_raw_fd(),
-            &vec![b'x'; MAX_COMMAND_CONTROL_PACKET_BYTES + 1],
-            &[truncated_right.as_raw_fd()],
-        )
-        .unwrap();
-        let (_ancillary_local, ancillary_right) = local_session_pair();
-        let excessive_rights = vec![ancillary_right.as_raw_fd(); 64];
-        send_control_packet(
-            launch.control_source.as_raw_fd(),
-            &serde_json::to_vec(&packet()).unwrap(),
-            &excessive_rights,
-        )
-        .unwrap();
-        let (_local, transferred) = local_session_pair();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if send_control_packet(
-                    launch.control_source.as_raw_fd(),
-                    &serde_json::to_vec(&packet()).unwrap(),
-                    &[transferred.as_raw_fd()],
-                )
-                .is_err()
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        launch.lifecycle.revoke_and_wait().await.unwrap();
-        broker.await.unwrap();
-        assert_eq!(connects.load(Ordering::SeqCst), 0);
-
-        std::fs::remove_file(&socket).unwrap();
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let connects = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&connects);

@@ -68,6 +68,7 @@ async fn read_bytes_names_the_limit_that_was_exceeded() {
             "{request}"
         );
         let body = error_body(response).await;
+        assert_eq!(body["code"], "file_too_large", "{request}");
         let message = body["error"].as_str().unwrap();
         assert!(message.contains(limit), "{request}: {message}");
     }

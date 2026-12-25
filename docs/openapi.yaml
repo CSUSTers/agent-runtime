@@ -333,12 +333,13 @@ paths:
                     type: array
                     description: |
                       Missing when `truncated` is false. The search goes on after `long_line` (only
-                      the first 64 KiB of a line are searched) and `depth` (directories below 128
-                      levels are skipped). It ends after `entries` (10000 files, directories and
-                      links), `bytes` (32 MiB), `time` (2 seconds) and `output`.
+                      the first 64 KiB of a line are searched), `depth` (directories below 128
+                      levels are skipped) and `unreadable` (files or directories could not be read,
+                      for example without read permission). It ends after `entries` (10000 files,
+                      directories and links), `bytes` (32 MiB), `time` (2 seconds) and `output`.
                     items:
                       type: string
-                      enum: [long_line, depth, entries, bytes, time, output]
+                      enum: [long_line, depth, unreadable, entries, bytes, time, output]
                   bytes:
                     type: integer
                     description: Always 0 for this endpoint.
@@ -515,8 +516,9 @@ paths:
                       description: >-
                         Lists everything below the directory, without pages. `truncated` is true
                         after 10000 entries, after 2 seconds, and when directories below 128 levels
-                        were left out. Then list the subdirectories one by one. Directories without
-                        read permission are listed without their content.
+                        were left out. Then list the subdirectories one by one. It is also true when
+                        something could not be read. A directory without read permission is listed
+                        without its content.
                     limit:
                       type: [integer, 'null']
                       minimum: 1
@@ -1040,7 +1042,7 @@ paths:
           description: '`invalid_body`'
         '429':
           $ref: '#/components/responses/Error'
-          description: '`too_many_execs`, `too_many_commands`'
+          description: '`too_many_commands`'
         '500':
           $ref: '#/components/responses/Error'
           description: '`skills_invalid`, `internal`'
@@ -2123,7 +2125,6 @@ components:
         - bash_disabled
         - bash_unavailable
         - exec_not_found
-        - too_many_execs
         - exec_exited
         - stdin_closed
         - skills_invalid
@@ -2367,7 +2368,7 @@ components:
         exec:
           type: object
           description: Limits of `/v1/exec`.
-          required: [timeout_ms, max_per_namespace, output_bytes, retention_ms]
+          required: [timeout_ms, output_bytes, retention_ms]
           properties:
             timeout_ms:
               type: integer
@@ -2377,9 +2378,6 @@ components:
               description: >-
                 An exec that nobody uses is stopped after this time. Missing when it can stay unused
                 forever.
-            max_per_namespace:
-              type: integer
-              description: Execs of one namespace that can run at the same time.
             output_bytes:
               type: integer
               description: Output that is kept for reading. The oldest is dropped first.

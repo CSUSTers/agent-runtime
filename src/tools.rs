@@ -285,8 +285,7 @@ fn push_line(text: &mut String, line: &str) {
 
 fn describe_bash(state: &AppState, has_network: bool) -> (String, Value) {
     let timeout = state.command_timeout.as_secs();
-    let limits = &state.execs.limits;
-    let exec_timeout = limits.timeout.as_secs();
+    let exec_timeout = state.execs.limits.timeout.as_secs();
     let sandbox = state.sandbox();
     let is_proot = sandbox.effective == BashSandboxMode::Proot;
     let servers = if is_proot || sandbox.loopback_error.is_some() {
@@ -339,11 +338,7 @@ fn describe_bash(state: &AppState, has_network: bool) -> (String, Value) {
         },
         "background": {
             "type": "boolean",
-            "description": format!(
-                "Start the command and return its `exec_id` at once. At most {} can run at the \
-                 same time.",
-                limits.max_per_namespace
-            ),
+            "description": "Start the command and return its `exec_id` at once.",
         },
     });
     (text, schema(properties, &["command"]))
@@ -367,23 +362,37 @@ async fn bash(call: Call, arguments: BashArguments) -> Result<Answer, RuntimeErr
         let cwd = Path::new(&request.common.cwd).join(cwd.trim());
         request.common.cwd = cwd.to_string_lossy().into_owned();
     }
+    let Extension(caller) = call.caller;
+    let identity = RuntimeIdentity::from_common(&request.common, caller.clone())?;
+    let state = Arc::clone(&call.state);
+    let failed = |error: RuntimeError| {
+        let ids = state.execs.running_ids(identity.namespace_key());
+        if error.code != ErrorCode::TooManyCommands || ids.is_empty() {
+            return Err(error);
+        }
+        // The model can stop them, and it may have forgotten them. Neither the log nor the trace
+        // gets the ids.
+        let ids = ids.join(", ");
+        Ok(Answer {
+            text: format!("{}; still in the background: {ids}", error.message),
+            code: Some(error.code),
+            result: Value::Null,
+        })
+    };
     if arguments.background == Some(true) {
-        let Extension(caller) = call.caller;
-        let identity = RuntimeIdentity::from_common(&request.common, caller.clone())?;
-        let result = create(&call.state, caller, request, false).await;
-        let status = result.map_err(|mut error| {
-            if error.code == ErrorCode::TooManyExecs {
-                // The model may have forgotten them. Neither the log nor the trace gets the ids.
-                let ids = call.state.execs.running_ids(identity.namespace_key());
-                error.message += &format!(": {}", ids.join(", "));
-            }
-            error
-        })?;
+        let status = match create(&call.state, caller, request, false).await {
+            Ok(status) => status,
+            Err(error) => return failed(error),
+        };
         let id = &status.exec_id;
         let text = format!("Started. Use `bash_output` with this exec_id: {id}");
         return Ok(Answer::new(text, &status));
     }
-    let Json(response) = bash_handler(call.state, call.caller, JsonBody(request)).await?;
+    let response = bash_handler(call.state, Extension(caller), JsonBody(request)).await;
+    let Json(response) = match response {
+        Ok(response) => response,
+        Err(error) => return failed(error),
+    };
     let mut text = response.stdout.clone();
     if !response.stderr.is_empty() {
         push_line(&mut text, "[stderr]\n");

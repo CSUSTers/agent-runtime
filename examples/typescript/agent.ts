@@ -56,8 +56,8 @@ async function model(messages: Message[], tools: object[]): Promise<Answer> {
 async function runAgent(task: string, namespace: string, runId: string): Promise<string> {
   const { tools } = await runtime("/v1/tools");
   const { commands } = await runtime("/v1/capabilities");
-  // A command can wait in a queue before it runs.
-  const timeoutMs = commands.queue_ms + commands.timeout_ms + 10_000;
+  // A command can wait in a queue before it runs, and `bash_output` can wait for 30 seconds.
+  const timeoutMs = Math.max(commands.queue_ms + commands.timeout_ms + 10_000, 35_000);
   const messages: Message[] = [{ role: "user", content: task }];
   while (true) {
     const answer = await model(messages, tools);

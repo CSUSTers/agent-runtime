@@ -270,7 +270,7 @@ async fn idle_time_begins_when_the_command_runs() {
     let idle_timeout = Duration::from_millis(300);
     let mut state = test_state();
     let supervisor = CommandSupervisor::test_direct().with_max_concurrent(1, LIMIT);
-    let slot = supervisor.command_slot("other", false).await.unwrap();
+    let slot = supervisor.command_slot("other").await.unwrap();
     state.bash_health = supervisor.health();
     state.command_supervisor = Some(supervisor);
     state.execs = BackgroundExecs::new(ExecLimits {
@@ -291,7 +291,7 @@ async fn idle_time_begins_when_the_command_runs() {
 }
 
 #[tokio::test]
-async fn number_of_running_execs_is_limited() {
+async fn all_commands_share_the_same_slots() {
     let mut state = test_state();
     let supervisor =
         CommandSupervisor::test_direct().with_max_concurrent(3, Duration::from_millis(20));
@@ -300,22 +300,19 @@ async fn number_of_running_execs_is_limited() {
     let client = Client::with_state(state);
     let first = client.start("sleep 1000").await;
     client.start("sleep 1000").await;
-
-    let third = client.call("/v1/exec", json!({"command": "true"})).await;
-    assert_error(&third, 429, "too_many_execs");
     let other = client.of_namespace("other");
-    // The last of the three slots is only for /v1/bash.
-    let fourth = other.call("/v1/exec", json!({"command": "true"})).await;
-    assert_error(&fourth, 429, "too_many_commands");
-    let bash = json!({"command": "echo short"});
-    assert_eq!(other.ok("/v1/bash", bash).await["stdout"], "short\n");
+    let last = other.start("sleep 1000").await;
+    for path in ["/v1/bash", "/v1/exec"] {
+        let refused = client.call(path, json!({"command": "true"})).await;
+        assert_error(&refused, 429, "too_many_commands");
+    }
 
     client.ok("/v1/exec/stop", json!({"exec_id": first})).await;
     let replacement = client.start("echo works").await;
     assert_eq!(client.finish(&replacement).await.0, "works\n");
-    // An exec that could not start does not count and is not listed.
-    assert!(other.ids().await.is_empty());
+    // An exec that could not start is not listed.
     assert_eq!(client.ids().await.len(), 3);
+    assert_eq!(other.ids().await, [last]);
 }
 
 #[tokio::test]

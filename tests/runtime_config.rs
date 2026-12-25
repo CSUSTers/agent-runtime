@@ -79,7 +79,6 @@ fn capabilities_have_the_limits_and_leave_out_what_is_off() {
         "exec": {
             "timeout_ms": 3_600_000,
             "idle_timeout_ms": 600_000,
-            "max_per_namespace": 2,
             "output_bytes": 1_048_576,
             "retention_ms": 300_000,
         },

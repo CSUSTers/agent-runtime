@@ -47,7 +47,7 @@ runtime 不会自己换成 proot。namespace 不可用时，bash 不可用，`/v
 
 - **数据可以发送到外网。** 默认的 `public` 策略允许访问所有公网地址，命令可以把工作区的内容发送出去。需要限制时，用带 `allow_hosts` 的[策略](fetch.md#策略)，或者把默认策略设成 `none`。允许的站点仍然可以接收数据。
 - **命令可以写满工作区所在的文件系统。** 配额不管命令写的文件，所以要给工作区一个大小固定的文件系统，见[存储](deployment.md#存储)。
-- **命令之间争用资源。** 同时运行的命令共用总上限。没有设置 `AGENT_RUNTIME_MAX_COMMANDS_PER_NAMESPACE` 时，一个 namespace 可以用完所有名额，其他 namespace 的命令只能排队，见[容量规划](deployment.md#容量规划)。
+- **命令之间争用资源。** 同时运行的命令共用总上限，后台命令也算在内，而且没有给其他命令留出名额。没有设置 `AGENT_RUNTIME_MAX_COMMANDS_PER_NAMESPACE` 时，一个 namespace 可以用完所有名额，其他 namespace 的命令只能排队，见[容量规划](deployment.md#容量规划)。
 - **同一个 namespace 的请求互相可见。** 它们共用工作区和后台命令，所以签发了 namespace token 之后，不要在这个 namespace 里运行带有秘密或者策略更宽的命令，见 [namespace token](api.md#namespace-token)。
 - **namespace token 不能单独作废。** 所以有效期要短，见 [namespace token](api.md#namespace-token)。
 - **工具的结果会影响模型。** 命令下载的内容和工作区里的文件可能含有写给模型的指令。通过 [MCP](api.md#mcp) 连接的程序往往还有别的工具，例如在用户的电脑上执行命令，runtime 的沙箱管不到它们。

@@ -99,6 +99,36 @@ async fn files_can_be_managed_without_bash() {
     assert_eq!(list, json!({"ok": true, "entries": [], "truncated": false}));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_directories_are_not_shown_as_empty() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let state = test_state();
+    let workspace = workspace_with(&state, &[("a.txt", ""), ("locked/file", "")]);
+    let app = app(state);
+    // In the second case only the names can be read, but nothing about the files.
+    for mode in [0o000, 0o400] {
+        let set_mode = |mode| {
+            let permissions = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(workspace.join("locked"), permissions).unwrap();
+        };
+        set_mode(mode);
+        let tree = ok(&app, "/v1/list", json!({"recursive": true})).await;
+        let page = ok(&app, "/v1/list", json!({})).await;
+        let locked = code(&app, "/v1/list", json!({"path": "locked"})).await;
+        set_mode(0o700);
+        assert_eq!(paths(&tree), ["/workspace/a.txt", "/workspace/locked"]);
+        assert_eq!(tree["truncated"], true, "{mode:o}");
+        assert_eq!(paths(&page), paths(&tree));
+        assert_eq!(page["truncated"], false);
+        assert_eq!(locked, error(ErrorCode::PermissionDenied), "{mode:o}");
+    }
+}
+
 #[tokio::test]
 async fn pages_of_a_large_directory_are_complete() {
     let state = test_state();
@@ -653,6 +683,15 @@ async fn concurrent_changes_keep_the_size_correct() {
     for task in tasks {
         task.await.unwrap();
     }
+    // If the writes were always in the way of the moves, nothing has been in the trash yet.
+    ok(
+        &app,
+        "/v1/write",
+        json!({"path": "last/file", "content": "x"}),
+    )
+    .await;
+    let delete = json!({"path": "last", "recursive": true});
+    assert_eq!(ok(&app, "/v1/delete", delete).await["removed"], true);
     assert_eq!(budget.used_bytes(), quota::size_on_disk(&workspace));
     wait_until("the trash is emptied", || {
         is_empty(&root.join(".runtime-trash"))

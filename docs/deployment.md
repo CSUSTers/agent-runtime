@@ -183,8 +183,8 @@ sudo systemctl enable --now agent-runtime
 - 例如 4 条命令，每条 2 GiB 和 2 核：`AGENT_RUNTIME_COMMAND_MEMORY_MAX_BYTES=2147483648`、`AGENT_RUNTIME_COMMAND_CPU_QUOTA_US=200000`，再加上 `DEPLOY_MEMORY=9g` 和 `DEPLOY_CPUS=8`。
 - 上限太小、放不下一条命令时，只有 bash 不可用，原因里写着需要多少。
 - 命令实际用了多少 CPU 和内存，看 [trace](configuration.md#trace) 里的 `cpu_ms` 和 `memory_peak_bytes`，再决定每条命令的上限。
-- N 大于 1 时，后台命令合计最多同时运行 N − 1 条，总有一个位置留给 `/v1/bash`。
-- 多个用户共用一个 runtime 时，用 `AGENT_RUNTIME_MAX_COMMANDS_PER_NAMESPACE` 限制每个 namespace，否则一个用户可以占用所有 N 个位置。后台命令也算在内，所以 `AGENT_RUNTIME_EXEC_MAX_PER_NAMESPACE` 要更小，用户自己的后台命令才不会挡住他的其他命令。例如 N = 3 时，前者是 2，后者是 1。
+- 后台命令也占用这 N 个位置，默认最长一小时。它们占满时，`/v1/bash` 只能排队，等不到就返回 `too_many_commands`。
+- 多个用户共用一个 runtime 时，用 `AGENT_RUNTIME_MAX_COMMANDS_PER_NAMESPACE` 限制每个 namespace，否则一个用户可以占用所有 N 个位置。后台命令也算在内。例如 N = 3 时设为 2，一个用户就不能单独占满，但是两个用户合起来仍然可以。
 - 允许 swap 时，runtime 的内存也可能被换到磁盘上，其中有 token 和签名密钥。磁盘没有加密时不要允许。
 - 正在运行的后台命令的输出没有留出来。调大 `AGENT_RUNTIME_EXEC_OUTPUT_BYTES` 时，自己再加一些内存。
 - 文件描述符的软上限决定连接数，compose 文件和单元里是 4096。

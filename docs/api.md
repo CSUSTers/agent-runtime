@@ -108,7 +108,7 @@ curl -s http://localhost:8080/v1/tools/call \
 - **由宿主程序决定的内容**：`env`、`skill_env`、`fetch_policy` 和 `fetch_credentials` 的含义和 `/v1/bash` 相同，只有 `bash` 使用它们。它们和 `namespace` 都不在参数格式里，模型写进 `arguments` 时会被拒绝。
 - **访问外网**：调用时写了 `fetch_policy`，读取列表时也要写同一个值，例如 `/v1/tools?fetch_policy=none`。这样 `bash` 的说明才和实际一致。
 - **`cwd`**：请求里的 `cwd` 是相对路径的起点，也是命令开始的目录。工具的说明里写的总是默认的 `/workspace`，所以使用别的目录时，要在提示词里告诉模型。
-- **模型的错误**：例如参数不对，或者文件不存在。模型看到原因就能改正，所以状态码是 200，`is_error` 是 `true`，`code` 是[错误码](#错误)，`text` 是原因，同样发给模型。命令只要运行过，`is_error` 就是 `false`，不管退出码是多少。
+- **模型的错误**：例如参数不对，或者文件不存在。模型看到原因就能改正，所以状态码是 200，`is_error` 是 `true`，`code` 是[错误码](#错误)，`text` 是原因，同样发给模型。名额不够，而这个 namespace 还有后台命令在运行时，也是这样，`text` 里有它们的 `exec_id`，模型可以终止不用的。命令只要运行过，`is_error` 就是 `false`，不管退出码是多少。
 - **其他错误**由宿主程序处理，和其他接口一样返回 4xx 或 5xx，见[错误](#错误)。
 - **`result`** 是所用接口的完整回答，给宿主程序用，例如退出码和用掉的 CPU 时间。程序不要分析 `text`，它的文字可能改写。
 - **HTTP 超时**和没有写时限的 `/v1/bash` [一样计算](#查询限制和可用的程序)，而且要超过 30 秒：`bash_output` 最多等这么久。
@@ -155,7 +155,7 @@ runtime 因为这些请求头拒绝请求时，状态码仍然是 200，原因�
   "version": "0.2.1",
   "max_output_chars": 12000,
   "commands": {"timeout_ms": 120000, "queue_ms": 30000, "max_concurrent": 3, "max_per_namespace": 2, "memory_bytes": 268435456, "processes": 64},
-  "exec": {"timeout_ms": 3600000, "idle_timeout_ms": 600000, "max_per_namespace": 2, "output_bytes": 1048576, "retention_ms": 300000},
+  "exec": {"timeout_ms": 3600000, "idle_timeout_ms": 600000, "output_bytes": 1048576, "retention_ms": 300000},
   "files": {"max_json_body_bytes": 2097152, "max_read_bytes": 268435456, "max_write_bytes": 268435456, "namespace_max_bytes": 1073741824},
   "fetch": {"default_policy": "public"},
   "programs": ["bash", "git", "jq", "python3"]
@@ -330,7 +330,6 @@ curl -sf http://localhost:8080/v1/workspaces/export \
 | `bash_disabled` | 501 | `false` | runtime 的配置关闭了 bash，不要重试。文件接口可用 |
 | `bash_unavailable` | 503 | `true` | 等待恢复。文件接口仍然可用 |
 | `exec_not_found` | 404 | `false` | 重新创建。编号不存在、属于别的 namespace、已经过了保留时间，或者 runtime 重启过 |
-| `too_many_execs` | 429 | `false` | 终止这个 namespace 里不用的后台命令，或者等它们结束 |
 | `exec_exited`、`stdin_closed` | 409 | `false` | 不要再写标准输入。用 `/v1/exec/output` 查看结果 |
 | `skills_invalid` | 500 | `false` | 通知运维：skills 目录里有不合格的内容 |
 | `runtime_env_*` | 400 | `false` | 修改 `env` 或 `skill_env`。变量名合法时，`error` 里有变量名，例如 `runtime_env_reserved: PATH`；没有变量的值 |
@@ -423,14 +422,13 @@ api /v1/exec/output '{"namespace": "user-1", "run_id": "run-1", "exec_id": "5f0c
 
 | 限制 | 默认值 | 环境变量 |
 | --- | --- | --- |
-| 每个 namespace 同时运行的数量。超出时返回 `too_many_execs` | 2 | `AGENT_RUNTIME_EXEC_MAX_PER_NAMESPACE` |
 | 最长运行时间。请求里可以写更短的 `timeout` | 1 小时 | `AGENT_RUNTIME_EXEC_TIMEOUT_SECS` |
 | 空闲时间：没有人读输出，也没有人写标准输入。`/v1/exec/list` 不算使用 | 10 分钟 | `AGENT_RUNTIME_EXEC_IDLE_SECS`，0 表示不限制 |
 | 输出缓冲区，两个输出流合计，包括少量管理开销 | 1 MiB | `AGENT_RUNTIME_EXEC_OUTPUT_BYTES` |
 | 结束之后还能读取的时间 | 5 分钟 | `AGENT_RUNTIME_EXEC_RETENTION_SECS` |
 | 已经结束、还能读取的数量，所有 namespace 合计。超出时先删除最早结束的 | 64 | `AGENT_RUNTIME_EXEC_MAX_ENDED` |
 
-- 后台命令和 `/v1/bash` 共用同时运行的命令数。所有 namespace 的后台命令合计总是给 `/v1/bash` 留出一个名额，除非总共只有一个。没有名额时先排队，等不到就返回 `too_many_commands`。
+- 后台命令和 `/v1/bash` 共用同时运行的命令数，总数和每个 namespace 的上限都一样，没有给 `/v1/bash` 留出名额。没有名额时先排队，等不到就返回 `too_many_commands`。后台命令可能占用名额很久，所以不用的要终止。
 - 没有累计 CPU 时间的上限，只有时限和 CPU 速率的限制。
 - `fetch` 的次数和并发按一条后台命令计算，所以一个很长的会话可能用完次数。
 
@@ -493,7 +491,7 @@ proot 只用来兼容不能创建 user namespace 的系统，而且只适合互�
 
 - `/v1/read` 和 `/v1/grep` 返回的 `bytes` 总是 0。
 - `/v1/grep` 的正则表达式有语法错误时，把它当作普通文字搜索。
-- `/v1/grep` 的 `truncated` 为 true 时，没有结果不代表工作区里没有这个内容。`truncated_by` 说明原因，`output` 的末尾也有同样的说明。这时可以缩小 `path` 再搜索。
+- `/v1/grep` 的 `truncated` 为 true 时，没有结果不代表工作区里没有这个内容。`truncated_by` 说明原因，`output` 的末尾也有同样的说明。这时可以缩小 `path` 再搜索。原因是 `unreadable` 时，有文件或目录读不了，例如没有读权限，缩小 `path` 没有用。
 - `/v1/grep` 按 UTF-8 编码的字节匹配，所以用中文搜索时找不到 GBK 等其他编码的文件里的同一个词。
 - `timeout` 可以写秒数，或者带单位 `ms`、`s`、`m`、`h` 的数，例如 `1.5s`、`1m30s`。也可以用整数字段 `timeout_ms`，两者只能写一个。超过上限的值按上限执行，其他写法返回 400。
 - 同时运行的命令有总的上限，每个 namespace 也可以有上限，超出的先排队。排队的时间不计入命令的 `timeout`，[客户端的超时](#查询限制和可用的程序)要留出这段时间。

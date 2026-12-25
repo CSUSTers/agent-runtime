@@ -248,7 +248,6 @@ async fn no_description_is_too_long_for_a_model() {
     state.max_output_chars = 1024 * 1024;
     state.command_timeout = DAY;
     state.execs = BackgroundExecs::new(ExecLimits {
-        max_per_namespace: 1024,
         timeout: DAY,
         idle_timeout: Some(DAY),
         ..Default::default()
@@ -787,6 +786,31 @@ mod commands {
     }
 
     #[tokio::test]
+    async fn calls_for_output_do_not_wait_for_each_other() {
+        let state = test_state();
+        let workspace = test_workspace(&state, "ns");
+        let app = app(state);
+        let id = start(&app, "until test -e end; do sleep 0.01; done").await;
+        let with_wait = |seconds: u64| {
+            let mut arguments = id.clone();
+            arguments["wait_seconds"] = json!(seconds);
+            arguments
+        };
+        let (long, short) = (with_wait(30), with_wait(0));
+        let at_once = async {
+            let answer = use_tool(&app, "bash_output", &short);
+            let answer = timeout(Duration::from_secs(10), answer).await;
+            std::fs::write(workspace.join("end"), "").unwrap();
+            answer.expect("it waits for the other call")
+        };
+        // The long one is polled first, so it waits when the other one arrives.
+        let long = use_tool(&app, "bash_output", &long);
+        let (long, at_once) = tokio::join!(biased; long, at_once);
+        assert_eq!(at_once["text"], "[still running]");
+        assert_eq!(long["text"], "[exit code 0]");
+    }
+
+    #[tokio::test]
     async fn long_output_in_the_background_comes_in_parts() {
         let mut state = test_state();
         let execs = state.execs.clone();
@@ -820,18 +844,21 @@ mod commands {
     #[tokio::test]
     async fn background_commands_are_limited_and_can_be_stopped() {
         let mut state = test_state();
-        state.execs = BackgroundExecs::new(ExecLimits {
-            max_per_namespace: 1,
-            ..Default::default()
-        });
+        let supervisor = CommandSupervisor::test_direct()
+            .with_max_concurrent(3, Duration::from_millis(20))
+            .with_max_per_namespace(1);
+        state.bash_health = supervisor.health();
+        state.command_supervisor = Some(supervisor);
         let app_with_limit = app(state.clone());
         let id = start(&app_with_limit, "sleep 1000").await;
-        let second = json!({"command": "true", "background": true});
-        let answer = use_tool(&app_with_limit, "bash", &second).await;
-        assert_eq!(answer["code"], "too_many_execs", "{answer}");
-        // The model may have forgotten it.
-        let text = answer["text"].as_str().unwrap();
-        assert!(text.ends_with(id["exec_id"].as_str().unwrap()), "{text}");
+        for background in [false, true] {
+            let second = json!({"command": "true", "background": background});
+            let answer = use_tool(&app_with_limit, "bash", &second).await;
+            assert_eq!(answer["code"], "too_many_commands", "{answer}");
+            // The model may have forgotten it.
+            let text = answer["text"].as_str().unwrap();
+            assert!(text.ends_with(id["exec_id"].as_str().unwrap()), "{text}");
+        }
 
         let result = assert_text(&app_with_limit, "bash_stop", id.clone(), "Stopped.").await;
         assert_eq!(result["termination"], "stopped");

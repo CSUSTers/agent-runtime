@@ -108,8 +108,7 @@ fn what_is_cut_off_comes_with_the_next_read() {
     for (stream, text) in parts {
         output.push(stream, text.as_bytes());
     }
-    // A character has at most 4 bytes.
-    for limit in 4..30 {
+    for limit in 1..30 {
         let mut cursor = OutputCursor::default();
         let mut texts = [String::new(), String::new()];
         let mut has_more = true;
@@ -123,7 +122,8 @@ fn what_is_cut_off_comes_with_the_next_read() {
                 texts[stream as usize].push_str(&chunk);
                 assert!(stream == Stdout || texts[0].starts_with("a汉é"), "{limit}");
             }
-            assert!((1..=limit).contains(&len), "{limit}: {len}");
+            // A character has at most 4 bytes.
+            assert!((1..=limit.max(4)).contains(&len), "{limit}: {len}");
             cursor = read.next;
         }
         assert_eq!(texts, ["a汉éend", "error 😀"], "{limit}");

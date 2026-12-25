@@ -71,19 +71,33 @@ async fn incomplete_search_tells_the_reason() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn unreadable_directory_does_not_end_the_search() {
+async fn unreadable_files_and_directories_are_reported_and_do_not_end_the_search() {
     use std::os::unix::fs::PermissionsExt as _;
 
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
     let (state, workspace) = workspace_with_match();
-    let locked = workspace.join("locked");
-    std::fs::create_dir(&locked).unwrap();
-    let set_mode = |mode| {
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
-    };
-    set_mode(0o000);
-    let result = grep(state, "/workspace").await;
-    set_mode(0o700);
-    assert_eq!(result.output, MATCH);
+    std::fs::create_dir(workspace.join("directory")).unwrap();
+    std::fs::write(workspace.join("file"), "needle").unwrap();
+    for name in ["directory", "file"] {
+        let set_mode = |mode| {
+            let permissions = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(workspace.join(name), permissions).unwrap();
+        };
+        set_mode(0o000);
+        let path = "/workspace";
+        let result = grep_without(state.clone(), path, &["directory", "file"]).await;
+        assert_eq!(result.output, MATCH);
+        assert!(!result.truncated);
+        let other = if name == "file" { "directory" } else { "file" };
+        let result = grep_without(state.clone(), path, &[other]).await;
+        set_mode(0o700);
+        assert!(result.output.starts_with(MATCH), "{}", result.output);
+        assert!(result.output.contains("could not be read"), "{name}");
+        assert!(result.truncated);
+        assert_eq!(result.truncated_by, [SearchLimit::Unreadable], "{name}");
+    }
 }
 
 #[tokio::test]

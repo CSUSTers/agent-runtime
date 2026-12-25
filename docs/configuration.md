@@ -72,7 +72,7 @@
 | 变量 | 默认值 | 允许的值 | 含义 |
 | --- | --- | --- | --- |
 | `AGENT_RUNTIME_COMMAND_TIMEOUT_SECS` | `120` | 1–86400 | `/v1/bash` 最长运行多少秒，请求里没有写时也用它。通过 [MCP](api.md#mcp) 最多 50 秒 |
-| `AGENT_RUNTIME_MAX_CONCURRENT_COMMANDS` | 按父 cgroup 的进程数和内存计算 | 1–1024 | 同时运行的命令数，包括后台命令。大于 1 时，后台命令合计至少留出一个 |
+| `AGENT_RUNTIME_MAX_CONCURRENT_COMMANDS` | 按父 cgroup 的进程数和内存计算 | 1–1024 | 同时运行的命令数，包括后台命令 |
 | `AGENT_RUNTIME_MAX_COMMANDS_PER_NAMESPACE` | 没有，这时不限制 | 1–1024 | 一个 namespace 同时运行的命令数，包括后台命令。有多个 namespace 时应该设置，否则其中一个可以用完上一项 |
 | `AGENT_RUNTIME_COMMAND_QUEUE_SECS` | `30` | 0–600 | 因为以上两项而排队时，一共最多等多少秒，之后返回 429 |
 | `AGENT_RUNTIME_COMMAND_PIDS_MAX` | `64` | ≥ 1 | 进程和线程数 |
@@ -93,7 +93,6 @@
 | --- | --- | --- | --- |
 | `AGENT_RUNTIME_EXEC_TIMEOUT_SECS` | `3600` | 1–86400 | 最长运行多少秒，请求里没有写时也用它 |
 | `AGENT_RUNTIME_EXEC_IDLE_SECS` | `600` | 0–86400 | 这么久没有人读输出或写输入，就终止它。0 表示不终止 |
-| `AGENT_RUNTIME_EXEC_MAX_PER_NAMESPACE` | `2` | 1–1024 | 一个 namespace 同时运行的数量 |
 | `AGENT_RUNTIME_EXEC_OUTPUT_BYTES` | `1048576` | 1–16777216 | 每条命令的输出缓冲区，在 runtime 的内存里 |
 | `AGENT_RUNTIME_EXEC_RETENTION_SECS` | `300` | 1–86400 | 结束之后多久还能读输出 |
 | `AGENT_RUNTIME_EXEC_MAX_ENDED` | `64` | 1–1024 | 最多保留多少条已经结束的命令 |

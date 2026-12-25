@@ -20,8 +20,8 @@ use crate::{
     workspace_budget::RunningCommand,
     workspace_fs::{
         VirtualTarget, join_virtual_path, namespace_workspace, open_skills_dir_nofollow,
-        open_workspace_dir_nofollow, open_workspace_namespace_nofollow, reject_skills_dotenv,
-        resolve_virtual_target, workspace_host_path, workspace_relative_path,
+        open_workspace_dir_nofollow, open_workspace_namespace_nofollow, resolve_virtual_target,
+        workspace_host_path, workspace_relative_path,
     },
 };
 use std::{
@@ -206,7 +206,7 @@ pub(crate) async fn start_command(
     })?;
 
     let slot = tokio::select! {
-        slot = supervisor.command_slot(runtime_identity.namespace_key(), options.background) => {
+        slot = supervisor.command_slot(runtime_identity.namespace_key()) => {
             slot.map_err(|error| supervisor_runtime_error(&state.bash_health, error))?
         }
         _ = canceled.wait_for(|canceled| *canceled) => {
@@ -412,7 +412,6 @@ async fn prepare_bash_cwd(
             Ok((host_cwd, virtual_cwd))
         }
         VirtualTarget::Skills(components) => {
-            reject_skills_dotenv(&components)?;
             let skills_root = state.skills_root.clone().ok_or_else(|| {
                 RuntimeError::new(ErrorCode::PathNotFound, "skills root is disabled")
             })?;
@@ -429,7 +428,10 @@ async fn prepare_bash_cwd(
     }
 }
 
-fn supervisor_runtime_error(health: &BashHealth, error: SupervisorError) -> RuntimeError {
+pub(crate) fn supervisor_runtime_error(
+    health: &BashHealth,
+    error: SupervisorError,
+) -> RuntimeError {
     let code = match &error {
         SupervisorError::TooLarge(_) => ErrorCode::CommandTooLarge,
         SupervisorError::Unavailable(_) => {

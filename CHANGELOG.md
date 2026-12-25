@@ -9,7 +9,7 @@
 - `/v1/tools` 和 `/v1/tools/call`：给模型用的工具，可以执行命令、读写和搜索文件。宿主程序只要在模型和 runtime 之间转发，不用自己写说明和参数格式，见[给模型的工具](docs/api.md#给模型的工具)。
 - `/mcp`：支持 MCP（Model Context Protocol）的程序，例如用户电脑上的编辑器，不用写代码就能使用这些工具，见 [MCP](docs/api.md#mcp)。
 - 后台命令 `/v1/exec`：读输出、写标准输入、终止和列表，见[后台命令](docs/api.md#后台命令)。
-- 可以限制每个 namespace 同时运行的命令数。总共不止一个名额时，后台命令总是给短的命令留出一个。响应和 trace 里有每条命令用掉的 CPU 时间和内存，见[命令怎样结束](docs/api.md#命令怎样结束)。
+- 可以限制每个 namespace 同时运行的命令数，包括后台命令。响应和 trace 里有每条命令用掉的 CPU 时间和内存，见[命令怎样结束](docs/api.md#命令怎样结束)。
 - 文件接口 `/v1/list`、`/v1/stat`、`/v1/delete` 和 `/v1/move`。`/v1/read` 可以按行读取，`/v1/read_bytes` 可以读取一段，`/v1/edit` 可以替换一段文字，写入时可以用 `expected_sha256` 防止覆盖别人的修改。
 - 用单独的 token 列出、删除和导出工作区。可以限制每个工作区的[大小](docs/api.md#配额)，所有工作区用同一个值。可以自动删除长时间没有使用的工作区。
 - `/v1/tokens` 签发只能用于一个 namespace、会过期的 token，可以交给用户电脑上的程序，见 [namespace token](docs/api.md#namespace-token)。

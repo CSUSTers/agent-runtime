@@ -59,21 +59,11 @@ fn spawn_direct(
     env: Vec<(String, String)>,
     stdin: Stdio,
 ) -> Result<Child, SupervisorError> {
-    let spec = ExecSpec {
-        sandbox: ExecSandboxSpec::default(),
-        cgroup_procs: PathBuf::new(),
-        program: target.program,
-        args: target.args,
-        cwd: target.cwd,
-        env,
-        rlimits: RlimitSpec::approved_defaults(),
-    };
-    spec.to_config()?;
-    let mut command = Command::new(spec.program);
-    command.args(spec.args);
-    command.current_dir(spec.cwd);
+    let mut command = Command::new(target.program);
+    command.args(target.args);
+    command.current_dir(target.cwd);
     command.env_clear();
-    command.envs(spec.env);
+    command.envs(env);
     command.stdin(stdin);
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());

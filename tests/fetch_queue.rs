@@ -86,48 +86,27 @@ async fn requests_beyond_the_concurrency_wait_for_their_turn() {
 }
 
 #[tokio::test]
-async fn the_configured_limits_of_the_command_apply() {
-    let command = Command::new(3, 4);
-    let mut locals = (0..4)
-        .map(|_| command.request(LONG_MS).unwrap())
-        .collect::<Vec<_>>();
+async fn the_configured_concurrency_applies() {
+    let command = Command::new(3, 20);
+    let _locals = [(); 4].map(|()| command.request(LONG_MS).unwrap());
     let mut brokers = Vec::new();
     for _ in 0..3 {
         brokers.push(timeout(LONG, command.accept()).await.unwrap());
     }
     assert_quiet(&command).await;
-
-    // The runtime takes four requests and then closes its end. A process that another test starts
-    // can keep a copy of it open for a moment.
-    let refused = timeout(LONG, async {
-        loop {
-            match command.request(LONG_MS) {
-                Ok(_) => tokio::task::yield_now().await,
-                Err(error) => break error,
-            }
-        }
-    });
-    let error = refused.await.expect("the runtime still takes requests");
-    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
-    assert_quiet(&command).await;
-
-    drop(locals.drain(..));
     command.launch.lifecycle.revoke_and_wait().await.unwrap();
 }
 
+/// Only the broker counts the requests, and it does not see these.
 #[tokio::test]
-async fn malformed_requests_count_as_well() {
-    let command = Command::new(2, 3);
+async fn malformed_requests_do_not_count() {
+    let command = Command::new(2, 1);
     let (_local, transferred) = UnixStream::pair().unwrap();
     for _ in 0..3 {
         command.send_packet(b"{}", &[transferred.as_fd()]).unwrap();
     }
-    let refused = timeout(LONG, async {
-        while command.send_packet(b"{}", &[transferred.as_fd()]).is_ok() {
-            tokio::task::yield_now().await;
-        }
-    });
-    refused.await.expect("the runtime still takes requests");
+    let _local = command.request(LONG_MS).unwrap();
+    timeout(LONG, command.accept()).await.unwrap();
     command.launch.lifecycle.revoke_and_wait().await.unwrap();
 }
 
@@ -248,32 +227,23 @@ async fn a_request_right_after_an_aborted_one_is_accepted() {
 #[tokio::test]
 async fn the_fetch_command_explains_that_the_requests_are_used_up() {
     let command = Command::new(2, 3);
-    let children = (0..8)
-        .map(|_| command.fetch(&["https://public.example/"]).spawn().unwrap())
-        .collect::<Vec<_>>();
-    for _ in 0..3 {
-        let mut broker = timeout(LONG, command.accept()).await.unwrap();
-        answer(&mut broker, &[], b"").await;
-    }
-    let mut succeeded = 0;
-    for child in children {
-        let output = timeout(LONG, child.wait_with_output())
-            .await
-            .unwrap()
-            .unwrap();
-        if output.status.success() {
-            succeeded += 1;
+    let answers = [(); 3].map(|()| response(200, &[], b""));
+    let broker = Broker::new(config(&[]), answers);
+    for number in 1..=5 {
+        let child = command.fetch(&["https://public.example/"]).spawn().unwrap();
+        let accepted = timeout(LONG, command.broker.accept()).await.unwrap();
+        let session = broker.serve(accepted.unwrap().0);
+        let output = timeout(LONG, child.wait_with_output()).await.unwrap();
+        let output = output.unwrap();
+        session.await.unwrap();
+        if number <= 3 {
+            assert!(output.status.success(), "{number}: {output:?}");
             continue;
         }
-        assert_eq!(output.status.code(), Some(69));
+        assert_eq!(output.status.code(), Some(69), "{number}");
         let message = String::from_utf8(output.stderr).unwrap();
-        assert!(message.contains("used up"), "{message}");
+        assert!(message.contains("used all of its 3"), "{message}");
     }
-    assert_eq!(succeeded, 3);
-
-    let late = command.fetch(&["https://public.example/"]).output().await;
-    let message = String::from_utf8(late.unwrap().stderr).unwrap();
-    assert!(message.contains("used up"), "{message}");
     command.launch.lifecycle.revoke_and_wait().await.unwrap();
 }
 

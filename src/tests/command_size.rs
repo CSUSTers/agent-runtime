@@ -1,4 +1,5 @@
 use super::*;
+use crate::{bash::supervisor_runtime_error, exec::SupervisorError};
 
 async fn bash(state: &AppState, command: &str) -> (StatusCode, serde_json::Value) {
     let body = json!({"command": command});
@@ -28,4 +29,13 @@ async fn long_commands_are_accepted_up_to_the_limit_of_the_kernel() {
     assert_eq!(body["code"], "command_too_large");
     assert!(body["error"].as_str().unwrap().contains("131071"), "{body}");
     assert!(state.bash_health.is_ready());
+}
+
+/// The launcher has a limit for the command together with its environment.
+#[test]
+fn command_that_the_launcher_refuses_is_too_large() {
+    let refused = SupervisorError::TooLarge("more than 524288 bytes together".to_string());
+    let error = supervisor_runtime_error(&test_state().bash_health, refused);
+    assert_eq!(error.code, ErrorCode::CommandTooLarge);
+    assert!(error.message.contains("524288 bytes together"));
 }

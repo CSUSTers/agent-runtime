@@ -33,8 +33,6 @@ const MAX_SHOWN_COMMAND_CHARS: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecLimits {
-    /// Execs of one namespace that have not ended.
-    pub max_per_namespace: usize,
     /// The longest timeout, and the one of requests that do not name one.
     pub timeout: Duration,
     /// An exec whose output nobody reads and whose input nobody writes is stopped after this time.
@@ -49,7 +47,6 @@ pub struct ExecLimits {
 impl Default for ExecLimits {
     fn default() -> Self {
         Self {
-            max_per_namespace: 2,
             timeout: Duration::from_secs(3600),
             idle_timeout: Some(Duration::from_secs(600)),
             output_bytes: 1024 * 1024,
@@ -80,7 +77,7 @@ pub(crate) struct Exec {
     /// Its readers are also woken when the exec ends.
     output: Arc<LiveOutput>,
     /// How far [`Self::read_new_output`] has come.
-    position: tokio::sync::Mutex<OutputCursor>,
+    position: Mutex<OutputCursor>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     cancel: watch::Sender<bool>,
     stop_reason: OnceLock<Termination>,
@@ -162,7 +159,7 @@ impl BackgroundExecs {
         lease: NamespaceLease,
     ) -> Result<ExecStatus, RuntimeError> {
         let id = new_command_id()?;
-        let exec = self.register(id, identity.namespace_key(), &req.command)?;
+        let exec = self.register(id, identity.namespace_key(), &req.command);
         let mut caller = CancelOnDrop::new(exec.cancel.clone());
         let (created, wait_until_created) = oneshot::channel();
         tokio::spawn(run(
@@ -181,23 +178,7 @@ impl BackgroundExecs {
         result.map(|()| exec.status())
     }
 
-    fn register(
-        &self,
-        id: String,
-        namespace_key: &str,
-        command: &str,
-    ) -> Result<Arc<Exec>, RuntimeError> {
-        let mut execs = self.lock();
-        let running = execs
-            .iter()
-            .filter(|exec| exec.namespace_key == namespace_key && exec.ended().is_none())
-            .count();
-        if running >= self.limits.max_per_namespace {
-            return Err(RuntimeError::new(
-                ErrorCode::TooManyExecs,
-                format!("{running} execs of this namespace are running, which is the limit"),
-            ));
-        }
+    fn register(&self, id: String, namespace_key: &str, command: &str) -> Arc<Exec> {
         let exec = Arc::new(Exec {
             id,
             namespace_key: namespace_key.to_string(),
@@ -213,8 +194,8 @@ impl BackgroundExecs {
                 end: None,
             }),
         });
-        execs.push(Arc::clone(&exec));
-        Ok(exec)
+        self.lock().push(Arc::clone(&exec));
+        exec
     }
 
     pub(crate) fn get(&self, id: &str, namespace_key: &str) -> Result<Arc<Exec>, RuntimeError> {
@@ -495,21 +476,29 @@ impl Exec {
         whole_characters: bool,
         wait: Duration,
     ) -> Result<(ExecStatus, NewOutput), RuntimeError> {
+        let read = |has_ended| self.output.read(cursor, whole_characters, has_ended);
+        self.wait_for_output(wait, read).await
+    }
+
+    /// Calls `read` until it returns something new or the exec has ended. It is told whether the
+    /// exec has ended.
+    async fn wait_for_output(
+        &self,
+        wait: Duration,
+        mut read: impl FnMut(bool) -> Option<NewOutput>,
+    ) -> Result<(ExecStatus, NewOutput), RuntimeError> {
         self.keep_for(wait);
         let deadline = tokio::time::Instant::now() + wait;
         let mut changed = self.output.subscribe();
         loop {
             let status = self.status();
             let has_ended = status.termination.is_some();
-            let output = self
-                .output
-                .read(cursor, whole_characters, has_ended)
-                .ok_or_else(|| {
-                    RuntimeError::new(
-                        ErrorCode::InvalidArgument,
-                        "cursor is behind the end of the output",
-                    )
-                })?;
+            let output = read(has_ended).ok_or_else(|| {
+                RuntimeError::new(
+                    ErrorCode::InvalidArgument,
+                    "cursor is behind the end of the output",
+                )
+            })?;
             if has_ended
                 || !output.chunks.is_empty()
                 || output.dropped_bytes > 0
@@ -527,11 +516,17 @@ impl Exec {
         limit: usize,
         wait: Duration,
     ) -> Result<(ExecStatus, NewOutput, bool), RuntimeError> {
-        // Held while waiting, so that two calls at once do not return the same output.
-        let mut position = self.position.lock().await;
-        let (status, mut output) = self.read_output(*position, true, wait).await?;
-        let has_more = output.truncate(limit);
-        *position = output.next;
+        let mut has_more = false;
+        let read = |has_ended| {
+            // Held until the position is behind the output, so that two calls at once do not return
+            // the same. Not held while waiting, so that no call waits for another one.
+            let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut output = self.output.read(*position, true, has_ended)?;
+            has_more = output.truncate(limit);
+            *position = output.next;
+            Some(output)
+        };
+        let (status, output) = self.wait_for_output(wait, read).await?;
         Ok((status, output, has_more))
     }
 

@@ -138,8 +138,6 @@ pub(crate) async fn move_path(
     let overwrite = req.overwrite;
     spawn_leased_blocking(use_lease, move |_| {
         let key = identity.namespace_key();
-        // Also makes sure that the namespace exists.
-        open_workspace_file_parent_nofollow(&root, key, &from, false)?;
         let mut replaced = false;
         budget.change_files(key, &host_paths.each_ref().map(|path| &**path), || {
             let old = move_entry(&root, key, &from, &to, overwrite)?;
