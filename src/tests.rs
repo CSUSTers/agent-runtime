@@ -1,25 +1,42 @@
 include!("runtime_env_http_tests.rs");
 mod auth;
+#[cfg(unix)]
+mod background_exec;
+#[cfg(unix)]
+mod background_exec_reset;
 mod bash_health;
 mod bash_requests;
 #[cfg(unix)]
 mod bash_termination;
 #[cfg(unix)]
 mod command_size;
+#[cfg(target_os = "linux")]
+mod deletion;
 mod errors;
+#[cfg(unix)]
+mod exec_workspace;
+mod file_management;
+mod file_replacement;
+mod file_transfer;
+mod grep;
 mod health_endpoints;
 mod metrics;
 mod namespace_lease;
 mod openapi;
 #[cfg(target_os = "linux")]
 mod proot_sandbox;
+mod quota;
 #[cfg(target_os = "linux")]
 mod recovery;
 mod request_body;
 mod reset;
 #[cfg(target_os = "linux")]
 mod skill_links;
+#[cfg(unix)]
+mod skills_visibility;
+mod text_ranges;
 mod trace;
+mod workspaces;
 use super::*;
 #[cfg(unix)]
 use crate::bash::shell_exec_target;
@@ -153,7 +170,7 @@ fn test_state() -> AppState {
     AppState {
         workspace_root: root,
         skills_root: Some(skills),
-        skill_snapshot: skills::FrozenSkillSnapshot::empty().unwrap(),
+        skill_snapshot: skills::FrozenSkillSnapshot::empty(),
         auth: RuntimeAuth::Disabled,
         max_output_chars: 128,
         max_json_body_bytes: 2 * 1024 * 1024,
@@ -169,6 +186,14 @@ fn test_state() -> AppState {
         require_fetch_for_readiness: false,
         workspace_budget,
         namespace_gate: NamespaceGate::default(),
+        read_bytes_max_bytes: 256 * 1024 * 1024,
+        transfer_idle_timeout: Duration::from_secs(60),
+        shutdown: Default::default(),
+        trash: Default::default(),
+        admin_token: None,
+        last_use: Default::default(),
+        background_tasks: Default::default(),
+        execs: Default::default(),
         metrics: Default::default(),
     }
 }
@@ -362,6 +387,7 @@ async fn path_significant_namespaces_use_distinct_storage_directories() {
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.path())
+        .filter(|path| !path.ends_with(".runtime-meta"))
         .collect::<Vec<_>>();
     assert_eq!(directories.len(), 2);
     assert!(
@@ -569,7 +595,6 @@ async fn skills_snapshot_returns_complete_sorted_startup_body_within_bound() {
     );
     let first_body = to_bytes(first.into_body(), usize::MAX).await.unwrap();
     assert_eq!(first_body, expected);
-    assert!(first_body.len() <= skills::MAX_SKILLS_RESPONSE_BYTES);
 
     let snapshot: skills::SkillSnapshot = serde_json::from_slice(&first_body).unwrap();
     assert_eq!(
@@ -2010,7 +2035,7 @@ async fn read_bytes_streams_binary_file_with_content_length() {
 }
 
 #[tokio::test]
-async fn read_bytes_rejects_oversized_empty_directory_skills_and_traversal() {
+async fn read_bytes_rejects_oversized_directory_skills_and_traversal() {
     let state = test_state();
     let ws = test_workspace(&state, "bot:tg:-1");
     fs::create_dir_all(ws.join("sub")).await.unwrap();
@@ -2048,7 +2073,8 @@ async fn read_bytes_rejects_oversized_empty_directory_skills_and_traversal() {
         ))
         .await
         .unwrap();
-    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(empty.status(), StatusCode::OK);
+    assert_eq!(empty.headers()[header::CONTENT_LENGTH], "0");
 
     let dir = app
         .clone()

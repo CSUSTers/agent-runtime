@@ -11,7 +11,7 @@ async fn start_runtime(root: &std::path::Path) -> SocketAddr {
     let state = AppState {
         workspace_root: workspace_budget.root().to_path_buf(),
         skills_root: None,
-        skill_snapshot: FrozenSkillSnapshot::empty().unwrap(),
+        skill_snapshot: FrozenSkillSnapshot::empty(),
         auth: RuntimeAuth::Token(agent_runtime::fetch_protocol::SecretString::new("secret")),
         max_output_chars: 1024,
         max_json_body_bytes: 1024,
@@ -24,6 +24,14 @@ async fn start_runtime(root: &std::path::Path) -> SocketAddr {
         require_fetch_for_readiness: false,
         workspace_budget,
         namespace_gate: NamespaceGate::default(),
+        read_bytes_max_bytes: 1024,
+        transfer_idle_timeout: Duration::from_secs(60),
+        shutdown: Default::default(),
+        trash: Default::default(),
+        admin_token: None,
+        last_use: Default::default(),
+        background_tasks: Default::default(),
+        execs: Default::default(),
         metrics: Default::default(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

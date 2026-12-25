@@ -37,15 +37,10 @@ fn helper_environment_uses_final_environment_policy() {
         ("HOME".to_string(), "/tmp".to_string()),
         ("AGENT_FETCH_CONTROL_FD".to_string(), "4".to_string()),
         ("APP_LITERAL".to_string(), "fixture-value".to_string()),
+        ("HTTPS_PROXY".to_string(), "http://127.0.0.1:1".to_string()),
     ])
     .unwrap();
-    for name in [
-        "LD_PRELOAD",
-        "BASH_ENV",
-        "ENV",
-        "PROOT_HIDDEN",
-        "HTTP_PROXY",
-    ] {
+    for name in ["LD_PRELOAD", "BASH_ENV", "ENV", "PROOT_HIDDEN"] {
         let error =
             validate_environment(&[(name.to_string(), "fixture-private".to_string())]).unwrap_err();
         assert!(!error.to_string().contains("fixture-private"));

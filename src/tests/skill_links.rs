@@ -95,3 +95,122 @@ async fn proot_hides_the_targets_of_links() {
     assert!(output.stdout.starts_with("tool\n"), "{output:?}");
     assert!(!output.stdout.contains("secret"), "{output:?}");
 }
+
+#[tokio::test]
+async fn file_endpoints_hide_what_commands_cannot_see() {
+    let (mut state, skills) = skills_with_links();
+    state.max_output_chars = 4096;
+    // `linked` is skipped because its `.env` is a link; the target is in a usable skill.
+    for skill in ["alpha", "beta"] {
+        std::fs::write(skills.join(skill).join("SKILL.md"), "Description\n").unwrap();
+    }
+    std::fs::remove_file(skills.join("beta/.env")).unwrap();
+    std::fs::remove_file(skills.join("alpha/.env")).unwrap();
+    std::fs::write(skills.join("alpha/token"), "token-secret\n").unwrap();
+    std::fs::create_dir(skills.join("linked")).unwrap();
+    std::fs::write(skills.join("linked/SKILL.md"), "Description\n").unwrap();
+    symlink("../alpha/token", skills.join("linked/.env")).unwrap();
+    symlink("../shared", skills.join("beta/config/dir.env")).unwrap();
+    std::fs::create_dir(skills.join("beta/more")).unwrap();
+    symlink("../shared", skills.join("beta/more/.env")).unwrap();
+    state.skill_snapshot = skills::FrozenSkillSnapshot::load(Some(&skills)).unwrap();
+    assert_eq!(state.skill_snapshot.snapshot().skills.len(), 2);
+    let hidden = [
+        "alpha/token",
+        "beta/config/prod.env",
+        "beta/shared",
+        "linked",
+    ];
+    assert_eq!(masks(&state).await.unwrap(), hidden);
+
+    let app = app(state);
+    let post = async |endpoint: &str, path: &str| {
+        let body = json!({"path": path, "pattern": "secret", "recursive": true});
+        call(&app, endpoint, body).await
+    };
+    for path in hidden.iter().chain(&["beta/shared/key"]) {
+        for endpoint in ["/v1/read", "/v1/grep", "/v1/list", "/v1/stat"] {
+            let (status, body) = post(endpoint, &format!("/skills/{path}")).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{endpoint} {path} {body}");
+        }
+    }
+    let (_, found) = post("/v1/grep", "/skills").await;
+    assert!(found.get("output").is_none(), "{found}");
+    let (_, list) = post("/v1/list", "/skills").await;
+    let paths = list["entries"].as_array().unwrap().iter();
+    let files = paths
+        .filter(|entry| entry["type"] == "file")
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        files,
+        [
+            "/skills/alpha/SKILL.md",
+            "/skills/alpha/tool",
+            "/skills/beta/SKILL.md"
+        ]
+    );
+    let (status, _) = post("/v1/read", "/skills/alpha/tool").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn targets_of_dotenv_links_are_hidden_wherever_the_link_is() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut state = test_state();
+    state.bash_sandbox.effective = BashSandboxMode::Namespace;
+    let skills = state.skills_root.clone().unwrap();
+    for (link, target) in [
+        ("alpha/config", "alpha/first"),
+        ("not_a_skill/a/b", "alpha/second"),
+        (".other/a/b", "alpha/third"),
+    ] {
+        std::fs::create_dir_all(skills.join(link)).unwrap();
+        std::fs::write(skills.join(target), "secret\n").unwrap();
+        let up = "../".repeat(Path::new(link).components().count());
+        symlink(format!("{up}{target}"), skills.join(link).join(".env")).unwrap();
+    }
+    std::fs::write(skills.join("alpha/SKILL.md"), "Description\n").unwrap();
+    let locked = skills.join("not_a_skill/locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    state.skill_snapshot = skills::FrozenSkillSnapshot::load(Some(&skills)).unwrap();
+
+    let masks = masks(&state).await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        masks.unwrap(),
+        [
+            ".other",
+            "alpha/first",
+            "alpha/second",
+            "alpha/third",
+            "not_a_skill"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn links_in_a_hidden_directory_cause_no_error() {
+    let mut state = test_state();
+    state.bash_sandbox.effective = BashSandboxMode::Namespace;
+    let skills = state.skills_root.clone().unwrap();
+    std::fs::create_dir(skills.join("alpha")).unwrap();
+    std::fs::write(skills.join("alpha/SKILL.md"), "Description\n").unwrap();
+    std::fs::write(skills.join("alpha/shared"), "secret\n").unwrap();
+    let repository = skills.join("My_Repository");
+    std::fs::create_dir(&repository).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(repository.join("socket")).unwrap();
+    // More links than the number of paths that can be hidden.
+    for index in 0..600 {
+        let package = repository.join(format!("package{index}"));
+        std::fs::create_dir(&package).unwrap();
+        let target = ["../socket", "../../alpha/shared"][index % 2];
+        symlink(target, package.join(".env")).unwrap();
+    }
+    state.skill_snapshot = skills::FrozenSkillSnapshot::load(Some(&skills)).unwrap();
+
+    let masks = masks(&state).await.unwrap();
+    assert_eq!(masks, ["My_Repository", "alpha/shared"]);
+}

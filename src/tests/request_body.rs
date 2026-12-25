@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::{StreamExt as _, stream};
 
 async fn post(
     app: &Router,
@@ -101,7 +102,7 @@ async fn problems_in_the_environment_fields_keep_their_own_code() {
         json!({"bash_env_version": -1}),
         json!({"env": {"KEY": ["my-secret"]}}),
         json!({"env": "my-secret"}),
-        json!({"skill_env": [{"source": "bot-local", "name": "my-secret"}]}),
+        json!({"skill_env": [{"source": "my-secret", "name": "demo"}]}),
         json!({"skill_env": "my-secret"}),
     ] {
         let mut body = extra.clone();
@@ -138,4 +139,40 @@ async fn json_limit_is_exact_and_does_not_apply_to_uploads() {
     let upload = upload("ns", "upload.bin", Body::from(vec![0; 5000]));
     let response = app.oneshot(upload).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test(start_paused = true)]
+async fn json_body_can_be_slow_but_not_stop() {
+    let state = test_state();
+    let idle_timeout = state.transfer_idle_timeout;
+    let app = app(state);
+    let write = json!({"namespace": "ns", "run_id": "run", "path": "a.txt", "content": "text"});
+    let parts = write
+        .to_string()
+        .into_bytes()
+        .chunks(10)
+        .map(<[u8]>::to_vec)
+        .collect::<Vec<_>>();
+    let answer_to = async |body| {
+        // More than all pauses together.
+        let limit = idle_timeout * 20;
+        timeout(limit, post(&app, "/v1/write", "application/json", body))
+            .await
+            .expect("a body that stops must not keep the request open")
+    };
+
+    let first = stream::iter([Ok::<_, std::io::Error>(parts[0].clone())]);
+    let stopped = Body::from_stream(first.chain(stream::pending()));
+    let start = tokio::time::Instant::now();
+    let (status, answer) = answer_to(stopped).await;
+    assert_eq!(status, StatusCode::REQUEST_TIMEOUT, "{answer}");
+    assert_eq!(answer["code"], "body_timeout");
+    assert_eq!(start.elapsed(), idle_timeout);
+
+    let slow = Body::from_stream(stream::iter(parts).then(move |part| async move {
+        tokio::time::sleep(idle_timeout - Duration::from_secs(1)).await;
+        Ok::<_, std::io::Error>(part)
+    }));
+    let (status, answer) = answer_to(slow).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
 }

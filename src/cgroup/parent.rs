@@ -29,21 +29,25 @@ pub enum CgroupMode {
 
 impl CgroupMode {
     /// Returns the directory for the cgroups of the commands and the limits of the parent. Without
-    /// `allow_unlimited`, a parent without limits is an error.
+    /// `allow_unlimited`, a parent without limits is an error. The commands leave `output_bytes`
+    /// for the output of ended execs, unless a single command needs that memory.
     pub fn prepare(
         &self,
         limits: &CommandLimits,
         allow_unlimited: bool,
+        output_bytes: u64,
     ) -> Result<(PathBuf, ParentLimits), CgroupError> {
         match self {
             Self::External(topology) => {
-                let parent = topology.validate_runtime(limits, allow_unlimited)?;
+                let mut parent = topology.validate_runtime(limits, allow_unlimited)?;
+                parent.output_bytes = output_bytes;
                 Ok((topology.commands_root.clone(), parent))
             }
             Self::Delegated => {
                 let topology = divide(own_cgroup()?)?;
-                let parent = topology.validate_runtime(limits, allow_unlimited)?;
-                parent.limit_commands(&topology.commands_root)?;
+                let mut parent = topology.validate_runtime(limits, allow_unlimited)?;
+                parent.output_bytes = output_bytes;
+                parent.limit_commands(&topology.commands_root, limits)?;
                 Ok((topology.commands_root, parent))
             }
         }
@@ -115,6 +119,8 @@ pub struct ParentLimits {
     swap_bytes: u64,
     cpu_quota_us: u64,
     cpu_period_us: u64,
+    /// What the runtime needs in addition for the output of ended execs.
+    output_bytes: u64,
 }
 
 impl ParentLimits {
@@ -149,6 +155,7 @@ impl ParentLimits {
             swap_bytes: limit("memory.swap.max", &read("memory.swap.max")?, None)?,
             cpu_quota_us: limit("cpu.max", quota, Some(cores * cpu_period_us))?,
             cpu_period_us,
+            output_bytes: 0,
         })
     }
 
@@ -200,8 +207,12 @@ impl ParentLimits {
     }
 
     /// Keeps the reserve of the runtime free, however many commands run.
-    fn limit_commands(&self, commands_root: &Path) -> Result<(), CgroupError> {
-        let memory = self.memory_bytes - RUNTIME_MEMORY_BYTES;
+    fn limit_commands(
+        &self,
+        commands_root: &Path,
+        limits: &CommandLimits,
+    ) -> Result<(), CgroupError> {
+        let memory = self.command_memory(limits);
         write_control(commands_root, "pids.max", self.command_pids().to_string())?;
         write_control(commands_root, "memory.max", memory.to_string())
     }
@@ -211,10 +222,16 @@ impl ParentLimits {
         self.pids - RUNTIME_PIDS
     }
 
+    fn command_memory(&self, limits: &CommandLimits) -> u64 {
+        (self.memory_bytes - RUNTIME_MEMORY_BYTES)
+            .saturating_sub(self.output_bytes)
+            .max(limits.memory_max_bytes)
+    }
+
     /// How many commands can use all of their processes and memory at the same time.
     pub fn max_concurrent_commands(&self, limits: &CommandLimits) -> u64 {
         let by_pids = self.command_pids() / limits.pids_max;
-        let by_memory = (self.memory_bytes - RUNTIME_MEMORY_BYTES) / limits.memory_max_bytes;
+        let by_memory = self.command_memory(limits) / limits.memory_max_bytes;
         by_pids.min(by_memory).clamp(1, MAX_CONCURRENT_COMMANDS)
     }
 }

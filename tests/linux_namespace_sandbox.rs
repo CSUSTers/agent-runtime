@@ -147,6 +147,10 @@ fn spec(root: &Path, id: &str, cwd: &str, command: &str, policy: LandlockPolicy)
                     relative_path: "sub/.env".into(),
                     kind: DotenvMaskKind::Directory,
                 },
+                DotenvMaskSpec {
+                    relative_path: ".git".into(),
+                    kind: DotenvMaskKind::Directory,
+                },
             ],
             readonly_paths: vec![],
             landlock: policy,
@@ -305,10 +309,12 @@ async fn namespace_probe_and_real_commands() {
     };
     fs::create_dir_all(root.join("workspace/sub")).unwrap();
     fs::create_dir_all(root.join("skills/sub/.env")).unwrap();
+    fs::create_dir(root.join("skills/.git")).unwrap();
     fs::create_dir(root.join("other")).unwrap();
     for name in [
         "skills/sub/.env/secret",
         "skills/.env",
+        "skills/.git/config",
         "other/secret",
         "cgroup.procs",
     ] {
@@ -323,6 +329,7 @@ async fn namespace_probe_and_real_commands() {
         test ! -e /workspace/../other/secret
         test ! -s /skills/.env
         test ! -e /skills/sub/.env/secret
+        test -d /skills/.git && test ! -e /skills/.git/config
         test ! -e /tmp/private
         : > /tmp/private
         : > /dev/null
@@ -352,7 +359,7 @@ async fn namespace_probe_and_real_commands() {
             let ExecSandboxSpec::Namespace(ns) = &mut command.sandbox else {
                 unreachable!()
             };
-            for index in 0..254 {
+            for index in 0..253 {
                 let path = format!("{index}/.env");
                 fs::create_dir(root.join(format!("skills/{index}"))).unwrap();
                 fs::write(root.join("skills").join(&path), b"hidden").unwrap();

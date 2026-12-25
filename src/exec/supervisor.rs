@@ -81,6 +81,8 @@ impl AsyncRead for ErrorExecStatus {
 
 pub struct CommandHandle {
     pub(super) cancel: Option<watch::Sender<bool>>,
+    pub(super) started: oneshot::Receiver<()>,
+    pub(super) stdin: Option<ChildStdin>,
     pub(super) result: Option<JoinHandle<Result<CommandOutput, SupervisorError>>>,
 }
 

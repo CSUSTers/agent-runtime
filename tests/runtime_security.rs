@@ -121,8 +121,9 @@ fn logical_workspace_limit_reserves_replacement_delta_before_mutation() {
 
     let mut reservation = budget.begin_replace(&file).unwrap();
     reservation.reserve_total(10).unwrap();
-    fs::write(&file, b"new-value!").unwrap();
-    reservation.commit();
+    reservation
+        .commit(|| fs::write(&file, b"new-value!"))
+        .unwrap();
     assert_eq!(fs::read(&file).unwrap(), b"new-value!");
 }
 
@@ -174,8 +175,9 @@ fn incremental_replace_does_not_double_count_its_adjacent_temporary_file() {
 
     reservation.reserve_total(10).unwrap();
     fs::write(&temporary, b"1234567890").unwrap();
-    fs::rename(&temporary, &destination).unwrap();
-    reservation.commit();
+    reservation
+        .commit(|| fs::rename(&temporary, &destination))
+        .unwrap();
     assert_eq!(fs::metadata(destination).unwrap().len(), 10);
 }
 

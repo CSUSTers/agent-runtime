@@ -61,15 +61,28 @@ async fn metrics_handler(State(state): State<Arc<AppState>>) -> impl IntoRespons
         "Commands that are running or being cleaned up.",
         state.bash_health.active_command_count(),
     );
-    if let Some(bytes) = state.workspace_budget.last_measured_bytes() {
-        write_value(
-            &mut out,
-            "gauge",
-            "agent_runtime_workspace_bytes",
-            "Size of all workspaces when it was measured last.",
-            bytes,
-        );
-    }
+    let (running, ended) = state.execs.count();
+    write_value(
+        &mut out,
+        "gauge",
+        "agent_runtime_execs_running",
+        "Background commands that have not ended.",
+        running,
+    );
+    write_value(
+        &mut out,
+        "gauge",
+        "agent_runtime_execs_ended",
+        "Background commands that have ended and whose output can still be read.",
+        ended,
+    );
+    write_value(
+        &mut out,
+        "gauge",
+        "agent_runtime_workspace_bytes",
+        "Size of all workspaces as far as it is known.",
+        state.workspace_budget.used_bytes(),
+    );
     write_value(
         &mut out,
         "gauge",

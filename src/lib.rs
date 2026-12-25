@@ -5,11 +5,14 @@ use axum::Router;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub mod audit;
+pub mod background;
 mod bash;
 pub mod cgroup;
 pub mod config;
+mod connection;
 mod duration;
 pub mod error;
 pub mod exec;
@@ -23,6 +26,7 @@ mod http;
 pub mod identity;
 pub mod metrics;
 pub mod namespace_gate;
+mod remove_tree;
 mod runtime_env;
 pub mod runtime_fetch_proxy;
 pub mod runtime_security;
@@ -37,10 +41,15 @@ mod tests;
 pub mod trace;
 pub mod workspace_budget;
 mod workspace_fs;
+pub mod workspace_sweep;
+mod workspaces;
 
 pub use error::RuntimeError;
 pub use http::RuntimeAuth;
+pub use workspace_fs::Trash;
+pub use workspaces::{LastUse, expire_workspaces};
 
+use background::BackgroundExecs;
 use config::{ConfiguredSandboxMode, LandlockPolicy};
 use exec::{BashHealth, CommandSupervisor};
 use metrics::Metrics;
@@ -55,6 +64,8 @@ pub struct AppState {
     pub skills_root: Option<PathBuf>,
     pub skill_snapshot: skills::FrozenSkillSnapshot,
     pub auth: RuntimeAuth,
+    /// For `/v1/workspaces/*`. Without it these endpoints do not exist.
+    pub admin_token: Option<fetch_protocol::SecretString>,
     pub max_output_chars: usize,
     /// Every JSON body is buffered in memory up to this size.
     pub max_json_body_bytes: usize,
@@ -68,6 +79,17 @@ pub struct AppState {
     pub require_fetch_for_readiness: bool,
     pub workspace_budget: WorkspaceBudget,
     pub namespace_gate: NamespaceGate,
+    /// The most that one `/v1/read_bytes` request can return.
+    pub read_bytes_max_bytes: u64,
+    /// A request is aborted when no data of its body arrives for this time.
+    pub transfer_idle_timeout: Duration,
+    /// Aborts the uploads that are still running.
+    pub shutdown: CancellationToken,
+    pub trash: Trash,
+    pub last_use: LastUse,
+    /// Work that goes on after the client has disconnected. Wait for it before the process ends.
+    pub background_tasks: TaskTracker,
+    pub execs: BackgroundExecs,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -197,6 +219,11 @@ pub struct ReadRequest {
     #[serde(flatten)]
     pub common: CommonRequest,
     pub path: String,
+    /// Counted from 1, or from the end when it is negative.
+    #[serde(default)]
+    pub start_line: Option<i64>,
+    #[serde(default)]
+    pub max_lines: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -206,6 +233,10 @@ pub struct ReadBytesRequest {
     pub path: String,
     #[serde(default)]
     pub max_bytes: Option<u64>,
+    #[serde(default)]
+    pub offset: Option<u64>,
+    #[serde(default)]
+    pub length: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -215,6 +246,52 @@ pub struct GrepRequest {
     pub pattern: String,
     #[serde(default)]
     pub path: String,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListRequest {
+    #[serde(flatten)]
+    pub common: CommonRequest,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub recursive: bool,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StatRequest {
+    #[serde(flatten)]
+    pub common: CommonRequest,
+    pub path: String,
+    #[serde(default)]
+    pub sha256: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeleteRequest {
+    #[serde(flatten)]
+    pub common: CommonRequest,
+    pub path: String,
+    #[serde(default)]
+    pub recursive: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MoveRequest {
+    #[serde(flatten)]
+    pub common: CommonRequest,
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -223,6 +300,8 @@ pub struct WriteRequest {
     pub common: CommonRequest,
     pub path: String,
     pub content: String,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -230,7 +309,17 @@ pub struct EditRequest {
     #[serde(flatten)]
     pub common: CommonRequest,
     pub path: String,
-    pub patch: String,
+    #[serde(default)]
+    pub patch: Option<String>,
+    /// Instead of `patch`.
+    #[serde(default)]
+    pub old_string: Option<String>,
+    #[serde(default)]
+    pub new_string: Option<String>,
+    #[serde(default)]
+    pub replace_all: bool,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -254,6 +343,9 @@ pub struct BashRequest {
 pub struct ResetRequest {
     #[serde(flatten)]
     pub common: CommonRequest,
+    /// Otherwise a running exec prevents the reset.
+    #[serde(default)]
+    pub stop_execs: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -268,6 +360,25 @@ pub struct TextResponse {
     pub bytes: usize,
     #[serde(default)]
     pub truncated: bool,
+    /// Of the whole file, only set by reads.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub size: Option<u64>,
+    /// Only set when lines were requested.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub start_line: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub next_line: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub line_truncated: bool,
+    /// Only set when `old_string` was replaced.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub replacements: Option<usize>,
+    /// Why a search is incomplete.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub truncated_by: Vec<scan::SearchLimit>,
+    /// Of the new content, only set by writes and edits.
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub sha256: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -276,6 +387,66 @@ pub struct WriteBytesResponse {
     pub path: String,
     pub bytes_written: u64,
     pub sha256: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileType {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FileInfo {
+    pub path: String,
+    #[serde(rename = "type")]
+    pub file_type: FileType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    pub mtime_ms: i64,
+    /// False when a request cannot name the file. Then `path` is only for people.
+    #[serde(skip_serializing_if = "Clone::clone")]
+    pub addressable: bool,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct ListResponse {
+    pub ok: bool,
+    pub entries: Vec<FileInfo>,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct StatResponse {
+    pub ok: bool,
+    pub exists: bool,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub file_type: Option<FileType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtime_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeleteResponse {
+    pub ok: bool,
+    pub removed: bool,
+    pub bytes_freed: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MoveResponse {
+    pub ok: bool,
+    pub replaced: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -298,12 +469,17 @@ pub struct BashResponse {
 
 #[derive(Debug, Serialize)]
 pub struct StatusResponse {
+    /// 1: `/v1/list`, `/v1/stat`, `/v1/delete`, `/v1/move`, and reading and editing by line and
+    /// text.
+    pub file_api_version: u32,
     pub runtime_env: bool,
     pub bash_env_version: u32,
     pub ok: bool,
     pub version: String,
     pub workspace_root: String,
     pub skills_root: String,
+    /// The other skills and all endpoints work, so these do not affect `ok`.
+    pub skills_skipped: Vec<skills::SkippedSkill>,
     pub bash_sandbox: String,
     pub bash_sandbox_configured: String,
     pub bash_sandbox_landlock_policy: String,

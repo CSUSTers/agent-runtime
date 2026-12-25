@@ -99,7 +99,6 @@ fn invalid_sandbox_file_fails_even_with_environment_overrides() {
     }
     for invalid in [
         "{",
-        r#"["proot","off"]"#,
         r#"{"unknown":1}"#,
         r#"{"bash_sandbox":""}"#,
         r#"{"bash_landlock":"bad"}"#,
@@ -107,13 +106,6 @@ fn invalid_sandbox_file_fails_even_with_environment_overrides() {
         std::fs::write(&path, invalid).unwrap();
         assert!(parse_runtime(&values).is_err(), "{invalid}");
     }
-    let mut bytes = b"{}".to_vec();
-    bytes.resize(64 * 1024, b' ');
-    std::fs::write(&path, &bytes).unwrap();
-    parse_runtime(&values).unwrap();
-    bytes.push(b' ');
-    std::fs::write(&path, bytes).unwrap();
-    assert!(parse_runtime(&values).is_err());
 }
 
 #[test]
@@ -376,8 +368,11 @@ fn roots_are_replaced_by_their_real_paths() {
     assert!(config.workspace_root.is_dir());
     assert_eq!(config.skills_root, Some(base.join("release-1/skills")));
 
-    values.insert("AGENT_RUNTIME_SKILLS_ROOT", path("missing"));
-    parse_runtime(&values).unwrap().resolve_roots().unwrap();
+    values.insert("AGENT_RUNTIME_SKILLS_ROOT", "missing".to_string());
+    let mut config = parse_runtime(&values).unwrap();
+    config.resolve_roots().unwrap();
+    let missing = std::env::current_dir().unwrap().join("missing");
+    assert_eq!(config.skills_root, Some(missing));
 
     std::fs::write(base.join("file"), b"").unwrap();
     values.insert("AGENT_RUNTIME_WORKSPACE_ROOT", path("file"));

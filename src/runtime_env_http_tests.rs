@@ -4,21 +4,23 @@ async fn env_wire_rejections_are_safe_and_precede_launch() {
     state.command_supervisor = None;
     let workspace = state.workspace_root.clone();
     let router = app(state);
-    for (extra, category) in [
+    for (extra, message) in [
         (json!({"env":{"API_KEY":"synthetic-secret"}}), "runtime_env_version"),
         (json!({"bash_env_version":2}), "runtime_env_version"),
-        (json!({"bash_env_version":1,"env":{"PATH":"synthetic-secret"}}), "runtime_env_reserved"),
+        (json!({"bash_env_version":1,"env":{"PATH":"synthetic-secret"}}), "runtime_env_reserved: PATH"),
+        (json!({"bash_env_version":1,"env":{"synthetic-secret":"x"}}), "runtime_env_name"),
         (json!({"bash_env_version":1,"env":{"API_KEY":false}}), "runtime_env_request"),
         (json!({"bash_env_version":1,"skill_env":[{"source":"runtime-global","name":"missing","skill_sha256":"wrong"}]}), "runtime_env_skill"),
         (json!({"bash_env_version":1,"skill_env":[{"source":"runtime-global","name":"missing","skill_sha256":"wrong","env":{"API_KEY":"synthetic-secret"}}]}), "runtime_env_request"),
         (json!({"bash_env_version":1,"skill_env":[{"source":"bot-local","name":"/absolute/path","env":{}}]}), "runtime_env_skill"),
+        (json!({"bash_env_version":1,"skill_env":[{"source":"inline","name":"s","env":{},"synthetic-secret":1}]}), "runtime_env_request"),
     ] {
         let mut request = json!({"namespace":"env-rejected","run_id":"run","command":"echo must-not-run"});
         request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         let response = router.clone().oneshot(request_with_json("/v1/bash", request)).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), json!({"error":category,"code":category}));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), json!({"error":message,"code":message.split(':').next()}));
         assert!(!String::from_utf8_lossy(&body).contains("synthetic-secret"));
     }
     let response = router.clone().oneshot(Request::builder().method("POST").uri("/v1/bash")
@@ -65,9 +67,9 @@ async fn env_http_capability_real_child_precedence_and_request_isolation() {
     let response = router.clone().oneshot(request_with_json("/v1/bash", json!({
         "namespace":"env-real", "run_id":"run-one", "command":command,
         "bash_env_version":1,
-        "env":{"PRIORITY":"base", "LITERAL_MARKER":"${HOME} $(echo not-executed) `id` \\n #literal"},
+        "env":{"PRIORITY":"base", "NODE_ENV":"production", "HTTPS_PROXY":"http://proxy.invalid", "LITERAL_MARKER":"${HOME} $(echo not-executed) `id` \\n #literal"},
         "skill_env":[
-            {"source":"bot-local", "name":"local", "env":{"PRIORITY":"local", "LOCAL_MARKER":"local-synthetic"}},
+            {"source":"inline", "name":"local", "env":{"PRIORITY":"local", "LOCAL_MARKER":"local-synthetic"}},
             {"source":"runtime-global", "name":"global", "skill_sha256":hash}
         ]
     }))).await.unwrap();
@@ -79,6 +81,8 @@ async fn env_http_capability_real_child_precedence_and_request_isolation() {
     assert_eq!(values["PRIORITY"], "base");
     assert_eq!(values["GLOBAL_MARKER"], "global-synthetic");
     assert_eq!(values["LOCAL_MARKER"], "local-synthetic");
+    assert_eq!(values["NODE_ENV"], "production");
+    assert_eq!(values["HTTPS_PROXY"], "http://proxy.invalid");
     assert_eq!(values["LITERAL_MARKER"], "${HOME} $(echo not-executed) `id` \\n #literal");
     assert_eq!(values["AGENT_FETCH_CONTROL_FD"], "4");
     for extras in [json!({}), json!({"env":{},"skill_env":[]}), json!({"env":null,"skill_env":null})] {

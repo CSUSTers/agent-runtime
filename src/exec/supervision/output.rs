@@ -1,8 +1,14 @@
-use super::super::*;
-use std::collections::VecDeque;
+use super::super::{
+    characters::{without_partial_end, without_partial_start},
+    *,
+};
+use std::{collections::VecDeque, pin::pin};
+use tokio_util::sync::CancellationToken;
 
 /// Below this limit there is no room for a marker and two useful parts, so only the start is kept.
 const MIN_LIMIT_FOR_TAIL: usize = 64;
+/// More than enough to empty the pipe of a command that has ended.
+const REST_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub(in crate::exec) struct CollectedOutput {
@@ -11,9 +17,59 @@ pub(in crate::exec) struct CollectedOutput {
     pub(super) dropped_bytes: u64,
 }
 
-/// Reads everything, because a command blocks when nobody empties its pipe, but keeps only the
-/// start and the end: at most `limit` bytes with the marker between them.
-pub(super) async fn collect_output<R>(mut reader: R, limit: usize) -> io::Result<CollectedOutput>
+/// Reads everything, because a command blocks when nobody empties its pipe. `ended` tells that no
+/// process of the command is left.
+pub(super) async fn collect_output<R>(
+    reader: R,
+    stream: OutputStream,
+    mode: OutputMode,
+    ended: CancellationToken,
+) -> io::Result<CollectedOutput>
+where
+    R: AsyncRead + Unpin,
+{
+    match mode {
+        OutputMode::Ends(limit) => collect_ends(reader, limit, ended).await,
+        OutputMode::Live(output) => {
+            read_all(reader, ended, |bytes| output.push(stream, bytes)).await?;
+            Ok(CollectedOutput::default())
+        }
+    }
+}
+
+async fn read_all<R>(
+    mut reader: R,
+    ended: CancellationToken,
+    mut keep: impl FnMut(&[u8]),
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut read_to_end = pin!(async {
+        let mut buffer = [0_u8; OUTPUT_READ_BUFFER_SIZE];
+        loop {
+            match reader.read(&mut buffer).await? {
+                0 => return Ok(()),
+                read => keep(&buffer[..read]),
+            }
+        }
+    });
+    tokio::select! {
+        result = &mut read_to_end => return result,
+        () = ended.cancelled() => {}
+    }
+    // The rest of the output is in the pipe now. The pipe itself can stay open.
+    tokio::time::timeout(REST_TIMEOUT, read_to_end)
+        .await
+        .unwrap_or(Ok(()))
+}
+
+/// Keeps only the start and the end: at most `limit` bytes with the marker between them.
+async fn collect_ends<R>(
+    reader: R,
+    limit: usize,
+    ended: CancellationToken,
+) -> io::Result<CollectedOutput>
 where
     R: AsyncRead + Unpin,
 {
@@ -26,19 +82,15 @@ where
     let mut head = Vec::with_capacity(head_limit.min(OUTPUT_READ_BUFFER_SIZE));
     let mut tail = VecDeque::<u8>::new();
     let mut total = 0_u64;
-    let mut buffer = [0_u8; OUTPUT_READ_BUFFER_SIZE];
-    loop {
-        let read = reader.read(&mut buffer).await?;
-        if read == 0 {
-            break;
-        }
-        total += read as u64;
-        let (first, rest) = buffer[..read].split_at(read.min(head_limit - head.len()));
+    read_all(reader, ended, |bytes| {
+        total += bytes.len() as u64;
+        let (first, rest) = bytes.split_at(bytes.len().min(head_limit - head.len()));
         head.extend_from_slice(first);
         let rest = &rest[rest.len().saturating_sub(tail_limit)..];
         tail.drain(..(tail.len() + rest.len()).saturating_sub(tail_limit));
         tail.extend(rest);
-    }
+    })
+    .await?;
     head.extend(tail);
     let output = Output {
         head_len: head_limit.min(head.len()),
@@ -156,34 +208,6 @@ fn end_of(bytes: &[u8], room: usize) -> (String, u64) {
     (text, used)
 }
 
-/// Removes a character that continues behind the end.
-fn without_partial_end(bytes: &[u8]) -> &[u8] {
-    for (index, byte) in bytes.iter().enumerate().rev().take(3) {
-        match byte {
-            0x80..=0xbf => {}
-            0xc0..=0xff => {
-                let length = byte.leading_ones() as usize;
-                return if index + length > bytes.len() {
-                    &bytes[..index]
-                } else {
-                    bytes
-                };
-            }
-            _ => break,
-        }
-    }
-    bytes
-}
-
-/// Removes the rest of a character that began before the start.
-fn without_partial_start(bytes: &[u8]) -> &[u8] {
-    let rest = bytes
-        .iter()
-        .take(3)
-        .take_while(|byte| matches!(byte, 0x80..=0xbf))
-        .count();
-    &bytes[rest..]
-}
 pub(super) async fn join_collector(
     task: JoinHandle<io::Result<CollectedOutput>>,
     stream: &str,
@@ -191,27 +215,6 @@ pub(super) async fn join_collector(
     task.await
         .map_err(|error| SupervisorError::Command(format!("{stream} collector failed: {error}")))?
         .map_err(|error| SupervisorError::Command(format!("{stream} collection failed: {error}")))
-}
-
-pub(super) async fn join_collector_bounded(
-    mut task: JoinHandle<io::Result<CollectedOutput>>,
-    stream: &str,
-) -> Result<CollectedOutput, SupervisorError> {
-    match tokio::time::timeout(Duration::from_secs(1), &mut task).await {
-        Ok(result) => result
-            .map_err(|error| {
-                SupervisorError::Command(format!("{stream} collector failed: {error}"))
-            })?
-            .map_err(|error| {
-                SupervisorError::Command(format!("{stream} collection failed: {error}"))
-            }),
-        Err(_) => {
-            task.abort();
-            Err(SupervisorError::Command(format!(
-                "{stream} collector did not finish during cleanup"
-            )))
-        }
-    }
 }
 
 #[cfg(test)]

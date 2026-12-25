@@ -5,7 +5,8 @@ mod output;
 
 pub(crate) use cleanup::cleanup_directory;
 pub(super) use cleanup::kill_process_group;
-use output::{collect_output, join_collector, join_collector_bounded};
+use output::{collect_output, join_collector};
+use tokio_util::sync::CancellationToken;
 
 enum CommandEnd {
     Exited(io::Result<ExitStatus>),
@@ -18,11 +19,12 @@ pub(super) struct SuperviseCommand {
     pub(super) resources: CommandResources,
     pub(super) cgroup_name: String,
     pub(super) cancel: watch::Receiver<bool>,
+    pub(super) started: oneshot::Sender<()>,
     pub(super) wall_timeout: Duration,
     /// Only enforced for commands in a cgroup, because it is read from `cpu.stat`.
     pub(super) cpu_budget: Option<Duration>,
     pub(super) startup_status: ExecStartupStatusReader,
-    pub(super) max_output_chars: usize,
+    pub(super) output: OutputMode,
     pub(super) health: BashHealth,
 }
 
@@ -33,10 +35,11 @@ pub(super) async fn supervise_command(
         mut resources,
         cgroup_name,
         mut cancel,
+        started: target_started,
         wall_timeout,
         cpu_budget,
         mut startup_status,
-        max_output_chars,
+        output,
         health,
     } = command;
     let child = resources
@@ -46,8 +49,19 @@ pub(super) async fn supervise_command(
     let child_id = child.id();
     let stdout = child.stdout.take().expect("stdout is always piped");
     let stderr = child.stderr.take().expect("stderr is always piped");
-    let stdout_task = tokio::spawn(collect_output(stdout, max_output_chars));
-    let stderr_task = tokio::spawn(collect_output(stderr, max_output_chars));
+    let ended = CancellationToken::new();
+    let stdout_task = tokio::spawn(collect_output(
+        stdout,
+        OutputStream::Stdout,
+        output.clone(),
+        ended.clone(),
+    ));
+    let stderr_task = tokio::spawn(collect_output(
+        stderr,
+        OutputStream::Stderr,
+        output.clone(),
+        ended.clone(),
+    ));
     let started = tokio::time::Instant::now();
     let wall_deadline = started + wall_timeout;
     let mut cpu_poll = tokio::time::interval_at(started + CPU_POLL_INTERVAL, CPU_POLL_INTERVAL);
@@ -65,6 +79,7 @@ pub(super) async fn supervise_command(
     } else if let Some(error) = startup_failure(startup, resources.cgroup.as_ref(), &health) {
         CommandEnd::Failed(error)
     } else {
+        let _ = target_started.send(());
         let cpu_check = resources.cgroup.as_ref().zip(cpu_budget);
         let mut child_wait = Box::pin(child.wait());
         loop {
@@ -112,17 +127,11 @@ pub(super) async fn supervise_command(
         }
     }
     let finished = resources.finish(&health).await;
-    let (stdout, stderr) = if finished.is_err() {
-        tokio::join!(
-            join_collector_bounded(stdout_task, "stdout"),
-            join_collector_bounded(stderr_task, "stderr"),
-        )
-    } else {
-        tokio::join!(
-            join_collector(stdout_task, "stdout"),
-            join_collector(stderr_task, "stderr"),
-        )
-    };
+    ended.cancel();
+    let (stdout, stderr) = tokio::join!(
+        join_collector(stdout_task, "stdout"),
+        join_collector(stderr_task, "stderr"),
+    );
     finished.map_err(SupervisorError::Cleanup)?;
     let termination = match end {
         CommandEnd::Exited(_) if out_of_memory => Termination::OutOfMemory,
@@ -139,7 +148,12 @@ pub(super) async fn supervise_command(
         CommandEnd::Failed(error) if has_started => return Err(error),
         // Until the target runs, stderr belongs to the launcher.
         CommandEnd::Failed(error) => {
-            return Err(error.with_detail(stderr.as_ref().map_or("", |stderr| &stderr.text)));
+            let detail = match (&output, &stderr) {
+                (OutputMode::Live(output), _) => output.text(),
+                (_, Ok(stderr)) => stderr.text.clone(),
+                (_, Err(_)) => String::new(),
+            };
+            return Err(error.with_detail(&detail));
         }
     };
     let (stdout, stderr) = if has_started {

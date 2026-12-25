@@ -1,3 +1,4 @@
+use crate::connection::WriteTimeout;
 use axum::Router;
 use hyper::server::conn::http1;
 use hyper_util::{
@@ -5,7 +6,7 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use std::{future::Future, io, pin::pin, sync::Arc, time::Duration};
-use tokio::{net::TcpListener, sync::Semaphore};
+use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// Connections use file descriptors before a token is checked, so both values limit what a client
@@ -15,9 +16,19 @@ pub struct ConnectionLimits {
     pub max_connections: usize,
     /// How long a client may take to send the header of the first or of the next request.
     pub header_timeout: Duration,
+    /// How long a client may read nothing of a response.
+    pub write_timeout: Duration,
 }
 
-/// Serves `app` until `shutdown` completes, and then waits for the requests that still run.
+/// Also limits the request header. Headers are small, even with long paths in the query, but with
+/// less than this, large uploads and downloads would be slower.
+const CONNECTION_BUFFER_BYTES: usize = 96 * 1024;
+
+/// For downloads and other responses that are still being sent. Container runtimes often kill the
+/// process 10 seconds after the signal.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Serves `app` until `shutdown` completes. Requests that still run then have a few seconds left.
 pub async fn serve(
     listener: TcpListener,
     app: Router,
@@ -48,6 +59,7 @@ pub async fn serve(
                 continue;
             }
         };
+        let stream = WriteTimeout::new(stream, limits.write_timeout);
         let service = TowerToHyperService::new(app.clone());
         let stop = stop.clone();
         connections.spawn(async move {
@@ -56,6 +68,7 @@ pub async fn serve(
                 http1::Builder::new()
                     .timer(TokioTimer::new())
                     .header_read_timeout(limits.header_timeout)
+                    .max_buf_size(CONNECTION_BUFFER_BYTES)
                     .serve_connection(TokioIo::new(stream), service)
             );
             let result = tokio::select! {
@@ -73,7 +86,9 @@ pub async fn serve(
     drop(listener);
     stop.cancel();
     connections.close();
-    connections.wait().await;
+    if timeout(SHUTDOWN_TIMEOUT, connections.wait()).await.is_err() {
+        tracing::warn!("closing connections that are still in use");
+    }
 }
 
 /// The client is gone already; the listener itself still works.

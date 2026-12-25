@@ -2,25 +2,8 @@ use super::*;
 use crate::identity::namespace_storage_key;
 
 async fn reset(app: &Router, namespace: &str) -> StatusCode {
-    app.clone()
-        .oneshot(request_with_json(
-            "/v1/reset",
-            json!({"namespace": namespace, "run_id": "reset"}),
-        ))
-        .await
-        .unwrap()
-        .status()
-}
-
-fn write_bytes_request(namespace: &str, body: Body) -> Request<Body> {
-    Request::builder()
-        .method("POST")
-        .uri("/v1/write_bytes")
-        .header("x-runtime-namespace", namespace)
-        .header("x-runtime-run-id", "run")
-        .header("x-runtime-path", "/workspace/upload.bin")
-        .body(body)
-        .unwrap()
+    let body = json!({"namespace": namespace});
+    call(app, "/v1/reset", body).await.0
 }
 
 #[tokio::test]
@@ -28,32 +11,30 @@ async fn every_namespace_endpoint_waits_for_a_running_reset() {
     let state = test_state();
     let workspace = test_workspace(&state, "ns");
     fs::create_dir_all(&workspace).await.unwrap();
-    fs::write(workspace.join("source.txt"), b"before\n")
-        .await
-        .unwrap();
+    for name in ["source.txt", "moved"] {
+        fs::write(workspace.join(name), b"before\n").await.unwrap();
+    }
     let reset_lease = state
         .namespace_gate
         .try_acquire_reset(&namespace_storage_key("ns"))
         .unwrap();
     let app = app(state);
-    let json_request = |path: &str, extra: serde_json::Value| {
-        let mut body = json!({"namespace": "ns", "run_id": "run"});
-        body.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        request_with_json(path, body)
-    };
     let requests = [
-        json_request("/v1/read", json!({"path": "source.txt"})),
-        json_request("/v1/read_bytes", json!({"path": "source.txt"})),
-        json_request("/v1/grep", json!({"pattern": "before"})),
-        json_request("/v1/write", json!({"path": "new.txt", "content": "text"})),
-        json_request(
+        request_in_ns("/v1/read", json!({"path": "source.txt"})),
+        request_in_ns("/v1/read_bytes", json!({"path": "source.txt"})),
+        request_in_ns("/v1/grep", json!({"pattern": "before"})),
+        request_in_ns("/v1/write", json!({"path": "new.txt", "content": "text"})),
+        request_in_ns("/v1/list", json!({})),
+        request_in_ns("/v1/stat", json!({"path": "source.txt"})),
+        request_in_ns("/v1/delete", json!({"path": "missing"})),
+        request_in_ns("/v1/move", json!({"from": "moved", "to": "moved.txt"})),
+        request_in_ns(
             "/v1/edit",
             json!({"path": "source.txt", "patch": "@@ -1 +1 @@\n-before\n+after\n"}),
         ),
-        json_request("/v1/bash", json!({"command": "echo done"})),
-        write_bytes_request("ns", Body::from("bytes")),
+        request_in_ns("/v1/bash", json!({"command": "echo done"})),
+        request_in_ns("/v1/exec", json!({"command": "echo done"})),
+        upload("ns", "upload.bin", Body::from("bytes")),
     ];
     let mut responses = requests.map(|request| {
         let path = request.uri().path().to_string();
@@ -74,7 +55,7 @@ async fn every_namespace_endpoint_waits_for_a_running_reset() {
 
 #[tokio::test]
 async fn canceled_write_keeps_the_workspace_until_its_worker_exits() {
-    for (path, extra) in [
+    for (path, mut body) in [
         ("/v1/write", json!({"content": "written\n"})),
         (
             "/v1/edit",
@@ -102,11 +83,8 @@ async fn canceled_write_keeps_the_workspace_until_its_worker_exits() {
             .await
             .unwrap();
         let app = app(state);
-        let mut body = json!({"namespace": "ns", "run_id": "run", "path": "note.txt"});
-        body.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        let request = tokio::spawn(app.clone().oneshot(request_with_json(path, body)));
+        body["path"] = json!("note.txt");
+        let request = tokio::spawn(app.clone().oneshot(request_in_ns(path, body)));
 
         worker_reached.recv().await.unwrap();
         request.abort();
@@ -132,22 +110,29 @@ async fn stalled_upload_blocks_the_reset_of_its_own_namespace_only() {
     let other = test_workspace(&state, "other");
     fs::create_dir_all(&other).await.unwrap();
     let app = app(state);
-    let (reached, body_reached) = tokio::sync::oneshot::channel();
-    let (finish, may_finish) = tokio::sync::oneshot::channel::<()>();
-    let body = Body::from_stream(futures_util::stream::once(async move {
-        reached.send(()).unwrap();
-        may_finish.await.unwrap();
-        Ok::<_, std::convert::Infallible>("bytes")
-    }));
-    let upload = tokio::spawn(app.clone().oneshot(write_bytes_request("ns", body)));
+    let (upload, finish) = stalled_upload(&app, "ns", "upload.bin", 10).await;
 
-    body_reached.await.unwrap();
     assert_eq!(reset(&app, "ns").await, StatusCode::CONFLICT);
     assert_eq!(reset(&app, "other").await, StatusCode::OK);
     assert!(!other.exists());
 
-    finish.send(()).unwrap();
-    assert_eq!(upload.await.unwrap().unwrap().status(), StatusCode::OK);
+    drop(finish);
+    assert_eq!(upload.await.unwrap(), StatusCode::OK);
+    assert_eq!(reset(&app, "ns").await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn download_blocks_the_reset_until_its_response_is_gone() {
+    let state = test_state();
+    let workspace = test_workspace(&state, "ns");
+    fs::create_dir_all(&workspace).await.unwrap();
+    fs::write(workspace.join("file"), "text").await.unwrap();
+    let app = app(state);
+    let request = request_in_ns("/v1/read_bytes", json!({"path": "file"}));
+    let download = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(download.status(), StatusCode::OK);
+    assert_eq!(reset(&app, "ns").await, StatusCode::CONFLICT);
+    drop(download);
     assert_eq!(reset(&app, "ns").await, StatusCode::OK);
 }
 
@@ -159,21 +144,10 @@ async fn namespace_of_a_canceled_command_is_free_only_after_its_process_is_gone(
     let key = namespace_storage_key("ns");
     let pid_file = test_workspace(&state, "ns").join("pid");
     let app = app(state);
-    let request = tokio::spawn(app.clone().oneshot(request_with_json(
-        "/v1/bash",
-        json!({
-            "namespace": "ns",
-            "run_id": "run",
-            "command": "echo $$ > pid.tmp; mv pid.tmp pid; exec sleep 30",
-        }),
-    )));
-    timeout(Duration::from_secs(5), async {
-        while !pid_file.exists() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let command = "echo $$ > pid.tmp; mv pid.tmp pid; exec sleep 30";
+    let request = request_in_ns("/v1/bash", json!({"command": command}));
+    let request = tokio::spawn(app.clone().oneshot(request));
+    wait_until("the command starts", || pid_file.exists()).await;
     let pid = fs::read_to_string(&pid_file).await.unwrap();
     let process = Path::new("/proc").join(pid.trim());
     assert!(process.exists());

@@ -4,6 +4,7 @@ use crate::{
     config::LandlockPolicy,
     exec::{self, DotenvMaskKind, DotenvMaskSpec, NamespaceSandboxSpec, ReadonlyPath},
     runtime_security::SHELL_PATH,
+    workspace_fs::JAILS_DIRECTORY,
 };
 use anyhow::{Context, ensure};
 use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
@@ -72,7 +73,7 @@ fn private_dir(parent: &File, name: &str, create: bool) -> io::Result<File> {
 }
 
 fn jail_parent(root: &Path, key: &str, create: bool) -> io::Result<File> {
-    let jails = private_dir(&open_dir_nofollow(root)?, ".runtime-jails", create)?;
+    let jails = private_dir(&open_dir_nofollow(root)?, JAILS_DIRECTORY, create)?;
     private_dir(&jails, key, create)
 }
 
@@ -103,7 +104,13 @@ pub(crate) fn enter_namespaces_and_fork(parent_close: &[i32]) -> anyhow::Result<
     match pid {
         -1 => Err(io::Error::last_os_error())
             .context("fork (AGENT_RUNTIME_COMMAND_NPROC counts all processes of this user)"),
-        0 => Ok(()),
+        0 => {
+            // The monitor dies with the runtime. Without this, the command would go on.
+            if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0 {
+                return Err(io::Error::last_os_error()).context("pdeathsig");
+            }
+            Ok(())
+        }
         _ => monitor_pid_one(pid, parent_close),
     }
 }
@@ -554,13 +561,13 @@ async fn probe_proot(path: &str) -> anyhow::Result<bool> {
 /// Creates a private directory below `.runtime-jails`, which no request can reach.
 pub(crate) fn create_private_dir(root: &Path, prefix: &str) -> anyhow::Result<PathBuf> {
     let jails = open_dir_nofollow(root)
-        .and_then(|root| private_dir(&root, ".runtime-jails", true))
-        .with_context(|| format!("open .runtime-jails in {}", root.display()))?;
+        .and_then(|root| private_dir(&root, JAILS_DIRECTORY, true))
+        .with_context(|| format!("open {JAILS_DIRECTORY} in {}", root.display()))?;
     let mut nonce = [0; 8];
     File::open("/dev/urandom")?.read_exact(&mut nonce)?;
     let name = format!("{prefix}{}", crate::hex_string(&nonce));
     mkdirat(&jails, name.as_str(), Mode::RWXU)?;
-    Ok(root.join(".runtime-jails").join(name))
+    Ok(root.join(JAILS_DIRECTORY).join(name))
 }
 
 async fn probe_in_workspace(root: &Path, helper: &Path) -> anyhow::Result<SandboxProbeResult> {

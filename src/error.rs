@@ -33,7 +33,8 @@ macro_rules! error_codes {
 
 // 4xx: the caller can solve it with another request or by cleaning up the workspace.
 // 5xx: the operator has to do something.
-// 404 only means that the endpoint does not exist: clients use it to detect an older runtime.
+// 404 means that the endpoint does not exist, which clients use to detect an older runtime, or that
+// there is no such exec. A missing file is not a 404.
 error_codes! {
     // Request
     Unauthorized, "unauthorized", UNAUTHORIZED;
@@ -51,12 +52,17 @@ error_codes! {
     FileTooLarge, "file_too_large", PAYLOAD_TOO_LARGE;
     BodyTooLarge, "body_too_large", PAYLOAD_TOO_LARGE;
     BodyIncomplete, "body_incomplete", BAD_REQUEST;
+    BodyTimeout, "body_timeout", REQUEST_TIMEOUT;
     InvalidPatch, "invalid_patch", BAD_REQUEST;
     PatchConflict, "patch_conflict", CONFLICT;
     InvalidPattern, "invalid_pattern", BAD_REQUEST;
     DestinationBusy, "destination_busy", CONFLICT;
+    DestinationExists, "destination_exists", CONFLICT;
+    DirectoryTooLarge, "directory_too_large", PAYLOAD_TOO_LARGE;
+    ContentChanged, "content_changed", CONFLICT;
     // Workspace
     NamespaceActive, "namespace_active", CONFLICT;
+    ResetInProgress, "reset_in_progress", CONFLICT;
     QuotaExceeded, "quota_exceeded", CONFLICT;
     QuotaCheckFailed, "quota_check_failed", INTERNAL_SERVER_ERROR;
     DiskFull, "disk_full", INSUFFICIENT_STORAGE;
@@ -66,6 +72,10 @@ error_codes! {
     ResourcesExhausted, "resources_exhausted", SERVICE_UNAVAILABLE;
     BashDisabled, "bash_disabled", NOT_IMPLEMENTED;
     BashUnavailable, "bash_unavailable", SERVICE_UNAVAILABLE;
+    ExecNotFound, "exec_not_found", NOT_FOUND;
+    TooManyExecs, "too_many_execs", TOO_MANY_REQUESTS;
+    ExecExited, "exec_exited", CONFLICT;
+    StdinClosed, "stdin_closed", CONFLICT;
     // Skills and environment variables
     SkillsInvalid, "skills_invalid", INTERNAL_SERVER_ERROR;
     RuntimeEnvRequest, "runtime_env_request", BAD_REQUEST;
@@ -87,6 +97,8 @@ pub struct RuntimeError {
     pub(crate) code: ErrorCode,
     /// Sent to the caller, so it must not contain host paths.
     pub(crate) message: String,
+    /// The execs that prevent a reset.
+    pub(crate) exec_ids: Vec<String>,
     /// The details for the operator. Only written to the log.
     pub(crate) source: Option<String>,
 }
@@ -96,6 +108,7 @@ impl RuntimeError {
         Self {
             code,
             message: message.into(),
+            exec_ids: Vec::new(),
             source: None,
         }
     }
@@ -112,7 +125,10 @@ impl RuntimeError {
 
 impl IntoResponse for RuntimeError {
     fn into_response(self) -> Response {
-        let body = serde_json::json!({ "error": self.message, "code": self.code.as_str() });
+        let mut body = serde_json::json!({ "error": self.message, "code": self.code.as_str() });
+        if !self.exec_ids.is_empty() {
+            body["exec_ids"] = self.exec_ids.into();
+        }
         let mut response = (self.code.status(), Json(body)).into_response();
         // For the request metrics.
         response.extensions_mut().insert(self.code);

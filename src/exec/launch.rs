@@ -24,8 +24,7 @@ impl CommandSupervisor {
         identity: CommandIdentity,
         target: ExecTarget,
         launch_factory: F,
-        timeout: Duration,
-        max_output_chars: usize,
+        options: CommandOptions,
         cleanup_dir: Option<PathBuf>,
     ) -> Result<CommandHandle, SupervisorError>
     where
@@ -33,14 +32,7 @@ impl CommandSupervisor {
     {
         #[cfg(all(not(target_os = "linux"), not(test)))]
         {
-            let _ = (
-                identity,
-                target,
-                launch_factory,
-                timeout,
-                max_output_chars,
-                cleanup_dir,
-            );
+            let _ = (identity, target, launch_factory, options, cleanup_dir);
             Err(SupervisorError::Unavailable(
                 "agent runtime production execution requires Linux".to_string(),
             ))
@@ -66,14 +58,14 @@ impl CommandSupervisor {
                             &identity,
                             target,
                             launch_factory,
-                            timeout,
+                            &options,
                             &mut resources,
                         )
                         .await
                 }
                 #[cfg(test)]
                 SupervisorBackend::Direct(backend) => {
-                    backend.start(&identity, target, launch_factory, &mut resources)
+                    backend.start(&identity, target, launch_factory, &options, &mut resources)
                 }
             };
             let started = match started {
@@ -83,14 +75,18 @@ impl CommandSupervisor {
                     return Err(error);
                 }
             };
+            let child = resources.child.as_mut();
+            let stdin = child.and_then(|child| child.stdin.take());
+            let (target_started, wait_for_start) = oneshot::channel();
             let command = supervision::SuperviseCommand {
                 resources,
                 cgroup_name: identity.cgroup_name(),
                 cancel: cancel_rx,
-                wall_timeout: timeout,
+                started: target_started,
+                wall_timeout: options.timeout,
                 cpu_budget: started.cpu_budget,
                 startup_status: started.startup_status,
-                max_output_chars,
+                output: options.output,
                 health,
             };
             let result = tokio::spawn(async move {
@@ -99,6 +95,8 @@ impl CommandSupervisor {
             });
             Ok(CommandHandle {
                 cancel: Some(cancel),
+                started: wait_for_start,
+                stdin,
                 result: Some(result),
             })
         }

@@ -27,6 +27,7 @@ async fn start(
     let limits = ConnectionLimits {
         max_connections,
         header_timeout,
+        write_timeout: LIMIT,
     };
     let (stop, stopped) = oneshot::channel::<()>();
     let server = tokio::spawn(serve(listener, app, limits, async {
@@ -77,6 +78,36 @@ async fn request_beyond_the_connection_limit_waits() {
     assert!(early.is_err());
     assert!(read_all(&mut first).await.ends_with("slow"));
     assert!(read_all(&mut second).await.ends_with("hello"));
+}
+
+#[tokio::test]
+async fn request_header_can_have_96_kib() {
+    const MAX_BYTES: usize = 96 * 1024;
+
+    fn request_with_header(bytes: usize) -> String {
+        let start = "GET / HTTP/1.1\r\nhost: test\r\nconnection: close\r\nlong: ";
+        let end = "\r\n\r\n";
+        let value = "x".repeat(bytes - start.len() - end.len());
+        format!("{start}{value}{end}")
+    }
+
+    let (addr, _stop, _server) = start(10, LIMIT * 2).await;
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let request = request_with_header(MAX_BYTES);
+    client.write_all(request.as_bytes()).await.unwrap();
+    assert!(read_all(&mut client).await.ends_with("hello"));
+
+    // The server does not wait for the rest of this header.
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let longer = request_with_header(MAX_BYTES + 1);
+    let part = &longer.as_bytes()[..MAX_BYTES];
+    client.write_all(part).await.unwrap();
+    assert!(read_all(&mut client).await.starts_with("HTTP/1.1 431 "));
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let long_path = format!("GET /{} HTTP/1.1\r\n\r\n", "x".repeat(65_534));
+    client.write_all(long_path.as_bytes()).await.unwrap();
+    assert!(read_all(&mut client).await.starts_with("HTTP/1.1 414 "));
 }
 
 #[tokio::test]

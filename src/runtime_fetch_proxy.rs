@@ -109,6 +109,12 @@ fn state_error(message: &'static str) -> RuntimeFetchProxyError {
 }
 
 fn output_error(error: io::Error) -> RuntimeFetchProxyError {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    ) {
+        return RuntimeFetchProxyError::policy("underlying filesystem capacity is insufficient");
+    }
     RuntimeFetchProxyError::new(format!("proxy output failed: {error}"))
 }
 

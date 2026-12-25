@@ -1,5 +1,6 @@
 use super::{
-    CommandSupervisor, ExecTarget, SupervisorError, supervisor::test_support::fixture_cgroups,
+    CommandOptions, CommandSupervisor, ExecTarget, SupervisorError,
+    supervisor::test_support::fixture_cgroups, tests_cleanup::Logs,
 };
 use crate::{
     cgroup::{CgroupConfig, CommandIdentity, CommandLimits},
@@ -40,8 +41,7 @@ pub(super) async fn failed_launch_leaves_nothing_behind(helper: &str) {
                 assert!(prepared_in.is_dir());
                 Ok(launch)
             },
-            timeout,
-            1024,
+            CommandOptions::new(timeout, 1024),
             None,
         )
         .await;
@@ -86,7 +86,8 @@ async fn launcher_that_does_not_read_its_config_is_killed() {
 }
 
 #[tokio::test]
-async fn failed_cgroup_creation_does_not_prepare_the_command() {
+async fn failed_cgroup_creation_is_logged_and_does_not_prepare_the_command() {
+    let logs = Logs::capture();
     let root = tempfile::tempdir().unwrap();
     let supervisor = CommandSupervisor::test_production(
         fixture_cgroups(root.path()),
@@ -101,13 +102,16 @@ async fn failed_cgroup_creation_does_not_prepare_the_command() {
             identity,
             target(),
             || panic!("the command must not be prepared"),
-            Duration::from_secs(1),
-            1024,
+            CommandOptions::new(Duration::from_secs(1), 1024),
             None,
         )
         .await;
 
     assert!(result.is_err());
+    let errors = logs.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let detail = errors[0]["detail"].as_str().unwrap();
+    assert!(detail.contains("File exists"), "{detail}");
 }
 
 #[test]

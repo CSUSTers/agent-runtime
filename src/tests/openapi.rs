@@ -7,7 +7,7 @@ type Operations = BTreeMap<String, serde_json::Value>;
 const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 
 fn document() -> serde_json::Value {
-    serde_yaml_ng::from_str(include_str!("../../docs/openapi.yaml")).unwrap()
+    serde_saphyr::from_str(include_str!("../../docs/openapi.yaml")).unwrap()
 }
 
 fn paths(document: &serde_json::Value) -> BTreeMap<String, Operations> {
@@ -21,6 +21,7 @@ async fn openapi_lists_every_endpoint_and_method() {
     let routes = [
         crate::http::protected_routes(),
         crate::http::public_routes(),
+        crate::http::admin_routes(),
     ]
     .concat();
     assert_eq!(
@@ -31,12 +32,15 @@ async fn openapi_lists_every_endpoint_and_method() {
         routes.iter().map(|(path, _)| *path).collect()
     );
 
-    let app = app(test_state());
+    let mut state = test_state();
+    state.admin_token = Some(SecretString::new("admin"));
+    let app = app(state);
     for (path, operations) in documented {
         for method in METHODS {
             let request = Request::builder()
                 .method(method.to_uppercase().as_str())
                 .uri(&path)
+                .header("authorization", "Bearer admin")
                 .body(Body::empty())
                 .unwrap();
             let status = app.clone().oneshot(request).await.unwrap().status();
@@ -50,18 +54,22 @@ async fn openapi_lists_every_endpoint_and_method() {
 }
 
 #[test]
-fn openapi_marks_exactly_the_public_endpoints() {
-    let public = crate::http::public_routes()
-        .into_iter()
-        .map(|(path, _)| path)
-        .collect::<Vec<_>>();
+fn openapi_marks_the_public_endpoints_and_those_for_admins() {
+    let names = |routes: Vec<crate::http::Route>| {
+        routes.into_iter().map(|(path, _)| path).collect::<Vec<_>>()
+    };
+    let public = names(crate::http::public_routes());
+    let admin = names(crate::http::admin_routes());
     for (path, operations) in paths(&document()) {
         for operation in operations.values() {
-            assert_eq!(
-                operation.get("security").is_some(),
-                public.contains(&path.as_str()),
-                "{path}"
-            );
+            let security = if public.contains(&path.as_str()) {
+                Some(json!([]))
+            } else if admin.contains(&path.as_str()) {
+                Some(json!([{"adminToken": []}]))
+            } else {
+                None
+            };
+            assert_eq!(operation.get("security"), security.as_ref(), "{path}");
             assert_eq!(
                 operation["responses"].get("401").is_none(),
                 public.contains(&path.as_str()),

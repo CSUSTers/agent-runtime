@@ -19,7 +19,10 @@ async fn bash_handler(
         .acquire_use(identity.namespace_key())
         .await;
     let start = Instant::now();
-    let result = run_bash(&state, &req, &identity, use_lease).await;
+    let last_use = &state.last_use;
+    last_use.record(&state, &identity, &use_lease).await;
+    let result = run_bash(&state, &req, &identity, Arc::clone(&use_lease)).await;
+    last_use.record(&state, &identity, &use_lease).await;
     let output = result.as_ref().ok();
     let error = result.as_ref().err();
     let truncated = output.is_some_and(|output| output.truncated);

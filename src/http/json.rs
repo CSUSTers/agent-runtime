@@ -1,11 +1,14 @@
 use crate::{AppState, RuntimeError, error::ErrorCode};
 use axum::{
-    Json,
+    BoxError, Json,
+    body::Body,
     extract::{FromRequest, Request, rejection::JsonRejection},
     http::StatusCode,
 };
+use futures_util::{StreamExt as _, stream};
 use serde::de::DeserializeOwned;
-use std::{error::Error, iter, sync::Arc};
+use std::{error::Error, iter, sync::Arc, time::Duration};
+use tokio::time::{error::Elapsed, timeout};
 use tracing::info;
 
 /// Fields that hold environment variables. Every problem in them is `runtime_env_request`.
@@ -22,16 +25,30 @@ impl<T: DeserializeOwned> FromRequest<Arc<AppState>> for JsonBody<T> {
 
     async fn from_request(request: Request, state: &Arc<AppState>) -> Result<Self, RuntimeError> {
         let path = request.uri().path().to_string();
+        let idle_timeout = state.transfer_idle_timeout;
+        let request = request.map(|body| with_idle_timeout(body, idle_timeout));
         let error = match Json::from_request(request, state).await {
             Ok(Json(value)) => return Ok(Self(value)),
-            Err(rejection) => rejection_error(&rejection, state.max_json_body_bytes),
+            Err(rejection) => rejection_error(&rejection, state),
         };
         info!(%path, code = error.code.as_str(), error = %error.message, "request body rejected");
         Err(error)
     }
 }
 
-fn rejection_error(rejection: &JsonRejection, max_bytes: usize) -> RuntimeError {
+/// The body fails with `Elapsed` when no data arrives for `idle_timeout`.
+fn with_idle_timeout(body: Body, idle_timeout: Duration) -> Body {
+    let chunks = body.into_data_stream();
+    Body::from_stream(stream::unfold(chunks, move |mut chunks| async move {
+        let chunk = match timeout(idle_timeout, chunks.next()).await {
+            Ok(chunk) => chunk?.map_err(BoxError::from),
+            Err(elapsed) => Err(elapsed.into()),
+        };
+        Some((chunk, chunks))
+    }))
+}
+
+fn rejection_error(rejection: &JsonRejection, state: &AppState) -> RuntimeError {
     match rejection {
         JsonRejection::MissingJsonContentType(_) => RuntimeError::new(
             ErrorCode::UnsupportedMediaType,
@@ -40,18 +57,28 @@ fn rejection_error(rejection: &JsonRejection, max_bytes: usize) -> RuntimeError 
         JsonRejection::JsonSyntaxError(_) => {
             RuntimeError::new(ErrorCode::InvalidJson, "request body is not valid JSON")
         }
-        JsonRejection::JsonDataError(error) => data_error(
-            iter::successors(Some(error as &(dyn Error + 'static)), |error| {
-                (**error).source()
-            })
-            .find_map(|error| error.downcast_ref::<DataError>()),
-        ),
+        JsonRejection::JsonDataError(error) => data_error(cause(error)),
         _ if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => RuntimeError::new(
             ErrorCode::BodyTooLarge,
-            format!("request body exceeds {max_bytes} bytes; use /v1/write_bytes for large files"),
+            format!(
+                "request body exceeds {} bytes; use /v1/write_bytes for large files",
+                state.max_json_body_bytes
+            ),
+        ),
+        _ if cause::<Elapsed>(rejection).is_some() => RuntimeError::new(
+            ErrorCode::BodyTimeout,
+            format!(
+                "request body could not be read: no data was received for {} seconds",
+                state.transfer_idle_timeout.as_secs()
+            ),
         ),
         _ => RuntimeError::new(ErrorCode::BodyIncomplete, "request body could not be read"),
     }
+}
+
+/// The first error of type `E` in `error` and its sources.
+fn cause<'a, E: Error + 'static>(error: &'a (dyn Error + 'static)) -> Option<&'a E> {
+    iter::successors(Some(error), |error| (**error).source()).find_map(|error| error.downcast_ref())
 }
 
 fn data_error(error: Option<&DataError>) -> RuntimeError {

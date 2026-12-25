@@ -10,6 +10,7 @@ impl DirectBackend {
         identity: &CommandIdentity,
         target: ExecTarget,
         launch_factory: impl FnOnce() -> Result<CommandLaunch, String>,
+        options: &CommandOptions,
         resources: &mut CommandResources,
     ) -> Result<StartedCommand, SupervisorError> {
         resources.cgroup = self
@@ -19,7 +20,7 @@ impl DirectBackend {
             .transpose()?;
         let launch = launch_factory().map_err(SupervisorError::Spawn)?;
         resources.lifecycle = Some(launch.lifecycle);
-        resources.child = Some(spawn_direct(target, launch.environment)?);
+        resources.child = Some(spawn_direct(target, launch.environment, options.stdio())?);
         Ok(StartedCommand {
             startup_status: ExecStartupStatusReader::from_stream(match &self.exec_status {
                 DirectExecStatus::Payload(payload) => {

@@ -35,7 +35,10 @@ fn directory_sync_failure_after_the_rename_is_a_success() {
 #[test]
 fn write_and_sync_failures_keep_the_old_file() {
     // /dev/full rejects writes; /dev/null accepts them but cannot be synced.
-    for device in ["/dev/full", "/dev/null"] {
+    for (device, category) in [
+        ("/dev/full", RuntimeFetchProxyErrorCategory::Policy),
+        ("/dev/null", RuntimeFetchProxyErrorCategory::Internal),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let namespace = root.path().join(namespace_storage_key("ns"));
         std::fs::create_dir(&namespace).unwrap();
@@ -63,11 +66,7 @@ fn write_and_sync_failures_keep_the_old_file() {
             }
         };
 
-        assert_eq!(
-            error.category(),
-            RuntimeFetchProxyErrorCategory::Internal,
-            "{device}"
-        );
+        assert_eq!(error.category(), category, "{device}");
         assert_eq!(std::fs::read(namespace.join("result.txt")).unwrap(), b"old");
         assert_eq!(
             std::fs::read_dir(&namespace).unwrap().count(),
@@ -99,16 +98,11 @@ fn unsafe_or_busy_destination_is_a_policy_error() {
 #[cfg(target_os = "linux")]
 #[test]
 fn uncreatable_output_directory_is_an_internal_error() {
-    let budget = WorkspaceBudget::new(tempfile::tempdir().unwrap().path(), 1024).unwrap();
-    let error = OutputCommitGuard::new(
-        Path::new("/proc"),
-        "ns",
-        "/workspace/result",
-        &budget,
-        active_phase(),
-    )
-    .err()
-    .expect("/proc cannot hold a workspace directory");
+    let root = Path::new("/proc/self/fdinfo");
+    let budget = WorkspaceBudget::new(root, 1024).unwrap();
+    let error = OutputCommitGuard::new(root, "ns", "/workspace/result", &budget, active_phase())
+        .err()
+        .expect("/proc cannot hold a workspace directory");
 
     assert_eq!(error.category(), RuntimeFetchProxyErrorCategory::Internal);
 }

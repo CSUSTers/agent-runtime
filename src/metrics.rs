@@ -23,7 +23,7 @@ pub(crate) const REQUESTS: Counter = Counter {
 
 pub(crate) const COMMANDS: Counter = Counter {
     name: "agent_runtime_commands_total",
-    help: "Started commands by the way they ended.",
+    help: "Started commands of /v1/bash and /v1/exec by the way they ended.",
     labels: &["result"],
 };
 

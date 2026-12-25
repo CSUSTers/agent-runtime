@@ -4,46 +4,50 @@ use crate::{
     duration::parse_duration,
     error::ErrorCode,
     exec::{
-        BashHealth, DotenvMaskKind, DotenvMaskSpec, ExecSandboxSpec, ExecTarget, MAX_COMMAND_BYTES,
-        ReadonlyPath, SupervisorError,
+        BashHealth, CommandHandle, CommandOptions, CommandOutput, DotenvMaskKind, DotenvMaskSpec,
+        ExecSandboxSpec, ExecTarget, MAX_COMMAND_BYTES, ReadonlyPath, SupervisorError,
     },
     identity::{RuntimeIdentity, command_jail_root},
     metrics,
     namespace_gate::NamespaceLease,
     runtime_env,
     sandbox::ETC_PATHS,
+    skills::hidden_paths,
+    workspace_budget::RunningCommand,
     workspace_fs::{
-        VirtualTarget, is_dotenv_component, join_virtual_path, namespace_workspace,
-        open_skills_dir_nofollow, open_skills_root_nofollow, open_workspace_dir_nofollow,
-        open_workspace_namespace_nofollow, reject_skills_dotenv, resolve_virtual_target,
-        workspace_host_path, workspace_relative_path,
+        VirtualTarget, join_virtual_path, namespace_workspace, open_skills_dir_nofollow,
+        open_workspace_dir_nofollow, open_workspace_namespace_nofollow, reject_skills_dotenv,
+        resolve_virtual_target, workspace_host_path, workspace_relative_path,
     },
 };
-use cap_fs_ext::DirExt as _;
 use std::{
     io,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+use tokio::sync::{OwnedSemaphorePermit, watch};
 
-const MAX_SKILLS_DOTENV_SCAN_DEPTH: usize = 16;
 /// PATH_MAX, which includes the terminating NUL.
 const MAX_CWD_BYTES: usize = 4096;
 
-struct BashCallerDrop {
-    sender: Option<tokio::sync::watch::Sender<bool>>,
-}
+/// Cancels a command when the request that waits for it is dropped, because its client has closed
+/// the connection.
+pub(crate) struct CancelOnDrop(Option<watch::Sender<bool>>);
 
-impl BashCallerDrop {
-    fn disarm(&mut self) {
-        self.sender.take();
+impl CancelOnDrop {
+    pub(crate) fn new(cancel: watch::Sender<bool>) -> Self {
+        Self(Some(cancel))
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0.take();
     }
 }
 
-impl Drop for BashCallerDrop {
+impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        if let Some(sender) = self.sender.take() {
-            sender.send_replace(true);
+        if let Some(cancel) = self.0.take() {
+            cancel.send_replace(true);
         }
     }
 }
@@ -54,21 +58,19 @@ pub(crate) async fn run_bash(
     runtime_identity: &RuntimeIdentity,
     use_lease: NamespaceLease,
 ) -> Result<BashResponse, RuntimeError> {
-    let (caller_drop_sender, caller_drop_receiver) = tokio::sync::watch::channel(false);
-    let mut caller_drop = BashCallerDrop {
-        sender: Some(caller_drop_sender),
-    };
+    let (cancel, canceled) = watch::channel(false);
+    let mut caller = CancelOnDrop::new(cancel);
     let owner = tokio::spawn(run_bash_owner(
         state.clone(),
         req.clone(),
         runtime_identity.clone(),
         use_lease,
-        caller_drop_receiver,
+        canceled,
     ));
     let result = owner
         .await
         .map_err(|error| RuntimeError::internal("bash command owner failed", error))?;
-    caller_drop.disarm();
+    caller.disarm();
     result
 }
 
@@ -77,16 +79,88 @@ async fn run_bash_owner(
     req: BashRequest,
     runtime_identity: RuntimeIdentity,
     use_lease: NamespaceLease,
-    mut caller_drop: tokio::sync::watch::Receiver<bool>,
+    canceled: watch::Receiver<bool>,
 ) -> Result<BashResponse, RuntimeError> {
     let _use_lease = use_lease;
+    let command_id = new_command_id(&state)?;
+    let options = CommandOptions::new(state.command_timeout, state.max_output_chars);
+    let command = start_command(
+        &state,
+        &req,
+        &runtime_identity,
+        command_id,
+        canceled.clone(),
+        options,
+    )
+    .await?;
+    let started = command.started;
+    let timeout = command.timeout;
+    let output = command.wait(&state, canceled).await?;
+    Ok(BashResponse {
+        bash_env_version: runtime_env::BASH_ENV_VERSION,
+        termination: output.termination.as_str().to_string(),
+        exit_code: output.termination.exit_code(),
+        signal: output.termination.signal(),
+        stdout: output.stdout,
+        stderr: output.stderr,
+        duration_ms: started.elapsed().as_millis(),
+        timeout_ms: timeout.as_millis() as u64,
+        truncated: output.stdout_dropped_bytes > 0 || output.stderr_dropped_bytes > 0,
+        stdout_dropped_bytes: output.stdout_dropped_bytes,
+        stderr_dropped_bytes: output.stderr_dropped_bytes,
+    })
+}
+
+pub(crate) fn new_command_id(state: &AppState) -> Result<String, RuntimeError> {
+    state
+        .fetch_proxy
+        .new_command_id()
+        .map_err(|error| RuntimeError::internal("create command id failed", error))
+}
+
+/// A command of a request whose process has been created.
+pub(crate) struct RequestCommand {
+    pub(crate) handle: CommandHandle,
+    pub(crate) started: Instant,
+    pub(crate) timeout: Duration,
+    _running: RunningCommand,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl RequestCommand {
+    /// Returns after everything that the command used has been cleaned up.
+    pub(crate) async fn wait(
+        self,
+        state: &AppState,
+        canceled: watch::Receiver<bool>,
+    ) -> Result<CommandOutput, RuntimeError> {
+        let result = self.handle.wait_or_caller_drop(canceled).await;
+        let ending = match &result {
+            Ok(output) => output.termination.as_str(),
+            Err(_) => "error",
+        };
+        state.metrics.increment(&metrics::COMMANDS, &[ending]);
+        result.map_err(|error| supervisor_runtime_error(&state.bash_health, error))
+    }
+}
+
+/// Starts the command of `/v1/bash` or `/v1/exec`. The caller keeps the namespace in use until the
+/// command has ended. The timeout in `options` is the longest one that the request may ask for.
+pub(crate) async fn start_command(
+    state: &AppState,
+    req: &BashRequest,
+    runtime_identity: &RuntimeIdentity,
+    command_id: String,
+    mut canceled: watch::Receiver<bool>,
+    mut options: CommandOptions,
+) -> Result<RequestCommand, RuntimeError> {
     if state.bash_health.is_disabled() {
         return Err(RuntimeError::new(
             ErrorCode::BashDisabled,
             state.bash_health.reason(),
         ));
     }
-    if caller_dropped(&caller_drop) {
+    if *canceled.borrow() {
         return Err(caller_gone());
     }
     if req.command.trim().is_empty() {
@@ -110,9 +184,10 @@ async fn run_bash_owner(
             ),
         ));
     }
-    let timeout_duration = requested_timeout(&req)?
-        .unwrap_or(state.command_timeout)
-        .min(state.command_timeout);
+    options.timeout = requested_timeout(req)?
+        .unwrap_or(options.timeout)
+        .min(options.timeout);
+    let timeout = options.timeout;
     let environment = runtime_env::resolve_environment(
         req.bash_env_version,
         &req.env,
@@ -131,40 +206,41 @@ async fn run_bash_owner(
         )
     })?;
 
-    let _slot = tokio::select! {
+    let slot = tokio::select! {
         slot = supervisor.command_slot() => {
             slot.map_err(|error| supervisor_runtime_error(&state.bash_health, error))?
         }
-        _ = caller_drop.wait_for(|dropped| *dropped) => {
+        _ = canceled.wait_for(|canceled| *canceled) => {
             return Err(caller_gone());
         }
     };
 
-    let (cwd, virtual_cwd) = prepare_bash_cwd(&state, &req, &runtime_identity).await?;
-    if caller_dropped(&caller_drop) {
+    // Dropped before the lease: a request that follows the command must see the namespace as
+    // changed.
+    let running = state
+        .workspace_budget
+        .command_started(runtime_identity.namespace_key());
+    let (cwd, virtual_cwd) = prepare_bash_cwd(state, req, runtime_identity).await?;
+    if *canceled.borrow() {
         return Err(caller_gone());
     }
 
     let started = Instant::now();
-    let command_id = state
-        .fetch_proxy
-        .new_command_id()
-        .map_err(|error| RuntimeError::internal("create command id failed", error))?;
     let identity = CommandIdentity::new(
         runtime_identity.namespace(),
         runtime_identity.run_id(),
         &command_id,
     );
     let (target, sandbox, cleanup_dir) = shell_exec_target(
-        &state,
-        &runtime_identity,
+        state,
+        runtime_identity,
         &command_id,
         &req.command,
         &cwd,
         &virtual_cwd,
     )
     .await?;
-    if caller_dropped(&caller_drop) {
+    if *canceled.borrow() {
         cleanup_unstarted_bash(cleanup_dir).await?;
         return Err(caller_gone());
     }
@@ -182,7 +258,7 @@ async fn run_bash_owner(
                         &namespace,
                         &run_id,
                         command_id.clone(),
-                        timeout_duration,
+                        timeout,
                         fetch_health,
                     )
                     .map_err(|error| error.to_string())?;
@@ -192,31 +268,17 @@ async fn run_bash_owner(
                 launch.sandbox = sandbox;
                 Ok(launch)
             },
-            timeout_duration,
-            state.max_output_chars,
+            options,
             cleanup_dir,
         )
         .await
         .map_err(|error| supervisor_runtime_error(&state.bash_health, error))?;
-    let result = handle.wait_or_caller_drop(caller_drop).await;
-    let ending = match &result {
-        Ok(output) => output.termination.as_str(),
-        Err(_) => "error",
-    };
-    state.metrics.increment(&metrics::COMMANDS, &[ending]);
-    let output = result.map_err(|error| supervisor_runtime_error(&state.bash_health, error))?;
-    Ok(BashResponse {
-        bash_env_version: runtime_env::BASH_ENV_VERSION,
-        termination: ending.to_string(),
-        exit_code: output.termination.exit_code(),
-        signal: output.termination.signal(),
-        stdout: output.stdout,
-        stderr: output.stderr,
-        duration_ms: started.elapsed().as_millis(),
-        timeout_ms: timeout_duration.as_millis() as u64,
-        truncated: output.stdout_dropped_bytes > 0 || output.stderr_dropped_bytes > 0,
-        stdout_dropped_bytes: output.stdout_dropped_bytes,
-        stderr_dropped_bytes: output.stderr_dropped_bytes,
+    Ok(RequestCommand {
+        handle,
+        started,
+        timeout,
+        _running: running,
+        _slot: slot,
     })
 }
 
@@ -285,10 +347,6 @@ async fn prepare_bash_cwd(
             Ok((host_cwd, virtual_cwd))
         }
     }
-}
-
-fn caller_dropped(caller_drop: &tokio::sync::watch::Receiver<bool>) -> bool {
-    *caller_drop.borrow()
 }
 
 async fn cleanup_unstarted_bash(cleanup_dir: Option<PathBuf>) -> Result<(), RuntimeError> {
@@ -413,6 +471,7 @@ async fn sandboxed_shell_command(
     let namespace_key = identity.namespace_key().to_string();
     let workspace = namespace_workspace(state, &namespace_key);
     let skills_root = state.skills_root.clone();
+    let skill_snapshot = state.skill_snapshot.clone();
     let command = command.to_string();
     let virtual_cwd = virtual_cwd.to_string();
     #[cfg(target_os = "linux")]
@@ -433,7 +492,7 @@ async fn sandboxed_shell_command(
         };
         let masks = skills_root
             .as_deref()
-            .map(discover_skills_dotenv_paths)
+            .map(|root| hidden_paths(root, &skill_snapshot))
             .transpose()?
             .unwrap_or_default();
         #[cfg(target_os = "linux")]
@@ -606,99 +665,4 @@ fn add_proot_bind_arg(target: &mut ExecTarget, host: &Path, guest: &str) {
     target
         .args
         .extend(["-b".to_string(), format!("{}:{guest}", host.display())]);
-}
-
-/// Finds what the sandbox has to hide: everything named `.env`, and what a symbolic link with this
-/// name points to. Other links are harmless, because they are resolved inside the sandbox.
-fn discover_skills_dotenv_paths(skills_root: &Path) -> Result<Vec<DotenvMaskSpec>, RuntimeError> {
-    let root = open_skills_root_nofollow(skills_root)?;
-    let mut found = Vec::new();
-    scan_for_dotenv(&root, &root, Path::new(""), 0, &mut found)?;
-    found.sort_unstable_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    // Two links can have the same target, or a target that is hidden together with its directory.
-    let mut masks = Vec::<DotenvMaskSpec>::new();
-    for mask in found {
-        let path = Path::new(&mask.relative_path);
-        if !masks.iter().any(|m| path.starts_with(&m.relative_path)) {
-            masks.push(mask);
-        }
-    }
-    Ok(masks)
-}
-
-fn scan_for_dotenv(
-    root: &cap_std::fs::Dir,
-    dir: &cap_std::fs::Dir,
-    rel: &Path,
-    depth: usize,
-    found: &mut Vec<DotenvMaskSpec>,
-) -> Result<(), RuntimeError> {
-    let invalid = |path: &Path, problem: &str| {
-        RuntimeError::new(
-            ErrorCode::SkillsInvalid,
-            format!("{}: {problem}", join_virtual_path("/skills", path)),
-        )
-    };
-    let failed = |error: io::Error| invalid(rel, "scan failed").with_source(error);
-    for entry in dir.entries().map_err(failed)? {
-        let entry = entry.map_err(failed)?;
-        let file_type = entry.file_type().map_err(failed)?;
-        let name = entry.file_name();
-        let child = rel.join(&name);
-        if is_dotenv_component(&name) && !rel.iter().any(is_dotenv_component) {
-            let target = if file_type.is_symlink() {
-                dotenv_link_target(root, &child).map_err(|error| {
-                    invalid(&child, "the target of this link cannot be hidden").with_source(error)
-                })?
-            } else {
-                Some((child.clone(), file_type))
-            };
-            if let Some((target, target_type)) = target {
-                let kind = if target_type.is_dir() {
-                    DotenvMaskKind::Directory
-                } else if target_type.is_file() {
-                    DotenvMaskKind::File
-                } else {
-                    return Err(invalid(&child, "neither a file nor a directory"));
-                };
-                let relative_path = target
-                    .to_str()
-                    .filter(|path| path.len() <= 1024)
-                    .ok_or_else(|| invalid(&target, "invalid path"))?;
-                if found.len() == 256 {
-                    return Err(invalid(&child, "more than 256 .env files"));
-                }
-                found.push(DotenvMaskSpec {
-                    relative_path: relative_path.to_string(),
-                    kind,
-                });
-            }
-        }
-        if file_type.is_dir() {
-            if depth == MAX_SKILLS_DOTENV_SCAN_DEPTH {
-                return Err(invalid(&child, "more than 16 levels of directories"));
-            }
-            let subdir = dir.open_dir_nofollow(Path::new(&name)).map_err(failed)?;
-            scan_for_dotenv(root, &subdir, &child, depth + 1, found)?;
-        }
-    }
-    Ok(())
-}
-
-/// Resolves a link below the skills root; `None` if there is nothing to hide.
-fn dotenv_link_target(
-    root: &cap_std::fs::Dir,
-    link: &Path,
-) -> io::Result<Option<(PathBuf, cap_std::fs::FileType)>> {
-    let target = match root.canonicalize(link) {
-        Ok(target) => target,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    // A link to a directory that contains it shows nothing new.
-    if target == Path::new(".") || link.starts_with(&target) {
-        return Ok(None);
-    }
-    let file_type = root.symlink_metadata(&target)?.file_type();
-    Ok(Some((target, file_type)))
 }

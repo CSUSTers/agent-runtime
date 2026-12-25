@@ -1,4 +1,5 @@
 use crate::{
+    background::ExecLimits,
     cgroup::{CgroupMode, CgroupTopologyConfig, CommandLimits, ParentLimits},
     exec::{ReadonlyPath, RlimitSpec},
     fetch_protocol::{FETCH_PROTOCOL_VERSION, SecretString},
@@ -26,6 +27,10 @@ const MAX_OUTPUT_CHARS_LIMIT: usize = 1024 * 1024;
 const DEFAULT_MAX_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_TRACE_MAX_BYTES: u64 = 50 * 1024 * 1024;
 const DEFAULT_TRACE_MAX_FILES: u32 = 5;
+const DEFAULT_READ_BYTES_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const DEFAULT_TRANSFER_IDLE_TIMEOUT_SECS: u64 = 60;
+const MIN_WORKSPACE_TTL_SECS: u64 = 600;
+const MAX_WORKSPACE_TTL_SECS: u64 = 10 * 365 * 24 * 3600;
 /// Later deadlines could overflow the clock.
 const MAX_COMMAND_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 /// The kernel accepts no other values.
@@ -35,6 +40,8 @@ const MAX_CONCURRENT_COMMANDS_LIMIT: u64 = 1024;
 const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_COMMAND_QUEUE_SECS: u64 = 30;
 const MAX_COMMAND_QUEUE_SECS: u64 = 600;
+const MAX_EXECS: usize = 1024;
+const MAX_EXEC_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_RECOVERY_ATTEMPTS: u32 = 6;
 const MAX_RECOVERY_ATTEMPTS: u32 = 100;
 const DEFAULT_MAX_CONNECTIONS: u32 = 1024;
@@ -126,10 +133,14 @@ pub fn listen_addr(get: impl Fn(&str) -> Option<String>) -> Result<SocketAddr, C
         .map_err(|_| ConfigError::new("AGENT_RUNTIME_ADDR must be a socket address"))
 }
 
+#[derive(Debug)]
 pub struct RuntimeConfig {
     pub listen_addr: SocketAddr,
     pub workspace_root: PathBuf,
     pub workspace_max_bytes: u64,
+    pub namespace_max_bytes: u64,
+    /// Workspaces that were not used for this time are deleted.
+    pub workspace_ttl: Option<Duration>,
     pub skills_root: Option<PathBuf>,
     /// `None` when bash is disabled.
     pub cgroup: Option<CgroupMode>,
@@ -148,18 +159,22 @@ pub struct RuntimeConfig {
     pub max_concurrent_commands: Option<u64>,
     /// How long a command waits for others to end before it is rejected.
     pub command_queue_timeout: Duration,
+    pub exec_limits: ExecLimits,
     /// Attempts to make bash available again before the runtime exits; 0 means that it never does.
     pub bash_recovery_attempts: u32,
     pub max_connections: u32,
     pub header_timeout: Duration,
     pub allow_root: bool,
     pub auth_token: SecretString,
+    pub admin_token: Option<SecretString>,
     pub max_output_chars: usize,
     pub max_json_body_bytes: usize,
     pub trace_jsonl_path: Option<PathBuf>,
     pub trace_max_bytes: u64,
     pub trace_max_files: u32,
     pub exec_helper: Option<PathBuf>,
+    pub read_bytes_max_bytes: u64,
+    pub transfer_idle_timeout: Duration,
 }
 
 impl RuntimeConfig {
@@ -177,7 +192,32 @@ impl RuntimeConfig {
         let cgroup = bash_enabled.then(|| cgroup_mode(&get)).transpose()?;
         let workspace_max_bytes =
             required_positive_number(&get, "AGENT_RUNTIME_WORKSPACE_MAX_BYTES")?;
+        let namespace_max_bytes = bounded_number(
+            &get,
+            "AGENT_RUNTIME_NAMESPACE_MAX_BYTES",
+            workspace_max_bytes,
+            workspace_max_bytes,
+        )?;
+        let workspace_ttl_secs = bounded_nonnegative_number(
+            &get,
+            "AGENT_RUNTIME_WORKSPACE_TTL_SECS",
+            0,
+            MAX_WORKSPACE_TTL_SECS,
+        )?;
+        if (1..MIN_WORKSPACE_TTL_SECS).contains(&workspace_ttl_secs) {
+            return Err(ConfigError::new(format!(
+                "AGENT_RUNTIME_WORKSPACE_TTL_SECS must be 0 or at least {MIN_WORKSPACE_TTL_SECS}"
+            )));
+        }
         let auth_token = SecretString::new(required_string(&get, "AGENT_RUNTIME_TOKEN")?);
+        let admin_token = get("AGENT_RUNTIME_ADMIN_TOKEN")
+            .map(|token| token.trim().to_string())
+            .filter(|token| !token.is_empty());
+        if admin_token.as_deref() == Some(auth_token.expose_secret()) {
+            return Err(ConfigError::new(
+                "AGENT_RUNTIME_ADMIN_TOKEN must differ from AGENT_RUNTIME_TOKEN",
+            ));
+        }
 
         let (bash_sandbox, bash_landlock) = parse::sandbox_config(&get)?;
         if bash_sandbox == ConfiguredSandboxMode::Proot && bash_landlock == LandlockPolicy::Required
@@ -274,6 +314,9 @@ impl RuntimeConfig {
             listen_addr,
             workspace_root,
             workspace_max_bytes,
+            namespace_max_bytes,
+            workspace_ttl: (workspace_ttl_secs > 0)
+                .then(|| Duration::from_secs(workspace_ttl_secs)),
             skills_root,
             cgroup,
             allow_unlimited_parent: optional_bool(
@@ -313,6 +356,7 @@ impl RuntimeConfig {
                 DEFAULT_COMMAND_QUEUE_SECS,
                 MAX_COMMAND_QUEUE_SECS,
             )?),
+            exec_limits: exec_limits(&get)?,
             bash_recovery_attempts: bounded_nonnegative_number(
                 &get,
                 "AGENT_RUNTIME_BASH_RECOVERY_ATTEMPTS",
@@ -333,6 +377,7 @@ impl RuntimeConfig {
             )?),
             allow_root: optional_bool(&get, "AGENT_RUNTIME_ALLOW_ROOT", false)?,
             auth_token,
+            admin_token: admin_token.map(SecretString::new),
             max_output_chars: bounded_number(
                 &get,
                 "AGENT_RUNTIME_MAX_OUTPUT_CHARS",
@@ -359,6 +404,18 @@ impl RuntimeConfig {
                 100,
             )?,
             exec_helper: optional_supplied_path(&get, "AGENT_RUNTIME_EXEC_HELPER")?,
+            read_bytes_max_bytes: bounded_number(
+                &get,
+                "AGENT_RUNTIME_READ_BYTES_MAX_BYTES",
+                DEFAULT_READ_BYTES_MAX_BYTES,
+                u64::MAX / 2,
+            )?,
+            transfer_idle_timeout: Duration::from_secs(bounded_number(
+                &get,
+                "AGENT_RUNTIME_TRANSFER_IDLE_TIMEOUT_SECS",
+                DEFAULT_TRANSFER_IDLE_TIMEOUT_SECS,
+                3600,
+            )?),
         })
     }
 }
@@ -375,12 +432,14 @@ impl RuntimeConfig {
             .and_then(|()| self.workspace_root.canonicalize())
             .map_err(|error| failed("workspace root", &self.workspace_root, error))?;
         if let Some(root) = &mut self.skills_root {
-            match root.canonicalize() {
-                Ok(resolved) => *root = resolved,
+            *root = match root.canonicalize() {
                 // The skills directory is optional.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(failed("skills root", root, error)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    std::path::absolute(&*root)
+                }
+                result => result,
             }
+            .map_err(|error| failed("skills root", root, error))?;
         }
         let mut private = vec![self.workspace_root.as_path()];
         // Commands may read the skills, but not their .env files.
@@ -430,6 +489,51 @@ fn cgroup_mode(get: &impl Fn(&str) -> Option<String>) -> Result<CgroupMode, Conf
     }
 }
 
+fn exec_limits(get: &impl Fn(&str) -> Option<String>) -> Result<ExecLimits, ConfigError> {
+    let defaults = ExecLimits::default();
+    // Longer times could overflow the clock.
+    let max_secs = MAX_COMMAND_TIMEOUT_SECS;
+    let idle_secs = bounded_nonnegative_number(
+        get,
+        "AGENT_RUNTIME_EXEC_IDLE_SECS",
+        defaults.idle_timeout.map_or(0, |idle| idle.as_secs()),
+        max_secs,
+    )?;
+    Ok(ExecLimits {
+        max_per_namespace: bounded_number(
+            get,
+            "AGENT_RUNTIME_EXEC_MAX_PER_NAMESPACE",
+            defaults.max_per_namespace,
+            MAX_EXECS,
+        )?,
+        timeout: Duration::from_secs(bounded_number(
+            get,
+            "AGENT_RUNTIME_EXEC_TIMEOUT_SECS",
+            defaults.timeout.as_secs(),
+            max_secs,
+        )?),
+        idle_timeout: (idle_secs > 0).then(|| Duration::from_secs(idle_secs)),
+        output_bytes: bounded_number(
+            get,
+            "AGENT_RUNTIME_EXEC_OUTPUT_BYTES",
+            defaults.output_bytes,
+            MAX_EXEC_OUTPUT_BYTES,
+        )?,
+        retention: Duration::from_secs(bounded_number(
+            get,
+            "AGENT_RUNTIME_EXEC_RETENTION_SECS",
+            defaults.retention.as_secs(),
+            max_secs,
+        )?),
+        max_ended: bounded_number(
+            get,
+            "AGENT_RUNTIME_EXEC_MAX_ENDED",
+            defaults.max_ended,
+            MAX_EXECS,
+        )?,
+    })
+}
+
 fn optional_number(
     get: &impl Fn(&str) -> Option<String>,
     name: &str,
@@ -466,42 +570,6 @@ fn default_max_connections() -> u32 {
         .map_or(DEFAULT_MAX_CONNECTIONS, |half| {
             half.clamp(1, DEFAULT_MAX_CONNECTIONS)
         })
-}
-
-impl fmt::Debug for RuntimeConfig {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RuntimeConfig")
-            .field("listen_addr", &self.listen_addr)
-            .field("workspace_root", &self.workspace_root)
-            .field("workspace_max_bytes", &self.workspace_max_bytes)
-            .field("skills_root", &self.skills_root)
-            .field("cgroup", &self.cgroup)
-            .field("allow_unlimited_parent", &self.allow_unlimited_parent)
-            .field("command_limits", &self.command_limits)
-            .field("command_nproc", &self.command_nproc)
-            .field("command_nofile", &self.command_nofile)
-            .field("command_fsize_bytes", &self.command_fsize_bytes)
-            .field("bash_sandbox", &self.bash_sandbox)
-            .field("bash_landlock", &self.bash_landlock)
-            .field("sandbox_readonly_paths", &self.sandbox_readonly_paths)
-            .field("fetch", &self.fetch)
-            .field("command_timeout", &self.command_timeout)
-            .field("max_concurrent_commands", &self.max_concurrent_commands)
-            .field("command_queue_timeout", &self.command_queue_timeout)
-            .field("bash_recovery_attempts", &self.bash_recovery_attempts)
-            .field("max_connections", &self.max_connections)
-            .field("header_timeout", &self.header_timeout)
-            .field("allow_root", &self.allow_root)
-            .field("auth_token", &"[REDACTED]")
-            .field("max_output_chars", &self.max_output_chars)
-            .field("max_json_body_bytes", &self.max_json_body_bytes)
-            .field("trace_jsonl_path", &self.trace_jsonl_path)
-            .field("trace_max_bytes", &self.trace_max_bytes)
-            .field("trace_max_files", &self.trace_max_files)
-            .field("exec_helper", &self.exec_helper)
-            .finish()
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

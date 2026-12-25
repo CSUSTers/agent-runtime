@@ -104,6 +104,47 @@ pub struct ExecTarget {
     pub cwd: PathBuf,
 }
 
+/// Which part of the output is kept.
+#[derive(Clone)]
+pub enum OutputMode {
+    /// The start and the end of each stream, at most this number of bytes. It becomes a part of
+    /// the [`CommandOutput`].
+    Ends(usize),
+    /// The latest output, which can be read while the command runs.
+    Live(Arc<LiveOutput>),
+}
+
+#[derive(Clone)]
+pub struct CommandOptions {
+    pub timeout: Duration,
+    pub output: OutputMode,
+    /// Whether [`CommandHandle::take_stdin`] returns a pipe. Otherwise the command reads an empty
+    /// input.
+    pub stdin: bool,
+    /// Whether the CPU budget counts for this command.
+    pub cpu_budget: bool,
+}
+
+impl CommandOptions {
+    pub fn new(timeout: Duration, max_output_chars: usize) -> Self {
+        Self {
+            timeout,
+            output: OutputMode::Ends(max_output_chars),
+            stdin: false,
+            cpu_budget: true,
+        }
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(super) fn stdio(&self) -> Stdio {
+        if self.stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        }
+    }
+}
+
 /// How a command that has been started ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Termination {
@@ -115,6 +156,10 @@ pub enum Termination {
     CpuBudget,
     /// The runtime shuts down, bash became unavailable, or the caller is gone.
     Canceled,
+    /// The caller stopped a background command.
+    Stopped,
+    /// Nobody used a background command for a long time.
+    IdleTimeout,
 }
 
 impl Termination {
@@ -127,6 +172,8 @@ impl Termination {
             Self::Timeout => "timeout",
             Self::CpuBudget => "cpu_budget",
             Self::Canceled => "canceled",
+            Self::Stopped => "stopped",
+            Self::IdleTimeout => "idle_timeout",
         }
     }
 

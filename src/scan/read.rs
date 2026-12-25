@@ -1,5 +1,6 @@
+use super::ScanBudget;
 use std::{
-    io::{self, Read},
+    io::{self, BufRead as _, BufReader, Read, Seek},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -10,11 +11,6 @@ pub const TRUNCATION_MARKER: &str = "\n[truncated]";
 pub struct BoundedText {
     pub text: String,
     pub truncated: bool,
-}
-
-pub fn read_text_bounded<R: Read>(reader: &mut R, output_limit: usize) -> io::Result<BoundedText> {
-    let cancel = AtomicBool::new(false);
-    read_text_bounded_cancellable(reader, output_limit, &cancel)
 }
 
 pub fn read_text_bounded_cancellable<R: Read>(
@@ -63,23 +59,6 @@ pub fn read_text_bounded_cancellable<R: Read>(
     }
 }
 
-pub fn finish_bounded_text(text: String, truncated: bool) -> BoundedText {
-    if !truncated {
-        return BoundedText {
-            text,
-            truncated: false,
-        };
-    }
-    let mut text = text;
-    if !text.ends_with(TRUNCATION_MARKER) {
-        text.push_str(TRUNCATION_MARKER);
-    }
-    BoundedText {
-        text,
-        truncated: true,
-    }
-}
-
 fn valid_prefix_len(bytes: &[u8]) -> io::Result<usize> {
     match std::str::from_utf8(bytes) {
         Ok(_) => Ok(bytes.len()),
@@ -97,5 +76,116 @@ fn truncated_prefix(bytes: &[u8], valid_prefix: usize, output_limit: usize) -> B
     while !valid.is_char_boundary(end) {
         end -= 1;
     }
-    finish_bounded_text(valid[..end].to_string(), true)
+    BoundedText {
+        text: format!("{}{TRUNCATION_MARKER}", &valid[..end]),
+        truncated: true,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Lines {
+    pub text: String,
+    /// Counted from 1.
+    pub start_line: u64,
+    /// Where to go on. `None` at the end of the file.
+    pub next_line: Option<u64>,
+    /// `text` is only the beginning of one line.
+    pub line_truncated: bool,
+}
+
+/// Fails with `ErrorKind::TimedOut` when the budget is used up.
+struct BudgetedReader<'a, R> {
+    reader: &'a mut R,
+    budget: &'a mut ScanBudget,
+}
+
+impl<R: Read> Read for BudgetedReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.budget
+            .read_chunk(self.reader, buffer)?
+            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
+}
+
+/// Reads complete lines with their line breaks. A negative `start_line` counts from the end: -1 is
+/// the last line. `text` has at most `output_limit` bytes.
+pub fn read_lines(
+    reader: &mut (impl Read + Seek),
+    start_line: i64,
+    max_lines: u64,
+    output_limit: usize,
+    budget: &mut ScanBudget,
+) -> io::Result<Lines> {
+    let start_line = match u64::try_from(start_line) {
+        Ok(start_line) => start_line,
+        Err(_) => {
+            let mut reader = BufReader::new(BudgetedReader { reader, budget });
+            let mut lines = 0_u64;
+            while reader.skip_until(b'\n')? > 0 {
+                lines += 1;
+            }
+            (lines + 1).saturating_sub(start_line.unsigned_abs()).max(1)
+        }
+    };
+    reader.rewind()?;
+    let mut reader = BufReader::new(BudgetedReader { reader, budget });
+    for _ in 1..start_line {
+        if reader.skip_until(b'\n')? == 0 {
+            break;
+        }
+    }
+
+    let mut text = Vec::new();
+    let mut next_line = start_line;
+    let mut line_truncated = false;
+    while next_line - start_line < max_lines {
+        let complete = text.len();
+        // One byte more than there is room for shows that a line is too long.
+        let room = output_limit - complete;
+        let read = (&mut reader)
+            .take(room as u64 + 1)
+            .read_until(b'\n', &mut text)?;
+        if read == 0 {
+            break;
+        }
+        if read > room {
+            if complete > 0 {
+                text.truncate(complete);
+                return into_lines(text, start_line, Some(next_line), false);
+            }
+            line_truncated = true;
+            if !text.ends_with(b"\n") {
+                reader.skip_until(b'\n')?;
+            }
+            text.truncate(output_limit);
+            let valid = valid_prefix_len(&text)?;
+            text.truncate(valid);
+        }
+        next_line += 1;
+        if line_truncated {
+            break;
+        }
+    }
+    let is_end = reader.fill_buf()?.is_empty();
+    into_lines(
+        text,
+        start_line,
+        (!is_end).then_some(next_line),
+        line_truncated,
+    )
+}
+
+fn into_lines(
+    text: Vec<u8>,
+    start_line: u64,
+    next_line: Option<u64>,
+    line_truncated: bool,
+) -> io::Result<Lines> {
+    Ok(Lines {
+        text: String::from_utf8(text)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "input is not valid UTF-8"))?,
+        start_line,
+        next_line,
+        line_truncated,
+    })
 }

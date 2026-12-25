@@ -1,17 +1,27 @@
 use super::*;
+use tokio::io::AsyncWriteExt as _;
 
 #[tokio::test(start_paused = true)]
-async fn join_collector_bounded_aborts_stalled_collector() {
-    let task = tokio::spawn(std::future::pending::<io::Result<CollectedOutput>>());
-    let error = join_collector_bounded(task, "stdout")
-        .await
-        .err()
-        .expect("stalled collector must time out");
-    assert!(matches!(error, SupervisorError::Command(_)));
+async fn output_ends_with_the_command_whatever_the_pipe_does() {
+    let ended = CancellationToken::new();
+    let (mut pipe, silent) = tokio::io::duplex(100);
+    let silent = tokio::spawn(collect_ends(silent, 100, ended.clone()));
+    let endless = tokio::spawn(collect_ends(tokio::io::repeat(b'x'), 100, ended.clone()));
+    pipe.write_all(b"text").await.unwrap();
+    ended.cancel();
+    // The clock stands still while something is read.
+    for _ in 0..100 {
+        tokio::time::advance(REST_TIMEOUT).await;
+    }
+
+    assert!(silent.is_finished() && endless.is_finished());
+    assert_eq!(silent.await.unwrap().unwrap().text, "text");
 }
 
 async fn collect(bytes: &[u8], limit: usize) -> CollectedOutput {
-    let output = collect_output(bytes, limit).await.unwrap();
+    let output = collect_ends(bytes, limit, CancellationToken::new())
+        .await
+        .unwrap();
     assert!(output.text.len() <= limit, "{} bytes", output.text.len());
     output
 }
@@ -90,7 +100,9 @@ async fn small_limit_keeps_only_the_start() {
 #[tokio::test]
 async fn endless_output_is_read_to_the_end() {
     let endless = tokio::io::repeat(b'x').take(100 * 1024 * 1024);
-    let output = collect_output(endless, 1000).await.unwrap();
+    let output = collect_ends(endless, 1000, CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(output.text.len(), 1000);
     assert_eq!(output.dropped_bytes, 100 * 1024 * 1024 - (1000 - 38));
 }

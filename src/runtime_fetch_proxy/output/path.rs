@@ -1,8 +1,9 @@
 use super::super::{RuntimeFetchProxyError, output_error};
-use crate::workspace_fs::{
-    adjacent_temporary_name_io, is_symlink_loop, open_or_create_dir_nofollow,
+use crate::workspace_fs::{is_symlink_loop, open_or_create_dir_nofollow};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, Metadata},
 };
-use cap_std::{ambient_authority, fs::Dir};
 use std::{
     ffi::OsString,
     io,
@@ -79,22 +80,15 @@ fn classify_output_parent_error(error: io::Error) -> RuntimeFetchProxyError {
 pub(super) fn reject_cap_destination(
     parent: &Dir,
     destination: &OsString,
-) -> Result<(), RuntimeFetchProxyError> {
+) -> Result<Option<Metadata>, RuntimeFetchProxyError> {
     match parent.symlink_metadata(Path::new(destination)) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => Err(
             RuntimeFetchProxyError::policy("output destination is not a safe regular file"),
         ),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(output_error(error)),
     }
-}
-
-pub(super) fn unique_temporary_name(
-    destination: &OsString,
-) -> Result<OsString, RuntimeFetchProxyError> {
-    adjacent_temporary_name_io(destination)
-        .map_err(|_| RuntimeFetchProxyError::new("create output temporary name failed"))
 }
 
 #[cfg(test)]

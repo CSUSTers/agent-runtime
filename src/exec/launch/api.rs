@@ -15,8 +15,7 @@ impl CommandSupervisor {
             identity,
             target,
             move || CommandLaunch::unavailable(env).map_err(|error| error.to_string()),
-            timeout,
-            max_output_chars,
+            CommandOptions::new(timeout, max_output_chars),
             cleanup_dir,
         )
         .await

@@ -116,3 +116,21 @@ fn missing_namespaces_are_no_reason_to_use_proot_by_default() {
         assert!(status.contains(expected), "{status}");
     }
 }
+
+#[test]
+fn skills_directory_is_optional() {
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("missing");
+    for skills_root in [None, Some(missing)] {
+        let mut program = Command::new(env!("CARGO_BIN_EXE_agent-runtime"));
+        let addr = runtime(&mut program, directory.path());
+        program.env("AGENT_RUNTIME_BASH_ENABLED", "false");
+        match skills_root {
+            Some(path) => program.env("AGENT_RUNTIME_SKILLS_ROOT", path),
+            // The default is `skills` in the working directory.
+            None => program.env_remove("AGENT_RUNTIME_SKILLS_ROOT"),
+        };
+        let status = status(program, addr);
+        assert!(status.contains(r#""ok":true"#), "{status}");
+    }
+}

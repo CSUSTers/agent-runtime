@@ -314,7 +314,7 @@ mod real_cgroup {
         AppState {
             workspace_root: workspace.to_path_buf(),
             skills_root: None,
-            skill_snapshot: FrozenSkillSnapshot::empty().unwrap(),
+            skill_snapshot: FrozenSkillSnapshot::empty(),
             auth: RuntimeAuth::Disabled,
             max_output_chars: 1024,
             max_json_body_bytes: 1024,
@@ -327,8 +327,95 @@ mod real_cgroup {
             require_fetch_for_readiness: false,
             workspace_budget,
             namespace_gate: Default::default(),
+            read_bytes_max_bytes: 1024,
+            transfer_idle_timeout: Duration::from_secs(60),
+            shutdown: Default::default(),
+            trash: Default::default(),
+            admin_token: None,
+            last_use: Default::default(),
+            background_tasks: Default::default(),
+            execs: Default::default(),
             metrics: Default::default(),
         }
+    }
+
+    async fn post(
+        app: &axum::Router,
+        path: &str,
+        mut body: serde_json::Value,
+    ) -> serde_json::Value {
+        use tower::ServiceExt as _;
+
+        body["namespace"] = "ns".into();
+        body["run_id"] = "run".into();
+        let request = http::Request::post(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX);
+        serde_json::from_slice(&body.await.unwrap()).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires an empty delegated cgroup v2 subtree owned by the test UID"]
+    fn background_command_lives_until_its_end_and_leaves_nothing() {
+        use serde_json::json;
+
+        let root = cgroup_root();
+        let commands = || {
+            let entries = std::fs::read_dir(&root).unwrap();
+            let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+            names.filter(|name| name.starts_with("cmd-")).count()
+        };
+        // The kernel kills the monitor of a sandbox when the thread that started it ends. The
+        // threads for blocking work end soon here.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .thread_keep_alive(Duration::from_millis(20))
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let workspace = tempfile::tempdir().unwrap();
+            let supervisor = supervisor(&root, env!("CARGO_BIN_EXE_agent-runtime-exec").into());
+            let state = runtime_state(workspace.path(), supervisor).await;
+            let app = agent_runtime::app(state);
+
+            let command = "echo $$; sleep 1000 & read line; echo \"got $line\"; exit 3";
+            let exec = post(&app, "/v1/exec", json!({"command": command, "stdin": true})).await;
+            let id = &exec["exec_id"];
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(commands(), 1);
+            let input = json!({"exec_id": id, "data": "text\n"});
+            assert_eq!(
+                post(&app, "/v1/exec/stdin", input).await["bytes_written"],
+                5
+            );
+            let mut output = json!({});
+            while output["state"] != "exited" {
+                let read = json!({"exec_id": id, "wait_ms": 10_000});
+                output = post(&app, "/v1/exec/output", read).await;
+            }
+            // The background process does not matter, and the exit code is that of bash.
+            assert_eq!(output["exit_code"], 3, "{output}");
+            let chunks = output["chunks"].as_array().unwrap().iter();
+            let text = chunks.map(|chunk| chunk["data"].as_str().unwrap());
+            assert_eq!(text.collect::<String>(), "1\ngot text\n");
+            assert_eq!(commands(), 0);
+
+            let command = "trap \"\" TERM; setsid sleep 1000 & sleep 1000";
+            let exec = post(&app, "/v1/exec", json!({ "command": command })).await;
+            assert_eq!(commands(), 1);
+            let stop = json!({"exec_id": exec["exec_id"]});
+            let status = post(&app, "/v1/exec/stop", stop).await;
+            assert_eq!(status["termination"], "stopped", "{status}");
+            assert_eq!(commands(), 0);
+            let jails = std::fs::read_dir(workspace.path().join(".runtime-jails")).unwrap();
+            for jail in jails {
+                let left = std::fs::read_dir(jail.unwrap().path()).unwrap().count();
+                assert_eq!(left, 0);
+            }
+        });
     }
 
     #[tokio::test]
@@ -567,7 +654,8 @@ mod real_cgroup {
         assert!(output.contains(r#""stdout":"42\n""#), "{output}");
         assert_eq!(service.lines().count(), 2, "{service}");
         assert_eq!(pids, "168\n");
-        assert_eq!(memory, "666894336\n");
+        // Without 64 MiB for the runtime and 64 MiB for the output of execs.
+        assert_eq!(memory, "599785472\n");
         assert!(exit.success());
     }
 

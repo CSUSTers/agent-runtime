@@ -2,6 +2,7 @@
 use agent_runtime::cgroup::CgroupConfig;
 use agent_runtime::{
     AppState, ResolvedSandbox, RuntimeAuth, app,
+    background::BackgroundExecs,
     cgroup::CgroupMode,
     config::{RuntimeConfig, RuntimeFetchConfig},
     exec::{BashHealth, CommandSupervisor},
@@ -18,6 +19,7 @@ use agent_runtime::{
 use std::path::PathBuf;
 use std::{env, path::Path};
 use tokio::net::TcpListener;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing_subscriber::{EnvFilter, fmt};
 use zeroize::Zeroize;
 
@@ -44,8 +46,11 @@ async fn main() -> anyhow::Result<()> {
     config.resolve_roots()?;
     let config = config;
     let skill_snapshot = FrozenSkillSnapshot::load(config.skills_root.as_deref())?;
-    let workspace_budget =
-        WorkspaceBudget::new(&config.workspace_root, config.workspace_max_bytes)?;
+    let workspace_budget = WorkspaceBudget::with_namespace_limit(
+        &config.workspace_root,
+        config.workspace_max_bytes,
+        config.namespace_max_bytes,
+    )?;
     let (fetch_proxy, require_fetch_for_readiness) = match &config.fetch {
         RuntimeFetchConfig::Disabled => {
             (RuntimeFetchProxy::disabled(workspace_budget.clone()), false)
@@ -77,11 +82,16 @@ async fn main() -> anyhow::Result<()> {
         Err(health) => (None, health),
     };
 
+    let workspace_root_lock = agent_runtime::workspace_sweep::sweep(&workspace_budget).await;
+    let shutdown = CancellationToken::new();
+    let background_tasks = TaskTracker::new();
+    let execs = BackgroundExecs::new(config.exec_limits);
     let state = AppState {
         workspace_root: workspace_budget.root().to_path_buf(),
         skills_root: config.skills_root.clone(),
         skill_snapshot,
         auth: RuntimeAuth::Token(config.auth_token),
+        admin_token: config.admin_token,
         max_output_chars: config.max_output_chars,
         max_json_body_bytes: config.max_json_body_bytes,
         command_timeout: config.command_timeout,
@@ -96,6 +106,13 @@ async fn main() -> anyhow::Result<()> {
         require_fetch_for_readiness,
         workspace_budget,
         namespace_gate: NamespaceGate::default(),
+        read_bytes_max_bytes: config.read_bytes_max_bytes,
+        transfer_idle_timeout: config.transfer_idle_timeout,
+        shutdown: shutdown.clone(),
+        trash: Default::default(),
+        last_use: Default::default(),
+        background_tasks: background_tasks.clone(),
+        execs: execs.clone(),
         metrics: Default::default(),
     };
 
@@ -109,30 +126,44 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(not(target_os = "linux"))]
     let bash_given_up = std::future::pending::<String>();
 
+    // Another runtime with the same root would not notice that a workspace is deleted.
+    if let Some(ttl) = config.workspace_ttl
+        && workspace_root_lock.is_some()
+    {
+        background_tasks.spawn(agent_runtime::expire_workspaces(state.clone(), ttl));
+    }
+
+    // Before anybody can see that the runtime is ready, and send a signal.
+    let shutdown_signal = shutdown_signal()?;
     let listener = TcpListener::bind(config.listen_addr).await?;
-    tracing::info!(addr = %config.listen_addr, "agent runtime listening");
+    tracing::info!(addr = %listener.local_addr()?, "agent runtime listening");
     let shutdown_supervisor = command_supervisor.clone();
     let limits = ConnectionLimits {
         max_connections: config.max_connections as usize,
         header_timeout: config.header_timeout,
+        write_timeout: config.transfer_idle_timeout,
     };
     let mut bash_result = Ok(());
     serve(listener, app(state), limits, async {
         tokio::select! {
-            () = shutdown_signal() => {}
+            () = shutdown_signal => {}
             reason = bash_given_up => {
                 tracing::error!(%reason, "bash did not become available again, shutting down");
                 bash_result = Err(anyhow::anyhow!(reason));
             }
         }
+        shutdown.cancel();
         if let Some(supervisor) = shutdown_supervisor {
             supervisor.shutdown().await;
         }
     })
     .await;
+    background_tasks.close();
+    background_tasks.wait().await;
     if let Some(supervisor) = &command_supervisor {
         supervisor.shutdown().await;
     }
+    execs.wait_until_ended().await;
     let proxy_shutdown = fetch_proxy.shutdown().await;
     let stale_recovery = match &command_supervisor {
         Some(supervisor) => supervisor.recover_stale().await,
@@ -160,31 +191,26 @@ fn shutdown_result<const N: usize>(steps: [anyhow::Result<()>; N]) -> anyhow::Re
     Ok(())
 }
 
-async fn shutdown_signal() {
-    #[cfg(target_os = "linux")]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
+/// Installs the handlers at once. The returned future waits for a signal.
+#[cfg(target_os = "linux")]
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
 
-        let mut terminate = match signal(SignalKind::terminate()) {
-            Ok(signal) => signal,
-            Err(error) => {
-                tracing::error!(%error, "failed to install SIGTERM shutdown handler");
-                return;
-            }
-        };
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
         tokio::select! {
-            result = tokio::signal::ctrl_c() => {
-                if let Err(error) = result {
-                    tracing::error!(%error, "failed to receive Ctrl-C shutdown signal");
-                }
-            }
             _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
         }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    Ok(async {
         let _ = tokio::signal::ctrl_c().await;
-    }
+    })
 }
 
 fn ensure_production_platform() -> anyhow::Result<()> {
@@ -258,7 +284,11 @@ async fn production_command_supervisor(
     {
         let limits = &config.command_limits;
         let (commands_root, parent) = cgroup
-            .prepare(limits, config.allow_unlimited_parent)
+            .prepare(
+                limits,
+                config.allow_unlimited_parent,
+                config.exec_limits.ended_output_bytes(),
+            )
             .map_err(|error| {
                 tracing::error!(%error, "bash disabled: runtime cgroup topology validation failed");
                 BashHealth::unavailable(

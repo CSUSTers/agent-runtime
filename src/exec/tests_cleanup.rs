@@ -1,6 +1,6 @@
 use super::{
-    BashHealth, CommandHandle, CommandOutput, CommandSupervisor, ExecInitStage, ExecStatusRecord,
-    ExecTarget, SupervisorError, Termination,
+    BashHealth, CommandHandle, CommandOptions, CommandOutput, CommandSupervisor, ExecInitStage,
+    ExecStatusRecord, ExecTarget, SupervisorError, Termination,
     supervisor::{
         DirectExecStatus,
         test_support::{fixture_cgroups, test_identity},
@@ -84,7 +84,7 @@ thread_local! {
 }
 
 #[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Logs(Arc<Mutex<Vec<u8>>>);
 
 impl io::Write for Logs {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -102,7 +102,7 @@ impl Logs {
     ///
     /// The subscriber is the one of the whole process. When a test sets one only for its own thread,
     /// and another thread is the first to reach an event, the event is disabled for both.
-    fn capture() -> Self {
+    pub(super) fn capture() -> Self {
         static SUBSCRIBER: Once = Once::new();
 
         SUBSCRIBER.call_once(|| {
@@ -133,7 +133,7 @@ impl Logs {
             .collect()
     }
 
-    fn errors(&self) -> Vec<serde_json::Value> {
+    pub(super) fn errors(&self) -> Vec<serde_json::Value> {
         self.lines()
             .into_iter()
             .filter(|line| line["level"] == "ERROR")
@@ -197,6 +197,37 @@ async fn surviving_processes_make_bash_unavailable_and_are_tried_again() {
     fixture.set_populated(false);
     fixture.supervisor.recover_stale().await.unwrap();
     assert_eq!(fixture.leftovers(), 0);
+    assert!(!fixture.cgroup().exists());
+}
+
+#[tokio::test]
+async fn command_ends_with_its_processes_and_all_of_their_output() {
+    let fixture = Fixture::new(Duration::MAX);
+    let directory = fixture.outside.path();
+    let handle = fixture
+        .start(&format!(
+            "cd {}; echo $$ > pid; until test -e go; do sleep 0.01; done; seq 10000",
+            directory.display()
+        ))
+        .await;
+    // The pipe stays open, because this process has it as well.
+    let _pipe = loop {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let pid = std::fs::read_to_string(directory.join("pid")).unwrap_or_default();
+        if let Some(pid) = pid.strip_suffix('\n') {
+            let stdout = format!("/proc/{pid}/fd/1");
+            break std::fs::File::options().write(true).open(stdout).unwrap();
+        }
+    };
+    std::fs::write(directory.join("go"), "").unwrap();
+
+    let output = tokio::time::timeout(Duration::from_secs(5), handle.wait())
+        .await
+        .expect("nothing of the command is left")
+        .unwrap();
+
+    assert_eq!(output.termination, Termination::Exited(0));
+    assert!(output.stdout.ends_with("\n9999\n10000\n"), "{output:?}");
     assert!(!fixture.cgroup().exists());
 }
 
@@ -267,8 +298,7 @@ async fn time_out_with(
                 CommandLaunch::with_lifecycle_for_tests(Vec::new(), lifecycle)
                     .map_err(|error| error.to_string())
             },
-            Duration::from_millis(500),
-            1024,
+            CommandOptions::new(Duration::from_millis(500), 1024),
             Some(directory),
         )
         .await
@@ -348,8 +378,7 @@ async fn failed_start_cleans_up_whatever_fetch_does() {
                 CommandLaunch::with_lifecycle_for_tests(Vec::new(), lifecycle)
                     .map_err(|error| error.to_string())
             },
-            Duration::from_secs(5),
-            1024,
+            CommandOptions::new(Duration::from_secs(5), 1024),
             Some(directory.clone()),
         )
         .await;

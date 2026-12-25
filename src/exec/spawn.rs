@@ -12,6 +12,7 @@ pub use fd_map::install_exec_fds;
 pub(super) fn spawn_direct(
     target: ExecTarget,
     env: Vec<(String, String)>,
+    stdin: Stdio,
 ) -> Result<Child, SupervisorError> {
     validate_environment(&env)?;
     let spec = ExecSpec {
@@ -29,7 +30,7 @@ pub(super) fn spawn_direct(
     command.current_dir(spec.cwd);
     command.env_clear();
     command.envs(spec.env);
-    command.stdin(Stdio::null());
+    command.stdin(stdin);
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
     command.kill_on_drop(true);
@@ -58,7 +59,8 @@ pub(super) fn spawn_exec_helper_with_control(
     spec: &ExecSpec,
     control_source: std::os::fd::OwnedFd,
 ) -> Result<SpawnedExecHelper, ExecError> {
-    let spawned = spawn_exec_helper_with_control_inner(binary, spec, control_source)?;
+    let spawned =
+        spawn_exec_helper_with_control_inner(binary, spec, control_source, Stdio::null())?;
     finish_spawned_helper_blocking(spawned)
 }
 
@@ -67,8 +69,9 @@ pub(super) async fn spawn_exec_helper_with_control_async(
     binary: &Path,
     spec: &ExecSpec,
     control_source: std::os::fd::OwnedFd,
+    stdin: Stdio,
 ) -> Result<SpawnedExecHelper, ExecError> {
-    let spawned = spawn_exec_helper_with_control_inner(binary, spec, control_source)?;
+    let spawned = spawn_exec_helper_with_control_inner(binary, spec, control_source, stdin)?;
     finish_spawned_helper_async(spawned).await
 }
 
@@ -86,6 +89,7 @@ fn spawn_exec_helper_with_control_inner(
     binary: &Path,
     spec: &ExecSpec,
     control_source: std::os::fd::OwnedFd,
+    stdin: Stdio,
 ) -> Result<StartedExecHelper, ExecError> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
@@ -116,7 +120,7 @@ fn spawn_exec_helper_with_control_inner(
     let mut command = Command::new(binary);
     command.args(helper_argv());
     command.env_clear();
-    command.stdin(Stdio::null());
+    command.stdin(stdin);
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
     command.kill_on_drop(true);

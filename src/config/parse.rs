@@ -1,7 +1,7 @@
 use super::{ConfigError, ConfiguredSandboxMode, LandlockPolicy};
 use crate::fetch_auth::MIN_SIGNING_KEY_BYTES;
 use serde::Deserialize;
-use std::{fs, io::Read, path::PathBuf, time::Duration};
+use std::{fs, path::PathBuf, time::Duration};
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -11,33 +11,19 @@ struct RuntimeFileConfig {
 }
 
 fn read_runtime_file(path: PathBuf) -> Result<RuntimeFileConfig, ConfigError> {
-    const MAX_BYTES: usize = 64 * 1024;
-    let unreadable = |_| ConfigError::new("AGENT_RUNTIME_CONFIG_FILE cannot be read");
     if !path.is_absolute() {
         return Err(ConfigError::new(
             "AGENT_RUNTIME_CONFIG_FILE must be an absolute path",
         ));
     }
-    let file = fs::File::open(path).map_err(unreadable)?;
-    if !file.metadata().map_err(unreadable)?.is_file() {
-        return Err(ConfigError::new(
-            "AGENT_RUNTIME_CONFIG_FILE must be a regular file",
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(unreadable)?;
-    if bytes.len() > MAX_BYTES {
-        return Err(ConfigError::new("AGENT_RUNTIME_CONFIG_FILE exceeds 64 KiB"));
-    }
-    if !bytes.trim_ascii_start().starts_with(b"{") {
-        return Err(ConfigError::new(
-            "AGENT_RUNTIME_CONFIG_FILE must contain a JSON object",
-        ));
-    }
-    serde_json::from_slice(&bytes)
-        .map_err(|_| ConfigError::new("AGENT_RUNTIME_CONFIG_FILE contains invalid configuration"))
+    let bytes = fs::read(path).map_err(|error| {
+        ConfigError::new(format!("AGENT_RUNTIME_CONFIG_FILE cannot be read: {error}"))
+    })?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        ConfigError::new(format!(
+            "AGENT_RUNTIME_CONFIG_FILE contains invalid configuration: {error}"
+        ))
+    })
 }
 
 pub(super) fn sandbox_config(
@@ -115,7 +101,7 @@ pub(crate) fn required_list(
         .map(str::trim)
         .map(str::to_string)
         .collect::<Vec<_>>();
-    if values.is_empty() || values.iter().any(String::is_empty) {
+    if values.iter().any(String::is_empty) {
         return Err(ConfigError::new(format!(
             "{name} must be a non-empty comma-separated list"
         )));
@@ -157,7 +143,7 @@ where
         .trim()
         .parse::<T>()
         .map_err(|_| ConfigError::new(format!("{name} must be a positive integer")))?;
-    if raw.trim().is_empty() || value == T::from(0) || value > maximum {
+    if value == T::from(0) || value > maximum {
         return Err(ConfigError::new(format!(
             "{name} must be between 1 and {maximum}"
         )));
@@ -177,11 +163,11 @@ where
     let Some(raw) = get(name) else {
         return Ok(default);
     };
-    let trimmed = raw.trim();
-    let value = trimmed
+    let value = raw
+        .trim()
         .parse::<T>()
         .map_err(|_| ConfigError::new(format!("{name} must be a non-negative integer")))?;
-    if trimmed.is_empty() || value > maximum {
+    if value > maximum {
         return Err(ConfigError::new(format!(
             "{name} must be between 0 and {maximum}"
         )));
