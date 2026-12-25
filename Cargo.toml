@@ -1,6 +1,6 @@
 [package]
 name = "agent-runtime"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Sandboxed command and file runtime for AI agents, with controlled outbound HTTP"

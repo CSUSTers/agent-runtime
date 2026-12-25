@@ -152,7 +152,7 @@ runtime 因为这些请求头拒绝请求时，状态码仍然是 200，原因�
 
 ```json
 {
-  "version": "0.2.1",
+  "version": "0.3.0",
   "max_output_chars": 12000,
   "commands": {"timeout_ms": 120000, "queue_ms": 30000, "max_concurrent": 3, "max_per_namespace": 2, "memory_bytes": 268435456, "processes": 64},
   "exec": {"timeout_ms": 3600000, "idle_timeout_ms": 600000, "output_bytes": 1048576, "retention_ms": 300000},
