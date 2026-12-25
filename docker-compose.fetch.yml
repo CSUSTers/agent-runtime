@@ -1,0 +1,80 @@
+# Adds the fetch broker, see docs/fetch.md:
+#   docker compose -f docker-compose.yml -f docker-compose.fetch.yml up -d
+services:
+  agent-runtime:
+    depends_on:
+      - agent-fetch-broker
+    environment:
+      AGENT_RUNTIME_FETCH_ENABLED: "true"
+      AGENT_FETCH_SOCKET: /run/agent-fetch/fetch.sock
+      AGENT_FETCH_HMAC_KEY_FILE: /run/agent-fetch-hmac.key
+      AGENT_FETCH_POLICY_VERSION: ${DEPLOY_FETCH_POLICY_VERSION:-1}
+    volumes:
+      - fetch-socket:/run/agent-fetch
+      - type: bind
+        source: ${DEPLOY_FETCH_DIR:-./deploy/fetch}/hmac.key
+        target: /run/agent-fetch-hmac.key
+        read_only: true
+        bind:
+          create_host_path: false
+
+  agent-fetch-broker:
+    image: ${DEPLOY_BROKER_IMAGE:-agent-fetch-broker}
+    build:
+      context: .
+      target: broker
+    restart: unless-stopped
+    env_file: ${DEPLOY_BROKER_ENV:-deploy/broker.env}
+    environment:
+      AGENT_FETCH_SOCKET: /run/agent-fetch/fetch.sock
+      # The user of the runtime image.
+      AGENT_FETCH_PEER_UID: "10001"
+      AGENT_FETCH_PEER_GID: "10001"
+      AGENT_FETCH_HMAC_KEY_FILE: /etc/agent-fetch/hmac.key
+      AGENT_FETCH_AUDIT_PATH: /var/log/agent-fetch/audit.jsonl
+      AGENT_FETCH_POLICY_VERSION: ${DEPLOY_FETCH_POLICY_VERSION:-1}
+    pids_limit: 128
+    cpus: 1
+    # Has to fit AGENT_FETCH_MAX_SESSIONS in broker.env, which explains the relation.
+    mem_limit: ${DEPLOY_BROKER_MEMORY:-512m}
+    memswap_limit: ${DEPLOY_BROKER_MEMORY:-512m}
+    ulimits:
+      nofile: 4096
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - fetch-socket:/run/agent-fetch
+      - ${DEPLOY_FETCH_AUDIT:-fetch-audit}:/var/log/agent-fetch
+      # The key, and the files of policies. The runtime sees only the key.
+      - type: bind
+        source: ${DEPLOY_FETCH_DIR:-./deploy/fetch}
+        target: /etc/agent-fetch
+        read_only: true
+        bind:
+          create_host_path: false
+    # Not the network of the runtime. deploy/agent-fetch-egress.nft limits what it can reach.
+    networks:
+      - fetch-egress
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+
+networks:
+  fetch-egress:
+    driver_opts:
+      # deploy/agent-fetch-egress.nft uses this name.
+      com.docker.network.bridge.name: ${DEPLOY_FETCH_BRIDGE:-br-agent-fetch}
+
+volumes:
+  fetch-audit:
+  # The broker (user 10002) creates the socket, the group 10001 is the one of the runtime.
+  fetch-socket:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=1m,uid=10002,gid=10001,mode=0750,nosuid,nodev,noexec

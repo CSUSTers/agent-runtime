@@ -1,4 +1,6 @@
 use super::super::*;
+use crate::remove_tree::remove_tree;
+use cap_std::fs::Dir;
 
 pub(crate) async fn cleanup_directory(directory: Option<&Path>) -> io::Result<()> {
     let Some(directory) = directory else {
@@ -14,113 +16,85 @@ pub(crate) async fn cleanup_directory(directory: Option<&Path>) -> io::Result<()
     .map_err(io::Error::other)?
 }
 
-#[cfg(target_os = "linux")]
 fn remove_directory(path: &Path) -> io::Result<()> {
-    use crate::sandbox::namespace::{fd_path, open_dir_nofollow};
-    use rustix::fs::{Mode, OFlags, openat};
-    use std::{
-        fs,
-        os::unix::fs::{MetadataExt, PermissionsExt},
-    };
-
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let parent = open_dir_nofollow(path.parent().unwrap())?;
-    let root = fd_path(&parent).join(name);
-    if !fs::symlink_metadata(&root)?.is_dir() {
+    let parent = open_parent(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    if !parent.symlink_metadata(name)?.is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
     }
-    let euid = rustix::process::geteuid().as_raw();
-    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-    let mut stack = vec![fs::File::from(openat(&parent, name, flags, Mode::empty())?)];
-    while let Some(dir) = stack.pop() {
-        let metadata = dir.metadata()?;
-        let anchored = fd_path(&dir);
-        if metadata.uid() == euid && metadata.mode() & 0o700 != 0o700 {
-            fs::set_permissions(
-                &anchored,
-                fs::Permissions::from_mode(metadata.mode() | 0o700),
-            )?;
-        }
-        for entry in fs::read_dir(anchored)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                stack.push(fs::File::from(openat(
-                    &dir,
-                    entry.file_name(),
-                    flags,
-                    Mode::empty(),
-                )?));
-            }
-        }
-    }
-    fs::remove_dir_all(root)
+    remove_tree(&parent, name).map(|_| ())
+}
+
+#[cfg(target_os = "linux")]
+fn open_parent(path: &Path) -> io::Result<Dir> {
+    crate::sandbox::namespace::open_dir_nofollow(path).map(Dir::from_std_file)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn remove_directory(directory: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    make_owner_dirs_removable(directory);
-    std::fs::remove_dir_all(directory)
+fn open_parent(path: &Path) -> io::Result<Dir> {
+    Dir::open_ambient_dir(path, cap_std::ambient_authority())
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
-fn make_owner_dirs_removable(root: &Path) {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-
-    let euid = rustix::process::geteuid().as_raw();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(metadata) = std::fs::symlink_metadata(&dir) else {
-            continue;
-        };
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            continue;
-        }
-        let mode = metadata.mode();
-        if metadata.uid() == euid && (mode & 0o700) != 0o700 {
-            let _ = std::fs::set_permissions(
-                &dir,
-                std::fs::Permissions::from_mode((mode & 0o7777) | 0o700),
-            );
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let child = entry.path();
-            if let Ok(child_meta) = std::fs::symlink_metadata(&child)
-                && !child_meta.file_type().is_symlink()
-                && child_meta.is_dir()
-            {
-                stack.push(child);
-            }
-        }
-    }
-}
-
+/// Kills the process group that a command starts in, if it still exists.
 #[cfg(unix)]
-pub(in crate::exec) fn cleanup_command_process_group(child_id: Option<u32>) -> Result<(), String> {
-    use rustix::{
-        io::Errno,
-        process::{Pid, Signal, kill_process_group},
-    };
+pub(in crate::exec) fn kill_process_group(child_id: Option<u32>) {
+    use rustix::process::{Pid, Signal, kill_process_group};
 
-    let Some(child_id) = child_id else {
-        return Ok(());
-    };
-    let child_id = i32::try_from(child_id)
-        .map_err(|_| format!("command process id {child_id} exceeds i32"))?;
-    let pid = Pid::from_raw(child_id)
-        .ok_or_else(|| format!("command process id {child_id} is not positive"))?;
-    match kill_process_group(pid, Signal::KILL) {
-        Ok(()) | Err(Errno::SRCH) => Ok(()),
-        #[cfg(target_os = "macos")]
-        Err(Errno::PERM) => Ok(()),
-        Err(error) => Err(error.to_string()),
+    if let Some(pid) = child_id
+        .and_then(|id| i32::try_from(id).ok())
+        .and_then(Pid::from_raw)
+    {
+        let _ = kill_process_group(pid, Signal::KILL);
     }
 }
 
 #[cfg(not(unix))]
-pub(in crate::exec) fn cleanup_command_process_group(_child_id: Option<u32>) -> Result<(), String> {
-    Ok(())
+pub(in crate::exec) fn kill_process_group(_child_id: Option<u32>) {}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::cleanup_directory;
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    use std::{fs, process::Command};
+
+    /// The limit for open files belongs to the whole process, so this test runs in its own one.
+    #[tokio::test]
+    async fn wide_and_deep_command_directories_are_removed_with_few_open_files() {
+        const CHILD: &str = "CLEANUP_DIRECTORY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "exec::supervision::cleanup::tests::wide_and_deep_command_directories_are_removed_with_few_open_files",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{text}");
+            assert!(text.contains("1 passed"), "{text}");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let wide = root.path().join("wide");
+        for index in 0..5000 {
+            fs::create_dir_all(wide.join(index.to_string())).unwrap();
+        }
+        let deep = root.path().join("deep");
+        fs::create_dir_all(deep.join("d/".repeat(1000))).unwrap();
+
+        setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(256),
+                ..getrlimit(Resource::Nofile)
+            },
+        )
+        .unwrap();
+        for directory in [wide, deep] {
+            cleanup_directory(Some(&directory)).await.unwrap();
+            assert!(!directory.exists());
+        }
+        assert!(root.path().exists());
+    }
 }

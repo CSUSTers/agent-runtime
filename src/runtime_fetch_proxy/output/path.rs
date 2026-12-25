@@ -1,8 +1,9 @@
 use super::super::{RuntimeFetchProxyError, output_error};
-use crate::workspace_fs::{
-    adjacent_temporary_name_io, is_symlink_loop, open_or_create_dir_nofollow,
+use crate::workspace_fs::{is_symlink_loop, open_or_create_dir_nofollow};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, Metadata},
 };
-use cap_std::{ambient_authority, fs::Dir};
 use std::{
     ffi::OsString,
     io,
@@ -39,6 +40,7 @@ pub(in crate::runtime_fetch_proxy) fn validate_workspace_output_path(
     Ok(relative)
 }
 
+/// `relative` comes from `validate_workspace_output_path`.
 pub(super) fn open_output_parent_nofollow(
     workspace_root: &Path,
     namespace_key: &str,
@@ -46,21 +48,12 @@ pub(super) fn open_output_parent_nofollow(
 ) -> Result<(Dir, OsString), RuntimeFetchProxyError> {
     let root = Dir::open_ambient_dir(workspace_root, ambient_authority()).map_err(output_error)?;
     let mut directory = open_or_create_output_dir(&root, Path::new(namespace_key))?;
-    let mut components = relative.components();
-    let name = components
-        .next_back()
+    let name = relative
+        .file_name()
         .ok_or_else(|| RuntimeFetchProxyError::policy("output path must name a file"))?;
-    for component in components {
-        let Component::Normal(name) = component else {
-            return Err(RuntimeFetchProxyError::policy(
-                "invalid output path component",
-            ));
-        };
-        directory = open_or_create_output_dir(&directory, Path::new(name))?;
+    for component in relative.parent().into_iter().flat_map(Path::components) {
+        directory = open_or_create_output_dir(&directory, Path::new(&component))?;
     }
-    let Component::Normal(name) = name else {
-        return Err(RuntimeFetchProxyError::policy("invalid output file name"));
-    };
     Ok((directory, name.to_os_string()))
 }
 
@@ -79,44 +72,35 @@ fn classify_output_parent_error(error: io::Error) -> RuntimeFetchProxyError {
 pub(super) fn reject_cap_destination(
     parent: &Dir,
     destination: &OsString,
-) -> Result<(), RuntimeFetchProxyError> {
+) -> Result<Option<Metadata>, RuntimeFetchProxyError> {
     match parent.symlink_metadata(Path::new(destination)) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => Err(
             RuntimeFetchProxyError::policy("output destination is not a safe regular file"),
         ),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(output_error(error)),
     }
-}
-
-pub(super) fn unique_temporary_name(
-    destination: &OsString,
-) -> Result<OsString, RuntimeFetchProxyError> {
-    adjacent_temporary_name_io(destination)
-        .map_err(|_| RuntimeFetchProxyError::new("create output temporary name failed"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime_fetch_proxy::RuntimeFetchProxyErrorCategory;
+    use crate::fetch_protocol::ErrorCode;
 
     #[test]
     fn unsafe_parent_types_are_policy_but_permission_and_io_are_internal() {
         assert_eq!(
-            classify_output_parent_error(io::Error::from(io::ErrorKind::NotADirectory)).category(),
-            RuntimeFetchProxyErrorCategory::Policy
+            classify_output_parent_error(io::Error::from(io::ErrorKind::NotADirectory)).code(),
+            ErrorCode::Policy
         );
         assert_eq!(
-            classify_output_parent_error(io::Error::from(io::ErrorKind::PermissionDenied))
-                .category(),
-            RuntimeFetchProxyErrorCategory::Internal
+            classify_output_parent_error(io::Error::from(io::ErrorKind::PermissionDenied)).code(),
+            ErrorCode::Internal
         );
         assert_eq!(
-            classify_output_parent_error(io::Error::from(io::ErrorKind::ReadOnlyFilesystem))
-                .category(),
-            RuntimeFetchProxyErrorCategory::Internal
+            classify_output_parent_error(io::Error::from(io::ErrorKind::ReadOnlyFilesystem)).code(),
+            ErrorCode::Internal
         );
     }
 }

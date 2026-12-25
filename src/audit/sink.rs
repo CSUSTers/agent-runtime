@@ -1,52 +1,29 @@
-use super::records::{
-    AuditRecord, AuditTransaction, CompletionAuditRecord, CompletionAuditRequest,
-};
+use super::records::{AuditRecord, AuditTransaction, TimedAuditRecord};
 use super::{AuditCompletion, AuditStart};
-use serde::Serialize;
+use crate::{fetch_broker::log, jsonl_file::JsonlFile};
 use std::{
-    future::Future,
-    io::{self, Write},
-    path::Path,
-    pin::Pin,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    fmt, io,
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
+    time::SystemTime,
 };
 
-pub type AuditFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, AuditError>> + Send + 'a>>;
+/// The system error of a record that could not be written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditError(String);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AuditHealth {
-    Healthy,
-    Unhealthy,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AuditError {
-    Unhealthy,
-    WriteFailed,
-}
-
-impl std::fmt::Display for AuditError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unhealthy => formatter.write_str("audit sink is unhealthy"),
-            Self::WriteFailed => formatter.write_str("audit record could not be persisted"),
-        }
+impl fmt::Display for AuditError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "audit record cannot be written: {}", self.0)
     }
 }
 
 impl std::error::Error for AuditError {}
 
-pub trait AuditSink: Send + Sync {
-    fn begin(&self, start: AuditStart) -> AuditFuture<'_, AuditTransaction>;
-    fn complete(
-        &self,
-        transaction: AuditTransaction,
-        completion: AuditCompletion,
-    ) -> AuditFuture<'_, ()>;
-    fn health(&self) -> AuditHealth;
+impl From<io::Error> for AuditError {
+    fn from(error: io::Error) -> Self {
+        Self(error.to_string())
+    }
 }
 
 pub trait AuditWriter: Send {
@@ -55,39 +32,44 @@ pub trait AuditWriter: Send {
 
 #[derive(Clone)]
 pub struct JsonlAuditSink {
-    state: Arc<AuditState>,
+    state: Arc<Mutex<AuditState>>,
 }
 
 struct AuditState {
-    writer: Mutex<Box<dyn AuditWriter>>,
-    healthy: AtomicBool,
+    writer: Box<dyn AuditWriter>,
+    outage: Option<Outage>,
+}
+
+/// The time since a record could not be written.
+struct Outage {
+    since: SystemTime,
+    lost_records: u64,
 }
 
 struct FileAuditWriter {
-    file: std::fs::File,
+    file: JsonlFile,
 }
 
 impl AuditWriter for FileAuditWriter {
     fn append(&mut self, serialized_record: &[u8]) -> io::Result<()> {
-        self.file.write_all(serialized_record)?;
-        self.file.write_all(b"\n")?;
-        self.file.flush()?;
-        self.file.sync_data()
+        let mut line = Vec::with_capacity(serialized_record.len() + 1);
+        line.extend_from_slice(serialized_record);
+        line.push(b'\n');
+        self.file.append(&line)?.sync_data()
     }
 }
 
 impl JsonlAuditSink {
-    pub async fn open(path: impl AsRef<Path>) -> Result<Self, AuditError> {
-        let path = path.as_ref().to_path_buf();
-        let file = tokio::task::spawn_blocking(move || {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-        })
-        .await
-        .map_err(|_| AuditError::WriteFailed)?
-        .map_err(|_| AuditError::WriteFailed)?;
+    /// When the file would exceed `max_bytes`, it becomes `<path>.1`, and at most `max_files` old
+    /// files are kept. A `max_bytes` of 0 turns that off.
+    pub fn open(path: impl Into<PathBuf>, max_bytes: u64, max_files: u32) -> io::Result<Self> {
+        let mut file = JsonlFile::new(path.into(), max_bytes, max_files, |error| {
+            log::event(
+                "audit file cannot be renamed; it grows beyond its limit",
+                error,
+            );
+        });
+        file.open()?;
         Ok(Self::with_writer(FileAuditWriter { file }))
     }
 
@@ -96,18 +78,19 @@ impl JsonlAuditSink {
         W: AuditWriter + 'static,
     {
         Self {
-            state: Arc::new(AuditState {
-                writer: Mutex::new(Box::new(writer)),
-                healthy: AtomicBool::new(true),
-            }),
+            state: Arc::new(Mutex::new(AuditState {
+                writer: Box::new(writer),
+                outage: None,
+            })),
         }
     }
 
     pub async fn begin(&self, start: AuditStart) -> Result<AuditTransaction, AuditError> {
-        let sink = self.clone();
-        tokio::task::spawn_blocking(move || sink.begin_record(start))
-            .await
-            .map_err(|_| self.latch_unhealthy(AuditError::WriteFailed))?
+        self.blocking(move |state| {
+            state.persist(AuditRecord::Start(&start))?;
+            Ok(AuditTransaction(start))
+        })
+        .await
     }
 
     pub async fn complete(
@@ -115,90 +98,82 @@ impl JsonlAuditSink {
         transaction: AuditTransaction,
         completion: AuditCompletion,
     ) -> Result<(), AuditError> {
-        let sink = self.clone();
-        tokio::task::spawn_blocking(move || sink.complete_record(transaction, completion))
-            .await
-            .map_err(|_| self.latch_unhealthy(AuditError::WriteFailed))?
+        self.blocking(move |state| {
+            state.persist(AuditRecord::Completion {
+                start: &transaction.0,
+                completion: &completion,
+            })
+        })
+        .await
     }
 
-    pub fn health(&self) -> AuditHealth {
-        if self.state.healthy.load(Ordering::Acquire) {
-            AuditHealth::Healthy
-        } else {
-            AuditHealth::Unhealthy
-        }
+    /// Whether records can be written. After a failure this tries it again.
+    pub async fn check(&self) -> Result<(), AuditError> {
+        self.blocking(AuditState::end_outage).await
     }
 
-    fn begin_record(&self, start: AuditStart) -> Result<AuditTransaction, AuditError> {
-        self.ensure_healthy()?;
-        let transaction = AuditTransaction {
-            identity: start.identity,
-            request: start.request,
-        };
-        let record = AuditRecord::Start {
-            identity: &transaction.identity,
-            request: &transaction.request,
-        };
-        self.persist(&record)
-            .map_err(|error| self.latch_unhealthy(error))?;
-        Ok(transaction)
-    }
-
-    fn complete_record(
+    async fn blocking<T: Send + 'static>(
         &self,
-        transaction: AuditTransaction,
-        completion: AuditCompletion,
-    ) -> Result<(), AuditError> {
-        self.ensure_healthy()?;
-        let record = AuditRecord::Completion {
-            identity: &transaction.identity,
-            request: CompletionAuditRequest::from(&transaction.request),
-            completion: Box::new(CompletionAuditRecord::from(completion)),
-        };
-        self.persist(&record)
-            .map_err(|error| self.latch_unhealthy(error))
-    }
-
-    fn ensure_healthy(&self) -> Result<(), AuditError> {
-        match self.health() {
-            AuditHealth::Healthy => Ok(()),
-            AuditHealth::Unhealthy => Err(AuditError::Unhealthy),
-        }
-    }
-
-    fn persist(&self, record: &impl Serialize) -> Result<(), AuditError> {
-        let serialized = serde_json::to_vec(record).map_err(|_| AuditError::WriteFailed)?;
-        let mut writer = self
-            .state
-            .writer
-            .lock()
-            .map_err(|_| AuditError::WriteFailed)?;
-        self.ensure_healthy()?;
-        writer
-            .append(&serialized)
-            .map_err(|_| AuditError::WriteFailed)
-    }
-
-    fn latch_unhealthy(&self, error: AuditError) -> AuditError {
-        self.state.healthy.store(false, Ordering::Release);
-        error
+        action: impl FnOnce(&mut AuditState) -> Result<T, AuditError> + Send + 'static,
+    ) -> Result<T, AuditError> {
+        let state = Arc::clone(&self.state);
+        tokio::task::spawn_blocking(move || {
+            action(&mut state.lock().unwrap_or_else(PoisonError::into_inner))
+        })
+        .await
+        .map_err(|error| AuditError(error.to_string()))?
     }
 }
 
-impl AuditSink for JsonlAuditSink {
-    fn begin(&self, start: AuditStart) -> AuditFuture<'_, AuditTransaction> {
-        Box::pin(JsonlAuditSink::begin(self, start))
+impl AuditState {
+    fn persist(&mut self, record: AuditRecord<'_>) -> Result<(), AuditError> {
+        let result = self.end_outage().and_then(|()| self.write(record));
+        if result.is_err()
+            && let Some(outage) = &mut self.outage
+        {
+            outage.lost_records += 1;
+        }
+        result
     }
 
-    fn complete(
-        &self,
-        transaction: AuditTransaction,
-        completion: AuditCompletion,
-    ) -> AuditFuture<'_, ()> {
-        Box::pin(JsonlAuditSink::complete(self, transaction, completion))
+    fn end_outage(&mut self) -> Result<(), AuditError> {
+        let Some(outage) = &self.outage else {
+            return Ok(());
+        };
+        let lost_records = outage.lost_records;
+        self.write(AuditRecord::Outage {
+            since_unix_ms: unix_ms(outage.since),
+            lost_records,
+        })?;
+        self.outage = None;
+        log::event(
+            "audit records are written again",
+            format_args!("{lost_records} records were lost"),
+        );
+        Ok(())
     }
 
-    fn health(&self) -> AuditHealth {
-        JsonlAuditSink::health(self)
+    fn write(&mut self, record: AuditRecord<'_>) -> Result<(), AuditError> {
+        let now = SystemTime::now();
+        let record = TimedAuditRecord {
+            unix_time_ms: unix_ms(now),
+            record,
+        };
+        let serialized = serde_json::to_vec(&record).expect("records are plain data");
+        self.writer.append(&serialized).map_err(|error| {
+            if self.outage.is_none() {
+                log::event("audit record cannot be written", &error);
+                self.outage = Some(Outage {
+                    since: now,
+                    lost_records: 0,
+                });
+            }
+            AuditError::from(error)
+        })
     }
+}
+
+fn unix_ms(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }

@@ -2,9 +2,9 @@ use agent_runtime::fetch_protocol::{
     AuthMetadata, BrokerFrame, BrokerHello, ClientFrame, ClientHello, ErrorCode, FetchProbe,
     FetchProtocolErrorFrame, FetchReady, FetchRequestHead, FetchResponseEnd, FetchResponseHead,
     LocalClientFrame, LocalResponseEnd, LocalRuntimeFrame, MAX_BODY_FRAME_BYTES,
-    MAX_ERROR_TEXT_BYTES, MAX_METADATA_BYTES, ProtocolError, SecretString, read_broker_frame,
-    read_client_frame, read_local_client_frame, read_local_runtime_frame, write_broker_frame,
-    write_client_frame, write_local_client_frame, write_local_runtime_frame,
+    MAX_METADATA_BYTES, ProtocolError, SecretString, read_broker_frame, read_client_frame,
+    read_local_client_frame, read_local_runtime_frame, write_broker_frame, write_client_frame,
+    write_local_client_frame, write_local_runtime_frame,
 };
 use bytes::Bytes;
 use tokio::io::{AsyncWriteExt as _, duplex};
@@ -98,6 +98,7 @@ async fn every_protocol_frame_round_trips_without_body_coalescing() {
         ClientFrame::Auth(AuthMetadata {
             protocol_version: 1,
             token: SecretString::new("top-secret"),
+            credentials: [("code-host".to_string(), SecretString::new("Bearer abc"))].into(),
         }),
         ClientFrame::BodyChunk(Bytes::from_static(b"abc")),
         ClientFrame::BodyEnd,
@@ -142,6 +143,7 @@ async fn every_protocol_frame_round_trips_without_body_coalescing() {
             policy_version: "policy-v1".to_string(),
             nonce: [7; 16],
             mac: [9; 32],
+            limits: None,
         }),
     ];
     for expected in broker_frames {
@@ -200,22 +202,12 @@ async fn unknown_kinds_lengths_versions_and_metadata_totals_fail_closed() {
 }
 
 #[tokio::test]
-async fn body_and_error_bounds_are_enforced() {
+async fn body_bounds_are_enforced() {
     let mut sink = tokio::io::sink();
     let body = ClientFrame::BodyChunk(Bytes::from(vec![0; MAX_BODY_FRAME_BYTES + 1]));
     assert!(matches!(
         write_client_frame(&mut sink, &body).await,
         Err(ProtocolError::FrameTooLarge { .. })
-    ));
-
-    let error = BrokerFrame::Error(FetchProtocolErrorFrame {
-        protocol_version: 1,
-        code: ErrorCode::Internal,
-        message: "x".repeat(MAX_ERROR_TEXT_BYTES + 1),
-    });
-    assert!(matches!(
-        write_broker_frame(&mut sink, &error).await,
-        Err(ProtocolError::ErrorTextTooLarge { .. })
     ));
 }
 
@@ -226,7 +218,19 @@ fn secrets_are_redacted_from_debug() {
     assert!(!format!("{token:?}").contains("never-print-this"));
     let frame = ClientFrame::Auth(AuthMetadata {
         protocol_version: 1,
+        credentials: [("code-host".to_string(), token.clone())].into(),
         token,
     });
     assert!(!format!("{frame:?}").contains("never-print-this"));
+}
+
+#[test]
+fn a_command_without_credentials_does_not_mention_them() {
+    let auth = AuthMetadata {
+        protocol_version: 1,
+        token: SecretString::new("token"),
+        credentials: Default::default(),
+    };
+    let encoded = serde_json::to_string(&auth).unwrap();
+    assert_eq!(encoded, r#"{"protocol_version":1,"token":"token"}"#);
 }

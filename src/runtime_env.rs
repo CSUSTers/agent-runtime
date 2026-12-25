@@ -1,3 +1,4 @@
+use crate::error::{ErrorCode, RuntimeError};
 use crate::skills::{FrozenSkillSnapshot, is_canonical_skill_name};
 use serde::{Deserialize, Deserializer, de};
 use std::{
@@ -10,16 +11,46 @@ pub(crate) const MAX_ENV_BYTES: usize = 8 * 1024;
 const MAX_ENV_ITEMS: usize = 64;
 const MAX_SKILL_LAYERS: usize = 128;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct EnvError(pub(crate) &'static str);
+#[derive(Debug)]
+pub(crate) struct EnvError {
+    code: ErrorCode,
+    variable: Option<String>,
+}
+
+impl EnvError {
+    fn new(code: ErrorCode) -> Self {
+        Self {
+            code,
+            variable: None,
+        }
+    }
+
+    /// Only for valid names: anything else can be a secret that was pasted by mistake.
+    fn for_variable(code: ErrorCode, name: &str) -> Self {
+        Self {
+            code,
+            variable: Some(name.to_string()),
+        }
+    }
+}
 
 impl fmt::Display for EnvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(self.code.as_str())?;
+        match &self.variable {
+            Some(name) => write!(f, ": {name}"),
+            None => Ok(()),
+        }
     }
 }
 
 impl std::error::Error for EnvError {}
+
+impl From<EnvError> for RuntimeError {
+    fn from(error: EnvError) -> Self {
+        Self::new(error.code, error.to_string())
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct ApplicationEnv(BTreeMap<String, String>);
@@ -64,62 +95,23 @@ impl<'de> Deserialize<'de> for ApplicationEnv {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "source", deny_unknown_fields)]
 pub enum SkillEnvLayer {
-    BotLocal { name: String, env: ApplicationEnv },
+    #[serde(rename = "inline", alias = "bot-local")]
+    Inline {
+        name: String,
+        #[serde(default)]
+        env: ApplicationEnv,
+    },
+    #[serde(rename = "runtime-global")]
     RuntimeGlobal { name: String, skill_sha256: String },
-}
-
-impl<'de> Deserialize<'de> for SkillEnvLayer {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct LayerVisitor;
-        impl<'de> de::Visitor<'de> for LayerVisitor {
-            type Value = SkillEnvLayer;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a skill environment layer")
-            }
-
-            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let (mut source, mut name, mut env, mut skill_sha256) = (None, None, None, None);
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "source" if source.is_none() => source = Some(map.next_value::<String>()?),
-                        "name" if name.is_none() => name = Some(map.next_value::<String>()?),
-                        "env" if env.is_none() => env = Some(map.next_value::<ApplicationEnv>()?),
-                        "skill_sha256" if skill_sha256.is_none() => {
-                            skill_sha256 = Some(map.next_value::<String>()?)
-                        }
-                        _ => return Err(de::Error::custom("runtime_env_request")),
-                    }
-                }
-                let name = name.ok_or_else(|| de::Error::custom("runtime_env_request"))?;
-                match source.as_deref() {
-                    Some("bot-local") if skill_sha256.is_none() => Ok(SkillEnvLayer::BotLocal {
-                        name,
-                        env: env.ok_or_else(|| de::Error::custom("runtime_env_request"))?,
-                    }),
-                    Some("runtime-global") if env.is_none() => Ok(SkillEnvLayer::RuntimeGlobal {
-                        name,
-                        skill_sha256: skill_sha256
-                            .ok_or_else(|| de::Error::custom("runtime_env_request"))?,
-                    }),
-                    _ => Err(de::Error::custom("runtime_env_request")),
-                }
-            }
-        }
-        deserializer.deserialize_map(LayerVisitor)
-    }
 }
 
 pub(crate) fn deserialize_skill_layers<'de, D: Deserializer<'de>>(
     d: D,
 ) -> Result<Vec<SkillEnvLayer>, D::Error> {
-    let layers = Option::<Vec<SkillEnvLayer>>::deserialize(d)?.unwrap_or_default();
-    if layers.len() > MAX_SKILL_LAYERS {
-        return Err(de::Error::custom("runtime_env_limit"));
-    }
-    Ok(layers)
+    Ok(Option::deserialize(d)?.unwrap_or_default())
 }
 
 pub(crate) fn validate_application_pair(name: &str, value: &str) -> Result<(), EnvError> {
@@ -131,9 +123,12 @@ pub(crate) fn validate_application_pair(name: &str, value: &str) -> Result<(), E
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
     {
-        return Err(EnvError("runtime_env_name"));
+        return Err(EnvError::new(ErrorCode::RuntimeEnvName));
     }
     let upper = name.to_ascii_uppercase();
+    // These take effect before the command runs, or change how bash itself works. proot starts
+    // with the same environment while no isolation exists yet. The temporary directories keep
+    // temporary files out of the workspace and its quota.
     let reserved = [
         "PATH",
         "HOME",
@@ -157,10 +152,6 @@ pub(crate) fn validate_application_pair(name: &str, value: &str) -> Result<(), E
         "GCONV_PATH",
         "LOCPATH",
         "NLSPATH",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
     ];
     let prefixes = [
         "AGENT_RUNTIME_",
@@ -170,76 +161,60 @@ pub(crate) fn validate_application_pair(name: &str, value: &str) -> Result<(), E
         "BASH_",
         "PROOT_",
         "MALLOC_",
-        "GIT_",
-        "PYTHON",
-        "PERL",
-        "RUBY",
-        "NODE_",
-        "JAVA_",
-        "JDK_",
-        "_JAVA_",
-        "SSL_",
-        "CURL_",
-        "WGET_",
     ];
     if reserved.contains(&upper.as_str()) || prefixes.iter().any(|p| upper.starts_with(p)) {
-        return Err(EnvError("runtime_env_reserved"));
+        return Err(EnvError::for_variable(ErrorCode::RuntimeEnvReserved, name));
     }
     if value.len() > 2048 || value.contains('\0') {
-        return Err(EnvError("runtime_env_value"));
+        return Err(EnvError::for_variable(ErrorCode::RuntimeEnvValue, name));
     }
     Ok(())
 }
 
-fn validate_pairs(pairs: &[(&String, &String)]) -> Result<(), EnvError> {
-    if pairs.len() > MAX_ENV_ITEMS {
-        return Err(EnvError("runtime_env_limit"));
-    }
-    for (name, value) in pairs {
-        validate_application_pair(name, value)?;
-    }
-    check_json_budget(pairs)
-}
-
-fn check_json_budget<T: serde::Serialize + ?Sized>(pairs: &T) -> Result<(), EnvError> {
-    if serde_json::to_vec(pairs)
-        .map_err(|_| EnvError("runtime_env_limit"))?
-        .len()
-        > MAX_ENV_BYTES
-    {
-        return Err(EnvError("runtime_env_limit"));
+fn check_totals(pairs: &[(&String, &String)]) -> Result<(), EnvError> {
+    let bytes = serde_json::to_vec(pairs).expect("strings always serialize");
+    if pairs.len() > MAX_ENV_ITEMS || bytes.len() > MAX_ENV_BYTES {
+        return Err(EnvError::new(ErrorCode::RuntimeEnvLimit));
     }
     Ok(())
+}
+
+const PROOT_VARIABLE: &str = "PROOT_NO_SECCOMP";
+
+/// Tells proot to watch every system call. Debian and Ubuntu build it without its filter, and
+/// version 5.4 relies on the filter all the same: then it translates no path at all.
+pub(crate) fn proot_variable() -> (String, String) {
+    (PROOT_VARIABLE.to_string(), "1".to_string())
 }
 
 pub(crate) fn validate_final_environment(env: &[(String, String)]) -> Result<(), EnvError> {
     let mut seen = BTreeSet::new();
-    let mut app_count = 0;
+    let mut application = Vec::new();
     for (name, value) in env {
         if !seen.insert(name) {
-            return Err(EnvError("runtime_env_duplicate"));
+            return Err(EnvError::for_variable(ErrorCode::RuntimeEnvDuplicate, name));
         }
         match name.as_str() {
             "PATH" | "HOME" => {
                 if value.contains('\0') {
-                    return Err(EnvError("runtime_env_value"));
+                    return Err(EnvError::for_variable(ErrorCode::RuntimeEnvValue, name));
                 }
             }
             "AGENT_FETCH_CONTROL_FD" => {
                 if value != "4" {
-                    return Err(EnvError("runtime_env_reserved"));
+                    return Err(EnvError::for_variable(ErrorCode::RuntimeEnvReserved, name));
                 }
             }
+            crate::fetch_limits::REQUEST_BYTES_VARIABLE | PROOT_VARIABLE => {}
             _ => {
                 validate_application_pair(name, value)?;
-                app_count += 1;
+                application.push((name, value));
             }
         }
     }
-    if app_count > MAX_ENV_ITEMS {
-        return Err(EnvError("runtime_env_limit"));
-    }
-    check_json_budget(env)
+    // The variables of the runtime do not count. Otherwise a `.env` file could pass the check at
+    // startup, and every command that uses it would fail.
+    check_totals(&application)
 }
 
 pub(crate) fn resolve_environment(
@@ -249,85 +224,91 @@ pub(crate) fn resolve_environment(
     skills: &FrozenSkillSnapshot,
     mut internal: Vec<(String, String)>,
 ) -> Result<Vec<(String, String)>, EnvError> {
-    if version.is_some_and(|v| v != BASH_ENV_VERSION)
-        || ((!env.0.is_empty() || !layers.is_empty()) && version != Some(BASH_ENV_VERSION))
-    {
-        return Err(EnvError("runtime_env_version"));
+    if version.is_some_and(|version| version != BASH_ENV_VERSION) {
+        return Err(EnvError::new(ErrorCode::RuntimeEnvVersion));
     }
     if layers.len() > MAX_SKILL_LAYERS {
-        return Err(EnvError("runtime_env_limit"));
+        return Err(EnvError::new(ErrorCode::RuntimeEnvLimit));
     }
     let mut names = BTreeSet::new();
     let mut pairs = Vec::new();
     for layer in layers {
         let (name, values) = match layer {
-            SkillEnvLayer::BotLocal { name, env } => (name, env),
+            SkillEnvLayer::Inline { name, env } => (name, env),
             SkillEnvLayer::RuntimeGlobal { name, skill_sha256 } => (
                 name,
                 skills
                     .skill_environment(name, skill_sha256)
-                    .ok_or(EnvError("runtime_env_skill"))?,
+                    .ok_or(EnvError::new(ErrorCode::RuntimeEnvSkill))?,
             ),
         };
         if !is_canonical_skill_name(name) {
-            return Err(EnvError("runtime_env_skill"));
+            return Err(EnvError::new(ErrorCode::RuntimeEnvSkill));
         }
         if !names.insert(name) {
-            return Err(EnvError("runtime_env_duplicate"));
+            return Err(EnvError::new(ErrorCode::RuntimeEnvDuplicate));
         }
         pairs.extend(values.0.iter());
-        validate_pairs(&pairs)?;
     }
     pairs.extend(env.0.iter());
-    validate_pairs(&pairs)?;
+    // Includes the values that a later layer replaces.
+    for (name, value) in &pairs {
+        validate_application_pair(name, value)?;
+    }
+    check_totals(&pairs)?;
     let merged: BTreeMap<_, _> = pairs
         .into_iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     internal.extend(merged);
-    validate_final_environment(&internal)?;
     Ok(internal)
 }
 
-pub(crate) fn parse_dotenv(bytes: &[u8]) -> Result<ApplicationEnv, EnvError> {
-    if bytes.len() > MAX_ENV_BYTES {
-        return Err(EnvError("runtime_env_limit"));
-    }
-    let text = std::str::from_utf8(bytes).map_err(|_| EnvError("runtime_env_syntax"))?;
-    if text.contains('\0') {
-        return Err(EnvError("runtime_env_syntax"));
-    }
+/// The error names the line, the rule and the variable, but never a value.
+pub(crate) fn parse_dotenv(text: &str) -> Result<ApplicationEnv, String> {
     let mut values = BTreeMap::new();
-    for raw in text.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        if line.contains('\r') {
-            return Err(EnvError("runtime_env_syntax"));
-        }
-        let line = line.trim_matches([' ', '\t']);
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (name, value) = line.split_once('=').ok_or(EnvError("runtime_env_syntax"))?;
-        let name = name.trim_matches([' ', '\t']);
-        let value = value.trim_matches([' ', '\t']);
-        let value = if value.starts_with(['\'', '"']) {
-            if value.len() < 2 || !value.ends_with(value.as_bytes()[0] as char) {
-                return Err(EnvError("runtime_env_syntax"));
-            }
-            &value[1..value.len() - 1]
-        } else {
-            if value.ends_with(['\'', '"']) {
-                return Err(EnvError("runtime_env_syntax"));
-            }
-            value
-        };
-        validate_application_pair(name, value)?;
-        if values.insert(name.to_string(), value.to_string()).is_some() {
-            return Err(EnvError("runtime_env_duplicate"));
-        }
+    for (index, line) in text.split('\n').enumerate() {
+        parse_dotenv_line(line, &mut values)
+            .map_err(|problem| format!("line {}: {problem}", index + 1))?;
     }
-    validate_pairs(&values.iter().collect::<Vec<_>>())?;
+    check_totals(&values.iter().collect::<Vec<_>>()).map_err(|error| {
+        format!("{error}: at most {MAX_ENV_ITEMS} variables and {MAX_ENV_BYTES} bytes as JSON")
+    })?;
     Ok(ApplicationEnv(values))
+}
+
+fn parse_dotenv_line(line: &str, values: &mut BTreeMap<String, String>) -> Result<(), String> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.contains('\r') {
+        return Err("carriage return inside the line".into());
+    }
+    let line = line.trim_matches([' ', '\t']);
+    if line.is_empty() || line.starts_with('#') {
+        return Ok(());
+    }
+    let (name, value) = line.split_once('=').ok_or("expected NAME=VALUE")?;
+    let name = name.trim_matches([' ', '\t']);
+    let name = match name.strip_prefix("export") {
+        Some(rest) if rest.starts_with([' ', '\t']) => rest.trim_start_matches([' ', '\t']),
+        _ => name,
+    };
+    let value = value.trim_matches([' ', '\t']);
+    let value = if value.starts_with(['\'', '"']) {
+        if value.len() < 2 || !value.ends_with(value.as_bytes()[0] as char) {
+            return Err("unbalanced quotes".into());
+        }
+        &value[1..value.len() - 1]
+    } else {
+        if value.ends_with(['\'', '"']) {
+            return Err("unbalanced quotes".into());
+        }
+        value
+    };
+    validate_application_pair(name, value).map_err(|error| error.to_string())?;
+    if values.insert(name.to_string(), value.to_string()).is_some() {
+        return Err(EnvError::for_variable(ErrorCode::RuntimeEnvDuplicate, name).to_string());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

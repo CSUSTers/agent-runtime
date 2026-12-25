@@ -1,0 +1,2519 @@
+# Written by hand. src/tests/openapi.rs compares the endpoints, methods, error codes and the fields
+# of the status and the capabilities with the code. api.md explains what does not fit in here.
+openapi: 3.1.0
+info:
+  title: agent-runtime
+  version: '1'
+  license:
+    name: MIT
+    identifier: MIT
+  description: |
+    Runs commands in a sandbox and keeps a workspace for every namespace.
+
+    Every error has the body of the schema `Error`, except for the three below and the errors of the
+    protocol that `/mcp` uses. The description of a response lists the possible values of `code`. A
+    code always has the same status and the same `retryable`.
+
+    The request line and the header fields together can have 96 KiB, the path with its query 65,534
+    bytes. A longer request gets 431 or 414. A request that is not valid HTTP, for example with a
+    space in its path, gets 400. These responses have no body.
+
+    An unknown path returns 404 with `route_not_found`, a wrong method 405 with
+    `method_not_allowed`, so a client can detect a runtime that is too old. The only other 404s are
+    `exec_not_found` and an unknown method of `/mcp`.
+
+    A JSON body with more than 10,000 values returns 422 with `invalid_body`.
+
+    An unknown field in a JSON body returns 422 with `invalid_body`, so a client notices when the
+    runtime is too old for a field. `/mcp` ignores such fields, and so do runtimes without
+    `/v1/capabilities`.
+servers:
+  - url: http://localhost:8080
+security:
+  - token: []
+  - namespaceToken: []
+
+paths:
+  /v1/read:
+    post:
+      operationId: read
+      summary: Read a text file
+      description: |
+        Returns at most `AGENT_RUNTIME_MAX_OUTPUT_CHARS` bytes (default 12000) and never splits a
+        character. A longer file ends with `[truncated]`.
+
+        With `start_line` or `max_lines`, it returns complete lines with their line breaks and
+        without `[truncated]`, so that the parts of a file add up to the file. The lines are counted
+        in every request, at most in 1 GiB and for 2 seconds.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/Common'
+                - type: object
+                  required: [path]
+                  properties:
+                    path: {$ref: '#/components/schemas/Path'}
+                    start_line:
+                      type: [integer, 'null']
+                      description: >-
+                        First line, counted from 1. A negative number counts from the end: -200
+                        returns the last 200 lines. Not 0.
+                    max_lines:
+                      type: [integer, 'null']
+                      minimum: 1
+                      description: Default is the rest of the file.
+      responses:
+        '200':
+          description: The text
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, truncated]
+                properties:
+                  ok: {type: boolean}
+                  content:
+                    type: string
+                    description: Missing when it is empty.
+                  truncated:
+                    type: boolean
+                    description: True when more text follows.
+                  size:
+                    type: integer
+                    description: Size of the whole file in bytes.
+                  start_line:
+                    type: integer
+                    description: >-
+                      Number of the first line that was returned, counted from 1. Only present when
+                      lines were requested, like the next two fields.
+                  next_line:
+                    type: integer
+                    description: Value of `start_line` for the next part. Missing at the end.
+                  line_truncated:
+                    type: boolean
+                    description: >-
+                      Only present when it is true. The line is longer than the limit, and `content`
+                      is only its beginning. Use `/v1/read_bytes` for the rest.
+                  bytes:
+                    type: integer
+                    description: Always 0 for this endpoint.
+        '400':
+          $ref: '#/components/responses/Error'
+          description: >-
+            `invalid_json`, `invalid_argument`, `body_incomplete`, `path_not_found`,
+            `wrong_file_type`, `name_too_long`, `not_utf8`
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`, `path_not_allowed`, `permission_denied`'
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`, `file_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+        '500':
+          $ref: '#/components/responses/Error'
+          description: '`skills_invalid`, `internal`'
+
+  /v1/read_bytes:
+    post:
+      operationId: readBytes
+      summary: Download a file
+      description: |
+        Only files of the workspace. `offset` and `length` select a part of the file.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/Common'
+                - type: object
+                  required: [path]
+                  properties:
+                    path: {$ref: '#/components/schemas/Path'}
+                    max_bytes:
+                      type: [integer, 'null']
+                      minimum: 1
+                      default: 52428800
+                      description: >-
+                        If more than this would be returned, the request is rejected with
+                        `file_too_large`. Values above `AGENT_RUNTIME_READ_BYTES_MAX_BYTES`
+                        (default 268435456, 256 MiB) are lowered to it.
+                    offset:
+                      type: [integer, 'null']
+                      minimum: 0
+                      default: 0
+                      description: >-
+                        First byte that is returned. The answer is empty when the file ends before
+                        it.
+                    length:
+                      type: [integer, 'null']
+                      minimum: 0
+                      description: Number of bytes that are returned at most. Default is the rest.
+      responses:
+        '200':
+          description: The bytes of the file
+          headers:
+            Content-Length:
+              schema: {type: integer}
+            X-Runtime-File-Size:
+              description: Size of the whole file.
+              schema: {type: integer}
+          content:
+            application/octet-stream: {}
+        '400':
+          $ref: '#/components/responses/Error'
+          description: >-
+            `invalid_json`, `invalid_argument`, `body_incomplete`, `path_not_found`,
+            `wrong_file_type`, `name_too_long`
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`, `path_not_allowed`, `permission_denied`'
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`, `file_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+        '500':
+          $ref: '#/components/responses/Error'
+          description: '`internal`'
+
+  /v1/write_bytes:
+    post:
+      operationId: writeBytes
+      summary: Upload a file
+      description: |
+        Writes the request body to a file of the workspace. The old file stays complete until the
+        upload has finished. Missing directories are created. The limit for JSON bodies does not
+        apply.
+
+        The parameters are header fields with UTF-8 values, which are not percent-decoded. Each of
+        them can be sent as a query parameter instead: `namespace`, `run_id`, `path`, `cwd`,
+        `max_bytes` and `expected_sha256`, percent-encoded, with `%2B` for a plus sign. A parameter
+        that is sent both ways is rejected, and so is an unknown header field whose name starts with
+        `x-runtime-`. Unknown query parameters are ignored.
+      parameters:
+        - name: x-runtime-namespace
+          in: header
+          description: >-
+            Required, either here or in the query, except with a token for one namespace.
+          schema: {$ref: '#/components/schemas/Namespace'}
+        - name: x-runtime-run-id
+          in: header
+          description: Required, either here or in the query.
+          schema: {$ref: '#/components/schemas/RunId'}
+        - name: x-runtime-path
+          in: header
+          description: Required, either here or in the query.
+          schema: {$ref: '#/components/schemas/Path'}
+        - name: x-runtime-cwd
+          in: header
+          schema: {$ref: '#/components/schemas/Cwd'}
+        - name: x-runtime-max-bytes
+          in: header
+          description: >-
+            Larger bodies are rejected with `body_too_large`. Values above 268435456 (256 MiB) are
+            lowered to it.
+          schema: {type: integer, minimum: 1, default: 67108864}
+        - name: x-runtime-expected-sha256
+          in: header
+          description: SHA-256 that the old file must have. Compared before the body is received.
+          schema: {type: string, pattern: '^[0-9A-Fa-f]{64}$'}
+      requestBody:
+        content:
+          application/octet-stream: {schema: {type: string, format: binary}}
+      responses:
+        '200':
+          description: The file was written
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, path, bytes_written, sha256]
+                properties:
+                  ok: {type: boolean}
+                  path:
+                    type: string
+                    description: Absolute path in the sandbox.
+                  bytes_written: {type: integer}
+                  sha256:
+                    type: string
+                    description: Lower case hex.
+        '400':
+          $ref: '#/components/responses/Error'
+          description: >-
+            `invalid_argument`, `body_incomplete`, `wrong_file_type`, `name_too_long`
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`, `path_not_allowed`, `permission_denied`'
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '409':
+          $ref: '#/components/responses/Error'
+          description: '`destination_busy`, `content_changed`, `quota_exceeded`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`'
+        '500':
+          $ref: '#/components/responses/Error'
+          description: '`quota_check_failed`, `internal`'
+        '507':
+          $ref: '#/components/responses/Error'
+          description: '`disk_full`'
+
+  /v1/grep:
+    post:
+      operationId: grep
+      summary: Search text files
+      description: |
+        Returns lines of the form `path:line:text`. Bytes that are not UTF-8 are shown as U+FFFD,
+        and a line with a NUL byte as `[binary data]`. Of a line with more than 1000 bytes only the
+        part around the first match is shown.
+
+        The pattern is UTF-8. It does not find the same word in a file with another encoding.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/Common'
+                - type: object
+                  required: [pattern]
+                  properties:
+                    pattern:
+                      type: string
+                      description: >-
+                        Regular expression. A pattern with a syntax error is searched as plain
+                        text.
+                    path:
+                      type: string
+                      description: File or directory. Defaults to `cwd`.
+                    exclude: {$ref: '#/components/schemas/Exclude'}
+      responses:
+        '200':
+          description: The matches
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, truncated]
+                properties:
+                  ok: {type: boolean}
+                  output:
+                    type: string
+                    description: >-
+                      Missing when nothing matches. When `truncated` is true, it ends with the
+                      reasons and `[truncated]`. At most `AGENT_RUNTIME_MAX_OUTPUT_CHARS` bytes.
+                  truncated:
+                    type: boolean
+                    description: True when there can be more matches.
+                  truncated_by:
+                    type: array
+                    description: |
+                      Missing when `truncated` is false. The search goes on after `long_line` (only
+                      the first 64 KiB of a line are searched), `depth` (directories below 128
+                      levels are skipped) and `unreadable` (files or directories could not be read,
+                      for example without read permission). It ends after `entries` (10000 files,
+                      directories and links), `bytes` (32 MiB), `time` (2 seconds) and `output`.
+                    items:
+                      type: string
+                      enum: [long_line, depth, unreadable, entries, bytes, time, output]
+                  bytes:
+                    type: integer
+                    description: Always 0 for this endpoint.
+        '400':
+          $ref: '#/components/responses/Error'
+          description: >-
+            `invalid_json`, `invalid_argument`, `body_incomplete`, `invalid_pattern`,
+            `path_not_found`, `wrong_file_type`, `name_too_long`
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`, `path_not_allowed`, `permission_denied`'
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+        '500':
+          $ref: '#/components/responses/Error'
+          description: '`skills_invalid`, `internal`'
+
+  /v1/write:
+    post:
+      operationId: write
+      summary: Write a text file
+      description: Replaces the file in one step. Missing directories are created.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/Common'
+                - type: object
+                  required: [path, content]
+                  properties:
+                    path: {$ref: '#/components/schemas/Path'}
+                    content: {type: string}
+                    expected_sha256: {$ref: '#/components/schemas/ExpectedSha256'}
+      responses:
+        '200': {$ref: '#/components/responses/Written'}
+        '400':
+          $ref: '#/components/responses/Error'
+          description: >-
+            `invalid_json`, `invalid_argument`, `body_incomplete`, `wrong_file_type`,
+            `name_too_long`
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`, `path_not_allowed`, `permission_denied`'
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '409':
+          $ref: '#/components/responses/Error'
+          description: '`destination_busy`, `content_changed`, `quota_exceeded`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+        '500':
+          $ref: '#/components/responses/Error'
+          description: '`quota_check_failed`, `internal`'
+        '507':
+          $ref: '#/components/responses/Error'
+          description: '`disk_full`'
+
+  /v1/edit:
+    post:
+      operationId: edit
+      summary: Change a part of a text file
+      description: |
+        The file must exist and may have at most 16 MiB. Either `patch` or both `old_string` and
+        `new_string` are required.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/Common'
+                - type: object
+                  required: [path]
+                  properties:
+                    path: {$ref: '#/components/schemas/Path'}
+                    old_string:
+                      type: [string, 'null']
+                      minLength: 1
+                      description: >-
+                        Text to replace. The request is rejected with `patch_conflict` when the file
+                        does not have it, and with `invalid_argument` when it has it more than once.
+                    new_string: {type: [string, 'null']}
+                    replace_all:
+                      type: boolean
+                      default: false
+                      description: Replace `old_string` everywhere.
+                    patch:
+                      type: [string, 'null']
+                      description: >-
+                        Unified diff for this one file. The file names in it and other text around
+                        the hunks are ignored, but a line before or after the hunks that looks like
+                        a lost change is rejected with `invalid_patch`.
+                    expected_sha256: {$ref: '#/components/schemas/ExpectedSha256'}
+      responses:
+        '200': {$ref: '#/components/responses/Written'}
+        '400':
+          $ref: '#/components/responses/Error'
+          description: >-
+            `invalid_json`, `invalid_argument`, `body_incomplete`, `path_not_found`,
+            `wrong_file_type`, `name_too_long`, `not_utf8`, `invalid_patch`
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`, `path_not_allowed`, `permission_denied`'
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '409':
+          $ref: '#/components/responses/Error'
+          description: '`patch_conflict`, `destination_busy`, `content_changed`, `quota_exceeded`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`, `file_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+        '500':
+          $ref: '#/components/responses/Error'
+          description: '`quota_check_failed`, `internal`'
+        '507':
+          $ref: '#/components/responses/Error'
+          description: '`disk_full`'
+
+  /v1/list:
+    post:
+      operationId: list
+      summary: List a directory
+      description: |
+        Entries are sorted by the bytes of their names. Links are listed but not followed. What
+        commands cannot see in /skills and the temporary files of running uploads are left out. The
+        workspace of a namespace that was never used is empty.
+
+        `path` and `cwd` must not contain a backslash and must not begin or end with white space.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/Common'
+                - type: object
+                  properties:
+                    path:
+                      type: string
+                      description: Directory. Defaults to `cwd`.
+                    recursive:
+                      type: boolean
+                      default: false
+                      description: >-
+                        Lists everything below the directory, without pages. `truncated` is true
+                        after 10000 entries, after 2 seconds, and when directories below 128 levels
+                        were left out. Then list the subdirectories one by one. It is also true when
+                        something could not be read. A directory without read permission is listed
+                        without its content.
+                    limit:
+                      type: [integer, 'null']
+                      minimum: 1
+                      default: 1000
+                      description: Values above 10000 are lowered to it.
+                    cursor:
+                      type: [string, 'null']
+                      description: >-
+                        `next_cursor` of the page before. The other fields must be the same. Not
+                        allowed together with `recursive`.
+                    exclude: {$ref: '#/components/schemas/Exclude'}
+      responses:
+        '200':
+          description: The entries
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, entries, truncated]
+                properties:
+                  ok: {type: boolean}
+                  entries:
+                    type: array
+                    items:
+                      type: object
+                      required: [path, type, mtime_ms]
+                      properties:
+                        path:
+                          type: string
+                          description: >-
+                            Absolute path in the sandbox. Ends with a slash when the name ends with
+                            white space, so that it can be used in a request.
+                        type: {$ref: '#/components/schemas/FileType'}
+                        size:
+                          type: integer
+                          description: Only present for files.
+                        mtime_ms: {$ref: '#/components/schemas/Mtime'}
+                        addressable:
+                          type: boolean
+                          description: >-
+                            Only present when it is false. The path has a backslash or is not UTF-8,
+                            so only a command can use the file, and `path` is only an approximation.
+                  truncated: {type: boolean}
+                  next_cursor:
+                    type: string
+                    description: Only present when there is another page.
+        '400':
+          $ref: '#/components/responses/Error'
+          description: >-
+            `invalid_json`, `invalid_argument`, `body_incomplete`, `path_not_found`,
+            `wrong_file_type`, `name_too_long`
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`, `path_not_allowed`, `permission_denied`'
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`, `directory_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+        '500':
+          $ref: '#/components/responses/Error'
+          description: '`skills_invalid`, `internal`'
+
+  /v1/stat:
+    post:
+      operationId: stat
+      summary: Describe a file or directory
+      description: |
+        A missing path is not an error. A link is described and not followed. The rules for `path`
+        are the same as for `/v1/list`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/Common'
+                - type: object
+                  required: [path]
+                  properties:
+                    path: {$ref: '#/components/schemas/Path'}
+                    sha256:
+                      type: boolean
+                      default: false
+                      description: Read the file to calculate its SHA-256.
+      responses:
+        '200':
+          description: The description. Only `ok` and `exists` are present for a missing path.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, exists]
+                properties:
+                  ok: {type: boolean}
+                  exists: {type: boolean}
+                  type: {$ref: '#/components/schemas/FileType'}
+                  size:
+                    type: integer
+                    description: Only present for files.
+                  mtime_ms: {$ref: '#/components/schemas/Mtime'}
+                  executable:
+                    type: boolean
+                    description: Only present for files. True when anybody may execute it.
+                  sha256:
+                    type: string
+                    description: Lower case hex. Only present for files, and only when requested.
+        '400':
+          $ref: '#/components/responses/Error'
+          description: >-
+            `invalid_json`, `invalid_argument`, `body_incomplete`, `wrong_file_type`,
+            `name_too_long`
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`, `path_not_allowed`, `permission_denied`'
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+        '500':
+          $ref: '#/components/responses/Error'
+          description: '`skills_invalid`, `internal`'
+
+  /v1/delete:
+    post:
+      operationId: delete
+      summary: Delete a file or directory
+      description: |
+        A missing path is not an error, so a request can be repeated. A link is deleted without
+        what it points to. The rules for `path` are the same as for `/v1/list`. Use `/v1/reset` to
+        delete the whole workspace.
+
+        A directory disappears in one step and its size is free in the quota immediately. The space
+        on the disk is released afterwards in the background.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/Common'
+                - type: object
+                  required: [path]
+                  properties:
+                    path: {$ref: '#/components/schemas/Path'}
+                    recursive:
+                      type: boolean
+                      default: false
+                      description: Must be true to delete a directory, even an empty one.
+      responses:
+        '200':
+          description: The path does not exist any more
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, removed, bytes_freed]
+                properties:
+                  ok: {type: boolean}
+                  removed:
+                    type: boolean
+                    description: False when there was nothing to delete.
+                  bytes_freed:
+                    type: integer
+                    description: Size of the deleted files.
+        '400':
+          $ref: '#/components/responses/Error'
+          description: >-
+            `invalid_json`, `invalid_argument`, `body_incomplete`, `wrong_file_type`,
+            `name_too_long`
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`, `path_not_allowed`, `permission_denied`'
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '409':
+          $ref: '#/components/responses/Error'
+          description: '`destination_busy`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+        '500':
+          $ref: '#/components/responses/Error'
+          description: '`internal`'
+
+  /v1/move:
+    post:
+      operationId: move
+      summary: Move or rename a file or directory
+      description: |
+        Takes effect in one step and needs no quota. Missing directories above `to` are created. A
+        link is moved without what it points to. The rules for both paths are the same as for
+        `/v1/list`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/Common'
+                - type: object
+                  required: [from, to]
+                  properties:
+                    from: {$ref: '#/components/schemas/Path'}
+                    to:
+                      allOf: [{$ref: '#/components/schemas/Path'}]
+                      description: New path with the new name, not the directory to move into.
+                    overwrite:
+                      type: boolean
+                      default: false
+                      description: >-
+                        Replace an existing file. Directories are never replaced, and never put in
+                        place of a file.
+      responses:
+        '200':
+          description: It was moved
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, replaced]
+                properties:
+                  ok: {type: boolean}
+                  replaced:
+                    type: boolean
+                    description: Whether there was a file at `to`.
+        '400':
+          $ref: '#/components/responses/Error'
+          description: >-
+            `invalid_json`, `invalid_argument`, `body_incomplete`, `path_not_found`,
+            `wrong_file_type`, `name_too_long`
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`, `path_not_allowed`, `permission_denied`'
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '409':
+          $ref: '#/components/responses/Error'
+          description: '`destination_busy`, `destination_exists`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+        '500':
+          $ref: '#/components/responses/Error'
+          description: '`internal`'
+        '507':
+          $ref: '#/components/responses/Error'
+          description: '`disk_full`'
+
+  /v1/bash:
+    post:
+      operationId: bash
+      summary: Run a command
+      description: |
+        Runs `bash -lc <command>` in the sandbox and answers when it has ended. All processes of the
+        command are killed then. As soon as the command has started, the answer is a 200: `termination`
+        tells how it ended, also after a timeout, and the output until then is included.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/Common'
+                - &command
+                  type: object
+                  required: [command]
+                  properties:
+                    command:
+                      type: string
+                      description: >-
+                        At most 131071 bytes. Command, environment and the paths of the .env files of
+                        all skills together may have at most 512 KiB after JSON encoding.
+                    timeout:
+                      type: string
+                      examples: ['30', 500ms, 1.5s, 1m30s]
+                      description: >-
+                        Seconds, or numbers with the units `ms`, `s`, `m` and `h`. At least
+                        1 ms. Values above `AGENT_RUNTIME_COMMAND_TIMEOUT_SECS` (default 120) are
+                        lowered to it. It is also used when the value is missing or empty.
+                    timeout_ms:
+                      type: [integer, 'null']
+                      minimum: 1
+                      description: The same in milliseconds. Not together with `timeout`.
+                    bash_env_version:
+                      type: [integer, 'null']
+                      enum: [1, null]
+                      description: >-
+                        Version of the rules for `env` and `skill_env`. Without it the current one, 1,
+                        applies.
+                    env: {$ref: '#/components/schemas/Environment'}
+                    skill_env: &skill_env
+                      type: [array, 'null']
+                      maxItems: 128
+                      description: >-
+                        Environment variables of skills. Later entries win over earlier ones, and
+                        `env` wins over all of them.
+                      items:
+                        oneOf:
+                          - type: object
+                            required: [source, name]
+                            additionalProperties: false
+                            properties:
+                              source: {const: inline}
+                              name: {type: string}
+                              env: {$ref: '#/components/schemas/Environment'}
+                          - type: object
+                            required: [source, name, skill_sha256]
+                            additionalProperties: false
+                            properties:
+                              source:
+                                const: runtime-global
+                                description: Rejected with a token for one namespace.
+                              name: {type: string}
+                              skill_sha256:
+                                type: string
+                                description: The `sha256` of the skill in `/v1/skills`.
+                    fetch_policy: &fetch_policy
+                      type: [string, 'null']
+                      pattern: '^[A-Za-z0-9._-]{1,64}$'
+                      description: >-
+                        Which sites `fetch` can reach in this command. `none` means no site at all. The
+                        other names are defined in the fetch broker, and `fetch` fails if it does not know
+                        the name. The default is `fetch.default_policy` in `/v1/capabilities`. With a
+                        token for one namespace, the default is the policy of the token, and only `none`
+                        can be used instead.
+                    fetch_credentials: &fetch_credentials
+                      type: [object, 'null']
+                      maxProperties: 16
+                      additionalProperties:
+                        type: string
+                        minLength: 1
+                        description: >-
+                          The complete value of a header, for example `Bearer abc123`. A line break, also
+                          at the end, is an error.
+                      propertyNames:
+                        pattern: '^[A-Za-z0-9._-]{1,64}$'
+                      description: >-
+                        Credentials that the fetch broker adds to requests of `fetch`. The policy
+                        decides which header of which site gets the value with which name, see
+                        `from_request` in docs/fetch.md. Names that it does not use are ignored. If a
+                        value is missing, `fetch` cannot reach that site. All names and values together
+                        have at most 8192 bytes. The command never sees them.
+      responses:
+        '200':
+          description: The command ended
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - bash_env_version
+                  - termination
+                  - exit_code
+                  - stdout
+                  - stderr
+                  - duration_ms
+                  - timeout_ms
+                  - truncated
+                  - stdout_dropped_bytes
+                  - stderr_dropped_bytes
+                  - fetch_policy
+                properties:
+                  bash_env_version: {type: integer}
+                  termination:
+                    type: string
+                    examples: [exited, signal, oom, timeout, cpu_budget, canceled]
+                    description: >-
+                      How the command ended. api.md explains the values. More can be added.
+                  exit_code:
+                    type: integer
+                    description: Always -1 unless `termination` is `exited`.
+                  signal:
+                    type: integer
+                    description: Number of the signal. Only present when `termination` is `signal`.
+                  stdout: {$ref: '#/components/schemas/Output'}
+                  stderr: {$ref: '#/components/schemas/Output'}
+                  duration_ms: {type: integer}
+                  timeout_ms:
+                    type: integer
+                    description: The timeout that was used.
+                  truncated:
+                    type: boolean
+                    description: True when `stdout` or `stderr` is not complete.
+                  stdout_dropped_bytes: {type: integer}
+                  stderr_dropped_bytes: {type: integer}
+                  cpu_ms: {$ref: '#/components/schemas/CpuMs'}
+                  memory_peak_bytes: {$ref: '#/components/schemas/MemoryPeakBytes'}
+                  fetch_policy:
+                    type: string
+                    description: The policy that applied to `fetch`. `none` when fetch is disabled.
+        '400':
+          $ref: '#/components/responses/Error'
+          description: >-
+            `invalid_json`, `invalid_argument`, `body_incomplete`, `path_not_found`,
+            `wrong_file_type`, `name_too_long`, `command_too_large`,
+            `runtime_env_request`, `runtime_env_version`, `runtime_env_name`, `runtime_env_reserved`, `runtime_env_value`,
+            `runtime_env_limit`, `runtime_env_duplicate`, `runtime_env_skill`
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`, `path_not_allowed`, `permission_denied`'
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+        '429':
+          $ref: '#/components/responses/Error'
+          description: '`too_many_commands`'
+        '500':
+          $ref: '#/components/responses/Error'
+          description: '`skills_invalid`, `internal`'
+        '501':
+          $ref: '#/components/responses/Error'
+          description: '`bash_disabled`'
+        '503':
+          $ref: '#/components/responses/Error'
+          description: '`resources_exhausted`, `bash_unavailable`'
+        '507':
+          $ref: '#/components/responses/Error'
+          description: '`disk_full`'
+
+  /v1/exec:
+    post:
+      operationId: exec
+      summary: Start a command in the background
+      description: |
+        Starts the command like `/v1/bash` and answers when it runs. It goes on when the connection
+        is closed. The timeout is at most `AGENT_RUNTIME_EXEC_TIMEOUT_SECS` (default 3600), which is
+        also used when the request does not name one. api.md explains the other limits.
+
+        If the client closes the connection before the answer, the command is canceled.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/Common'
+                - *command
+                - type: object
+                  properties:
+                    stdin:
+                      type: boolean
+                      default: false
+                      description: >-
+                        Opens standard input for `/v1/exec/stdin`. Otherwise the command reads an
+                        empty input.
+      responses:
+        '200':
+          description: The command was started
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Exec'}
+        '400':
+          $ref: '#/components/responses/Error'
+          description: >-
+            `invalid_json`, `invalid_argument`, `body_incomplete`, `path_not_found`,
+            `wrong_file_type`, `name_too_long`, `command_too_large`,
+            `runtime_env_request`, `runtime_env_version`, `runtime_env_name`, `runtime_env_reserved`, `runtime_env_value`,
+            `runtime_env_limit`, `runtime_env_duplicate`, `runtime_env_skill`
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`, `path_not_allowed`, `permission_denied`'
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '409':
+          $ref: '#/components/responses/Error'
+          description: '`reset_in_progress`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+        '429':
+          $ref: '#/components/responses/Error'
+          description: '`too_many_commands`'
+        '500':
+          $ref: '#/components/responses/Error'
+          description: '`skills_invalid`, `internal`'
+        '501':
+          $ref: '#/components/responses/Error'
+          description: '`bash_disabled`'
+        '503':
+          $ref: '#/components/responses/Error'
+          description: '`resources_exhausted`, `bash_unavailable`'
+        '507':
+          $ref: '#/components/responses/Error'
+          description: '`disk_full`'
+
+  /v1/exec/output:
+    post:
+      operationId: execOutput
+      summary: Read new output of a background command
+      description: |
+        Returns everything behind the cursor. If there is nothing, it waits until there is, until
+        the command has ended, or until `wait_ms` has passed. When `state` is `exited`, the answer
+        contains the rest of the output.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/Common'
+                - type: object
+                  required: [exec_id]
+                  properties:
+                    exec_id: {$ref: '#/components/schemas/ExecId'}
+                    cursor:
+                      type: [string, 'null']
+                      description: >-
+                        `next_cursor` of the last answer. Without it, or with "0", the output is
+                        read from the start.
+                    wait_ms:
+                      type: [integer, 'null']
+                      minimum: 0
+                      default: 0
+                      description: Values above 30000 are lowered to it.
+                    encoding: {$ref: '#/components/schemas/Encoding'}
+      responses:
+        '200':
+          description: The output
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Exec'
+                  - type: object
+                    required: [chunks, next_cursor, dropped_bytes]
+                    properties:
+                      chunks:
+                        type: array
+                        description: >-
+                          In the order in which the runtime read them. Between the two streams, this
+                          order is not exact.
+                        items:
+                          type: object
+                          required: [stream, data]
+                          properties:
+                            stream:
+                              type: string
+                              enum: [stdout, stderr]
+                            data:
+                              type: string
+                              description: >-
+                                Text never ends within a character, and bytes that are not UTF-8 are
+                                replaced by U+FFFD. With `base64`, exactly the bytes of the command.
+                      next_cursor:
+                        type: string
+                        description: Position of the next read. Its form can change.
+                      dropped_bytes:
+                        type: integer
+                        description: >-
+                          Bytes behind the cursor that are lost, because the buffer was full and
+                          nobody had read them.
+        '400':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_json`, `invalid_argument`, `body_incomplete`'
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`'
+        '404':
+          $ref: '#/components/responses/Error'
+          description: '`exec_not_found`'
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+
+  /v1/exec/stdin:
+    post:
+      operationId: execStdin
+      summary: Write to standard input of a background command
+      description: >-
+        Only for commands that were started with `stdin`. When a command closes its standard input
+        itself, the runtime does not notice it until the command ends: writes still succeed, but
+        nobody reads the data.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/Common'
+                - type: object
+                  required: [exec_id]
+                  properties:
+                    exec_id: {$ref: '#/components/schemas/ExecId'}
+                    data:
+                      type: string
+                      default: ''
+                    encoding: {$ref: '#/components/schemas/Encoding'}
+                    eof:
+                      type: boolean
+                      default: false
+                      description: Closes standard input after all of `data` has been written.
+                    wait_ms:
+                      type: [integer, 'null']
+                      minimum: 0
+                      default: 5000
+                      description: >-
+                        How long to wait while the command does not read. Values above 30000 are
+                        lowered to it.
+      responses:
+        '200':
+          description: The data was written, or a part of it
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [bytes_written, eof]
+                properties:
+                  bytes_written:
+                    type: integer
+                    description: >-
+                      Counted in UTF-8, or after decoding base64. When it is less than the length of
+                      `data`, send the rest again. It never ends within a character.
+                  eof:
+                    type: boolean
+                    description: Whether standard input is closed now.
+        '400':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_json`, `invalid_argument`, `body_incomplete`'
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`'
+        '404':
+          $ref: '#/components/responses/Error'
+          description: '`exec_not_found`'
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '409':
+          $ref: '#/components/responses/Error'
+          description: '`exec_exited`, `stdin_closed`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+
+  /v1/exec/stop:
+    post:
+      operationId: execStop
+      summary: Kill a background command
+      description: |
+        Kills all of its processes at once and answers when everything has been cleaned up. If the
+        command has ended already, nothing changes. The output can still be read afterwards.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/Common'
+                - type: object
+                  required: [exec_id]
+                  properties:
+                    exec_id: {$ref: '#/components/schemas/ExecId'}
+      responses:
+        '200':
+          description: The command has ended
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Exec'}
+        '400':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_json`, `invalid_argument`, `body_incomplete`'
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`'
+        '404':
+          $ref: '#/components/responses/Error'
+          description: '`exec_not_found`'
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+
+  /v1/exec/list:
+    post:
+      operationId: execList
+      summary: List the background commands of a namespace
+      description: >-
+        Those that are running, and those that have ended and can still be read, in the order in
+        which they were started.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Common'}
+      responses:
+        '200':
+          description: The commands
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [execs]
+                properties:
+                  execs:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: '#/components/schemas/Exec'
+                        - type: object
+                          required: [command]
+                          properties:
+                            command:
+                              type: string
+                              description: The first 200 characters of the command.
+        '400':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_json`, `invalid_argument`, `body_incomplete`'
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`'
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+
+  /v1/tools:
+    get:
+      operationId: tools
+      summary: List the tools for a model
+      description: |
+        Pass the list on to the API of a model, and the calls of the model to `/v1/tools/call`.
+        api.md shows how.
+
+        The order is fixed, and the answer only changes with the configuration, the skills and the
+        version. Only the description of `bash` can also change when bash works for the first time,
+        because then the programs and the sandbox are known. The tools for commands are missing when
+        bash is disabled.
+      parameters:
+        - name: fetch_policy
+          in: query
+          description: >-
+            The same value as in the calls. The description of `bash` says whether commands can reach
+            the network.
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9._-]{1,64}$'
+      responses:
+        '200':
+          description: The tools
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tools]
+                properties:
+                  tools:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, description, input_schema]
+                      properties:
+                        name: {type: string}
+                        description:
+                          type: string
+                          description: For the model, at most 1024 characters. The text can change.
+                        input_schema:
+                          type: object
+                          additionalProperties: true
+                          description: JSON Schema of the arguments.
+        '400':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_argument`'
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`'
+
+  /v1/tools/call:
+    post:
+      operationId: callTool
+      summary: Run a tool that a model has called
+      description: |
+        `name` and `arguments` come from the model, everything else from the host program. `env`,
+        `skill_env`, `fetch_policy` and `fetch_credentials` only matter for `bash`. Each tool uses an
+        endpoint, with the same rules and limits. `result` below lists them.
+
+        A mistake that the model can correct is a 200 with `is_error`. Every other error has its own
+        status, because the host program has to act.
+
+        If the client closes the connection, a command that is not in the background is canceled.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/Common'
+                - type: object
+                  required: [name]
+                  properties:
+                    name:
+                      type: string
+                      description: A name from `/v1/tools`.
+                    arguments:
+                      type: [object, string, 'null']
+                      additionalProperties: true
+                      description: >-
+                        As the model has written them. Some APIs of models deliver a string that
+                        contains the object.
+                    env: {$ref: '#/components/schemas/Environment'}
+                    skill_env: *skill_env
+                    fetch_policy: *fetch_policy
+                    fetch_credentials: *fetch_credentials
+      responses:
+        '200':
+          description: The result, or a mistake of the model
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [text, is_error]
+                properties:
+                  text:
+                    type: string
+                    description: The result for the model. The wording can change.
+                  is_error:
+                    type: boolean
+                    description: >-
+                      True when the model has made a mistake that it can correct, for example a wrong
+                      argument or a missing file. Always false for a command that has run, whatever its
+                      exit code is.
+                  code:
+                    allOf: [{$ref: '#/components/schemas/ErrorCode'}]
+                    description: Only present when `is_error` is true.
+                  result:
+                    type: object
+                    additionalProperties: true
+                    description: |
+                      The complete answer of the endpoint that the tool uses, for the host program.
+                      Missing when `is_error` is true.
+
+                      - `bash`: `/v1/bash`, or `/v1/exec` with `background`
+                      - `bash_output`: `/v1/exec/output`
+                      - `bash_stop`: `/v1/exec/stop`
+                      - `read`, `write`, `edit`, `list` and `grep`: the endpoint with this name
+        '400':
+          $ref: '#/components/responses/Error'
+          description: >-
+            `invalid_json`, `invalid_argument`, `body_incomplete`, `path_not_found`,
+            `runtime_env_request`, `runtime_env_name`, `runtime_env_reserved`, `runtime_env_value`,
+            `runtime_env_limit`, `runtime_env_duplicate`, `runtime_env_skill`
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`, `path_not_allowed`'
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '409':
+          $ref: '#/components/responses/Error'
+          description: '`destination_busy`, `reset_in_progress`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+        '429':
+          $ref: '#/components/responses/Error'
+          description: '`too_many_commands`'
+        '500':
+          $ref: '#/components/responses/Error'
+          description: '`skills_invalid`, `quota_check_failed`, `internal`'
+        '503':
+          $ref: '#/components/responses/Error'
+          description: '`resources_exhausted`, `bash_unavailable`'
+        '507':
+          $ref: '#/components/responses/Error'
+          description: '`disk_full`'
+
+  /mcp:
+    post:
+      operationId: mcp
+      summary: Use the tools with the Model Context Protocol
+      description: |
+        For programs that speak this [protocol](https://modelcontextprotocol.io) already. They get
+        the tools of `/v1/tools` and can call them.
+
+        The methods are `tools/list` and `tools/call`, in version 2026-07-28 also `server/discover`,
+        in the versions 2025-11-25, 2025-06-18 and 2025-03-26 also `initialize` and `ping`. There are
+        no sessions and no streams.
+
+        Here `bash` runs for at most 50 seconds, because many clients give up after 60. If the client
+        closes the connection, a command that is not in the background is canceled.
+
+        An unknown header field whose name starts with `x-runtime-` is rejected.
+      parameters:
+        - name: x-runtime-namespace
+          in: header
+          description: Required, except with a token for one namespace.
+          schema: {$ref: '#/components/schemas/Namespace'}
+        - name: x-runtime-run-id
+          in: header
+          description: The default is `mcp`.
+          schema: {$ref: '#/components/schemas/RunId'}
+        - name: x-runtime-fetch-policy
+          in: header
+          description: The same as `fetch_policy` of `/v1/bash`.
+          schema: {type: string, pattern: '^[A-Za-z0-9._-]{1,64}$'}
+        - name: mcp-protocol-version
+          in: header
+          description: >-
+            Required in version 2026-07-28, with the same value as in `_meta`. Without it, the
+            request is one of an older version.
+          schema: {enum: ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26']}
+        - name: mcp-method
+          in: header
+          description: Required in version 2026-07-28, with the same value as `method`.
+          schema: {type: string}
+        - name: mcp-name
+          in: header
+          description: >-
+            Required for `tools/call` in version 2026-07-28, with the name of the tool. It can be
+            written as `=?base64?…?=`.
+          schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: >-
+                A JSON-RPC request, or a notification if it has no `id`. An array of them is not
+                possible.
+              required: [jsonrpc, method]
+              properties:
+                jsonrpc: {const: '2.0'}
+                id: {type: [string, integer]}
+                method: {type: string}
+                params: {type: object}
+      responses:
+        '200':
+          description: >-
+            The result, or an error of the protocol. Every error of a tool is a result with
+            `isError`, also those for which `/v1/tools/call` has another status.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/JsonRpcResponse'}
+        '202':
+          description: The request was a notification. It has no effect.
+        '400':
+          description: An error of the protocol, or `body_incomplete`
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/JsonRpcResponse'
+                  - $ref: '#/components/schemas/Error'
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`'
+        '404':
+          description: Unknown method in version 2026-07-28
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/JsonRpcResponse'}
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+
+  /v1/reset:
+    post:
+      operationId: reset
+      summary: Delete the workspace of a namespace
+      description: |
+        The commands of `/v1/exec` that have ended are forgotten, too. While one is running, the
+        answer is 409 with `exec_ids`, unless `stop_execs` is true. Once files are being deleted, the
+        reset is completed even if the client disconnects.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/Common'
+                - type: object
+                  properties:
+                    stop_execs:
+                      type: boolean
+                      default: false
+                      description: >-
+                        First stops all execs of the namespace. Waits at most 30 seconds until nothing
+                        uses the namespace. After that the answer is 409: the execs have been stopped,
+                        but nothing was deleted. New requests of the namespace wait until the reset
+                        has ended.
+      responses:
+        '200':
+          description: The workspace does not exist any more
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Removed'}
+        '400':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_json`, `invalid_argument`, `body_incomplete`'
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`'
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '409':
+          $ref: '#/components/responses/Error'
+          description: '`namespace_active`, `reset_in_progress`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+        '500':
+          $ref: '#/components/responses/Error'
+          description: '`internal`'
+
+  /v1/workspaces/list:
+    post:
+      operationId: listWorkspaces
+      summary: List the workspaces of all namespaces
+      description: |
+        The endpoints below `/v1/workspaces` only exist when `AGENT_RUNTIME_ADMIN_TOKEN` is set, and
+        accept no other token.
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/WorkspaceSelector'
+                - type: object
+                  properties:
+                    limit:
+                      type: [integer, 'null']
+                      minimum: 1
+                      default: 100
+                      description: Values above 1000 are lowered to it.
+                    cursor:
+                      type: [string, 'null']
+                      description: '`next_cursor` of the page before.'
+                    usage:
+                      type: boolean
+                      default: false
+                      description: >-
+                        Return the size too. This walks through the files of workspaces in which a
+                        command is running.
+      responses:
+        '200':
+          description: The workspaces, or only the selected one if it exists
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, workspaces]
+                properties:
+                  ok: {type: boolean}
+                  workspaces:
+                    type: array
+                    items:
+                      type: object
+                      required: [namespace, namespace_hash, created_at_ms, last_used_at_ms, active]
+                      properties:
+                        namespace:
+                          type: string
+                          description: >-
+                            Empty when the workspace was created by an older version and not used
+                            since the update, and while the first request of a new namespace is
+                            running.
+                        namespace_hash:
+                          type: string
+                          description: SHA-256 of the namespace. The trace uses the same value.
+                        created_at_ms:
+                          type: integer
+                          description: In milliseconds since 1970.
+                        last_used_at_ms:
+                          type: integer
+                          description: >-
+                            In milliseconds since 1970. Updated once a minute at most. For a
+                            workspace of an older version, when it was seen for the first time.
+                        active:
+                          type: boolean
+                          description: Whether a request or a command is using it.
+                        bytes:
+                          type: integer
+                          description: Size of all files. Only present when `usage` is true.
+                  next_cursor:
+                    type: string
+                    description: Only present when there is another page.
+        '400':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_json`, `invalid_argument`, `body_incomplete`'
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+        '500':
+          $ref: '#/components/responses/Error'
+          description: '`internal`'
+
+  /v1/workspaces/delete:
+    post:
+      operationId: deleteWorkspace
+      summary: Delete the workspace of any namespace
+      description: Does the same as `/v1/reset`. Completed even if the client disconnects.
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/WorkspaceSelector'}
+      responses:
+        '200':
+          description: The workspace does not exist any more
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Removed'}
+        '400':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_json`, `invalid_argument`, `body_incomplete`'
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '409':
+          $ref: '#/components/responses/Error'
+          description: '`namespace_active`, `reset_in_progress`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+        '500':
+          $ref: '#/components/responses/Error'
+          description: '`internal`'
+
+  /v1/workspaces/export:
+    post:
+      operationId: exportWorkspace
+      summary: Download a workspace as a tar archive
+      description: |
+        Requests and commands can use the workspace meanwhile, but it cannot be reset. A file that
+        is changed during the export can be a mixture of the old and the new content. If it becomes
+        shorter, zero bytes are added.
+
+        Links are not followed. Sockets, devices, named pipes and unfinished uploads are left out.
+        Files without read permission, the content of such directories and everything below 128
+        levels are left out too; then there is a warning in the log, and the trace has `truncated`.
+
+        If the connection ends without the end of the body, the archive is not complete.
+      security:
+        - adminToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/WorkspaceSelector'}
+      responses:
+        '200':
+          description: The archive. The paths in it are relative to `/workspace`.
+          content:
+            application/x-tar:
+              schema: {type: string, format: binary}
+        '400':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_json`, `invalid_argument`, `body_incomplete`, `path_not_found`'
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+        '500':
+          $ref: '#/components/responses/Error'
+          description: '`internal`'
+
+  /v1/skills:
+    get:
+      operationId: skills
+      summary: List the skills
+      description: The skills as they were when the runtime started.
+      responses:
+        '200':
+          description: The skills
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, snapshot_sha256, skills]
+                properties:
+                  schema_version: {type: integer, const: 2}
+                  snapshot_sha256: {type: string}
+                  skills:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, description, content, sha256, source, virtual_path]
+                      properties:
+                        name: {type: string}
+                        description:
+                          type: string
+                          description: One line, at most 1024 characters.
+                        content:
+                          type: string
+                          description: The text of SKILL.md.
+                        sha256:
+                          type: string
+                          description: SHA-256 of `content`.
+                        source: {type: string, const: runtime-global}
+                        virtual_path:
+                          type: string
+                          description: Path of SKILL.md in the sandbox.
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /v1/capabilities:
+    get:
+      operationId: capabilities
+      summary: Show the limits for callers and what commands can use
+      description: |
+        Stays the same until the runtime is restarted, except for two fields that are added when
+        bash has worked for the first time. Contains no host paths.
+      responses:
+        '200':
+          description: The capabilities
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Capabilities'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /v1/tokens:
+    post:
+      operationId: createToken
+      summary: Issue a token for one namespace
+      description: |
+        For a program that must only reach one workspace. The token is good for the endpoints that
+        work in a workspace, including `/mcp`, and for `/v1/skills`, `/v1/capabilities` and
+        `/v1/tools`. It cannot be revoked: a new `AGENT_RUNTIME_TOKEN` ends all of these tokens
+        together.
+
+        `AGENT_RUNTIME_TOKEN` must have at least 32 bytes. Otherwise somebody with one of these
+        tokens could find it out by trying, and the answer is `forbidden`.
+      security:
+        - token: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [namespace, expires_in_secs]
+              additionalProperties: false
+              properties:
+                namespace: {$ref: '#/components/schemas/Namespace'}
+                expires_in_secs: {type: integer, minimum: 1, maximum: 31536000}
+                fetch_policy:
+                  type: [string, 'null']
+                  pattern: '^[A-Za-z0-9._-]{1,64}$'
+                  description: >-
+                    Policy of all commands that are started with the token. Only `none` can be used
+                    instead. The default is `fetch.default_policy` in `/v1/capabilities`.
+      responses:
+        '200':
+          description: The token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, expires_at]
+                properties:
+                  token:
+                    type: string
+                    description: Its form can change.
+                  expires_at:
+                    type: integer
+                    description: Unix time in seconds.
+        '400':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_json`, `invalid_argument`, `body_incomplete`'
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`'
+        '408':
+          $ref: '#/components/responses/Error'
+          description: '`body_timeout`'
+        '413':
+          $ref: '#/components/responses/Error'
+          description: '`body_too_large`'
+        '415':
+          $ref: '#/components/responses/Error'
+          description: '`unsupported_media_type`'
+        '422':
+          $ref: '#/components/responses/Error'
+          description: '`invalid_body`'
+        '500':
+          $ref: '#/components/responses/Error'
+          description: '`internal`'
+
+  /v1/status:
+    get:
+      operationId: status
+      summary: Show the state for the operator
+      description: Always 200. `ok` tells whether the runtime is ready. Contains host paths.
+      security:
+        - token: []
+      responses:
+        '200':
+          description: The state
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Status'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`'
+
+  /metrics:
+    get:
+      operationId: metrics
+      summary: Metrics in the Prometheus text format
+      security:
+        - token: []
+      responses:
+        '200':
+          description: The metrics
+          content:
+            text/plain:
+              schema: {type: string}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403':
+          $ref: '#/components/responses/Error'
+          description: '`forbidden`'
+
+  /healthz:
+    get:
+      operationId: healthz
+      summary: Check that the process answers
+      description: Stays 200 when bash is unavailable.
+      security: []
+      responses:
+        '200':
+          description: The process answers
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok: {type: boolean}
+
+  /readyz:
+    get:
+      operationId: readyz
+      summary: Check that the runtime is ready
+      description: |
+        Same condition as `ok` in `/v1/status`. The fetch broker is asked at most every five
+        seconds.
+      security: []
+      responses:
+        '200':
+          description: Ready
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Ready'}
+        '503':
+          description: Not ready
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Ready'}
+
+components:
+  securitySchemes:
+    token:
+      type: http
+      scheme: bearer
+      description: The value of `AGENT_RUNTIME_TOKEN`. It gives access to every namespace.
+    namespaceToken:
+      type: http
+      scheme: bearer
+      description: A token from `/v1/tokens`. It gives access to one namespace.
+    adminToken:
+      type: http
+      scheme: bearer
+      description: The value of `AGENT_RUNTIME_ADMIN_TOKEN`.
+
+  responses:
+    Error:
+      description: Error
+      headers:
+        Retry-After:
+          description: Always 1 (second). Only present when `retryable` is true.
+          schema: {type: integer}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unauthorized:
+      description: '`unauthorized`'
+      headers:
+        WWW-Authenticate:
+          schema: {type: string}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Written:
+      description: The file was written
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok, bytes, sha256]
+            properties:
+              ok: {type: boolean}
+              bytes:
+                type: integer
+                description: Size of the new file.
+              sha256:
+                type: string
+                description: SHA-256 of the new file in lower case hex.
+              replacements:
+                type: integer
+                description: Only present after `old_string` was replaced.
+              truncated:
+                type: boolean
+                description: Always false for this endpoint.
+
+  schemas:
+    Error:
+      type: object
+      required: [error, code, retryable]
+      properties:
+        error:
+          type: string
+          description: Explanation for people and models. The text can change.
+        code: {$ref: '#/components/schemas/ErrorCode'}
+        retryable:
+          type: boolean
+          description: >-
+            True when the same request can succeed soon without any other change. It has not started
+            a command and has not changed a file, so it is safe to repeat it.
+        exec_ids:
+          type: array
+          items: {type: string}
+          description: >-
+            Only present with `namespace_active` of `/v1/reset` and `/v1/workspaces/delete`: the
+            execs that are running.
+
+    ErrorCode:
+      type: string
+      description: >-
+        For programs. The meaning of a code does not change, but new codes can be added. api.md
+        tells what to do about each one, and which ones are `retryable`.
+      enum:
+        - unauthorized
+        - forbidden
+        - unsupported_media_type
+        - invalid_json
+        - invalid_body
+        - invalid_argument
+        - path_not_allowed
+        - permission_denied
+        - path_not_found
+        - wrong_file_type
+        - name_too_long
+        - not_utf8
+        - file_too_large
+        - body_too_large
+        - body_incomplete
+        - body_timeout
+        - invalid_patch
+        - patch_conflict
+        - invalid_pattern
+        - destination_busy
+        - destination_exists
+        - directory_too_large
+        - content_changed
+        - namespace_active
+        - reset_in_progress
+        - quota_exceeded
+        - quota_check_failed
+        - disk_full
+        - command_too_large
+        - too_many_commands
+        - resources_exhausted
+        - bash_disabled
+        - bash_unavailable
+        - exec_not_found
+        - exec_exited
+        - stdin_closed
+        - skills_invalid
+        - runtime_env_request
+        - runtime_env_version
+        - runtime_env_name
+        - runtime_env_reserved
+        - runtime_env_value
+        - runtime_env_limit
+        - runtime_env_duplicate
+        - runtime_env_skill
+        - route_not_found
+        - method_not_allowed
+        - internal
+
+    JsonRpcResponse:
+      type: object
+      required: [jsonrpc]
+      description: Has either `result` or `error`.
+      properties:
+        jsonrpc: {const: '2.0'}
+        id:
+          type: [string, integer]
+          description: From the request. Missing if the body is not a valid request.
+        result: {type: object}
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: integer
+              description: |
+                - -32700: The body is not valid JSON.
+                - -32600: The body is not a valid request, or a header field `x-runtime-*` is missing
+                  or wrong.
+                - -32601: Unknown method.
+                - -32602: Unknown tool, `arguments` are not an object, or `_meta` lacks a field that
+                  version 2026-07-28 requires.
+                - -32020: A header field that version 2026-07-28 requires is missing or differs from
+                  the body.
+                - -32022: Unsupported version of the protocol. `data.supported` lists the others.
+            message:
+              type: string
+              description: Explanation for people. The text can change.
+            data: {type: object}
+
+    Namespace:
+      type: string
+      minLength: 1
+      description: >-
+        Selects the workspace. At most 256 bytes. Must come from the host program and never from its
+        end users or a model.
+    RunId:
+      type: string
+      minLength: 1
+      description: Marks related requests in the log and in the trace. At most 128 bytes.
+    Cwd:
+      type: string
+      default: /workspace
+      description: >-
+        Base for relative paths, and working directory of a command. The same rules as for paths
+        apply. A command creates it below /workspace if it is missing.
+    Path:
+      type: string
+      description: >-
+        Relative to `cwd`, or absolute below /workspace or /skills. `..` and symbolic links are not
+        allowed. /skills is read-only. Files named `.env` there, targets of links with this name and
+        directories that are not usable skills are `path_not_allowed`.
+
+    WorkspaceSelector:
+      type: object
+      description: One of the two fields. Only `/v1/workspaces/list` accepts none.
+      properties:
+        namespace: {type: [string, 'null'], minLength: 1}
+        namespace_hash:
+          type: [string, 'null']
+          pattern: '^[0-9a-f]{64}$'
+    Removed:
+      type: object
+      required: [ok, namespace_hash, removed]
+      properties:
+        ok: {type: boolean}
+        namespace_hash:
+          type: string
+          description: SHA-256 of the namespace. The trace uses the same value.
+        removed:
+          type: boolean
+          description: False when there was no workspace.
+    Exclude:
+      type: array
+      default: []
+      items: {type: string}
+      examples: [[node_modules, .git]]
+      description: >-
+        Complete names of files and directories that are left out wherever they are, with everything
+        below them. They do not count for the limits. No wildcards.
+    FileType:
+      type: string
+      enum: [file, dir, symlink, other]
+    Mtime:
+      type: integer
+      description: Time of the last modification in milliseconds since 1970.
+
+    ExpectedSha256:
+      type: [string, 'null']
+      pattern: '^[0-9A-Fa-f]{64}$'
+      description: >-
+        SHA-256 that the old file must have. Otherwise, or when there is no old file, the request is
+        rejected with `content_changed` and the file stays as it is.
+
+    Common:
+      type: object
+      required: [run_id]
+      properties:
+        namespace:
+          allOf: [{$ref: '#/components/schemas/Namespace'}]
+          description: >-
+            Required, except with a token for one namespace. Such a token rejects all others with
+            `forbidden`.
+        run_id: {$ref: '#/components/schemas/RunId'}
+        cwd: {$ref: '#/components/schemas/Cwd'}
+
+    Environment:
+      type: [object, 'null']
+      additionalProperties:
+        type: string
+        description: At most 2048 bytes without NUL bytes.
+      propertyNames:
+        pattern: '^[A-Za-z_][A-Za-z0-9_]{0,127}$'
+      description: >-
+        All variables of a request together: at most 64, and at most 8192 bytes as the JSON array
+        `[["name","value"],...]`. Some names are rejected with `runtime_env_reserved`; docs/api.md
+        lists them.
+
+    Output:
+      type: string
+      description: >-
+        At most `AGENT_RUNTIME_MAX_OUTPUT_CHARS` bytes (default 12000). Of longer output the start
+        and the end are kept, with the line `[truncated: N bytes dropped]` between them. Bytes that
+        are not UTF-8 are replaced by U+FFFD.
+
+    ExecId:
+      type: string
+      description: >-
+        From the answer of `/v1/exec`. An exec belongs to its namespace. All run_ids of it can use the
+        exec.
+
+    Encoding:
+      type: string
+      enum: [text, base64]
+      default: text
+
+    Exec:
+      type: object
+      required: [exec_id, state, duration_ms, timeout_ms, fetch_policy]
+      properties:
+        exec_id: {type: string}
+        state:
+          type: string
+          enum: [running, exited]
+          description: '`exited` means that the command has ended for whatever reason.'
+        duration_ms:
+          type: integer
+          description: Until now, or until the end.
+        timeout_ms:
+          type: integer
+          description: The timeout that is used.
+        fetch_policy:
+          type: string
+          description: The policy that applies to `fetch`. `none` when fetch is disabled.
+        termination:
+          type: string
+          examples: [exited, signal, oom, timeout, canceled, stopped, idle_timeout, error]
+          description: >-
+            How the command ended. Only present when `state` is `exited`. api.md explains the values.
+            More can be added.
+        exit_code:
+          type: integer
+          description: >-
+            Only present when `state` is `exited`. Always -1 unless `termination` is `exited`.
+        signal:
+          type: integer
+          description: Number of the signal. Only present when `termination` is `signal`.
+        cpu_ms: {$ref: '#/components/schemas/CpuMs'}
+        memory_peak_bytes: {$ref: '#/components/schemas/MemoryPeakBytes'}
+    CpuMs:
+      type: integer
+      description: >-
+        CPU time that all processes of the command used together, in milliseconds. Missing while the
+        command runs, and if `termination` is `error`.
+    MemoryPeakBytes:
+      type: integer
+      description: >-
+        The most memory that all processes of the command used at the same time, including cached
+        files. Missing while the command runs, if `termination` is `error`, and before Linux 5.19.
+    Ready:
+      type: object
+      required: [ready]
+      properties:
+        ready: {type: boolean}
+
+    Capabilities:
+      type: object
+      required: [version, max_output_chars, files]
+      properties:
+        version: {type: string}
+        max_output_chars:
+          type: integer
+          description: >-
+            The most bytes that `/v1/read` and `/v1/grep` return. For a command it applies to
+            `stdout` and to `stderr`.
+        commands:
+          type: object
+          description: Limits of `/v1/bash`. Missing when bash is disabled, like `exec`.
+          required: [timeout_ms, queue_ms, memory_bytes, processes]
+          properties:
+            timeout_ms:
+              type: integer
+              description: The longest timeout, and the one of requests without a timeout.
+            queue_ms:
+              type: integer
+              description: >-
+                How long a command waits for others to end before it is rejected with
+                `too_many_commands`. This time is not a part of the timeout.
+            max_concurrent:
+              type: integer
+              description: >-
+                Commands of all namespaces that can run at the same time, together with those of
+                `/v1/exec`. Missing until bash has worked for the first time.
+            max_per_namespace:
+              type: integer
+              description: >-
+                Commands of one namespace that can run at the same time, together with those of
+                `/v1/exec`. Missing when only `max_concurrent` limits them.
+            memory_bytes:
+              type: integer
+              description: Memory of one command with all its processes. Applies to `/v1/exec`, too.
+            processes:
+              type: integer
+              description: Processes and threads of one command. Applies to `/v1/exec`, too.
+        exec:
+          type: object
+          description: Limits of `/v1/exec`.
+          required: [timeout_ms, output_bytes, retention_ms]
+          properties:
+            timeout_ms:
+              type: integer
+              description: The longest timeout, and the one of requests without a timeout.
+            idle_timeout_ms:
+              type: integer
+              description: >-
+                An exec that nobody uses is stopped after this time. Missing when it can stay unused
+                forever.
+            output_bytes:
+              type: integer
+              description: Output that is kept for reading. The oldest is dropped first.
+            retention_ms:
+              type: integer
+              description: How long the output can still be read when the exec has ended.
+        files:
+          type: object
+          required: [max_json_body_bytes, max_read_bytes, max_write_bytes]
+          properties:
+            max_json_body_bytes:
+              type: integer
+              description: Longest JSON body of any endpoint.
+            max_read_bytes:
+              type: integer
+              description: The largest `max_bytes` of `/v1/read_bytes`.
+            max_write_bytes:
+              type: integer
+              description: The largest `x-runtime-max-bytes` of `/v1/write_bytes`.
+            namespace_max_bytes:
+              type: integer
+              description: Quota of one namespace. Missing when all namespaces only share one quota.
+        fetch:
+          type: object
+          description: >-
+            Missing when commands cannot use `fetch`. Does not tell whether the fetch broker works.
+          required: [default_policy]
+          properties:
+            default_policy:
+              type: string
+              description: Policy of commands without `fetch_policy`.
+        programs:
+          type: array
+          items: {type: string}
+          examples: [[bash, git, jq, python3]]
+          description: >-
+            The languages and common tools that commands find in their `PATH`, chosen from a fixed
+            list. Other programs can exist, too. Missing until bash has worked for the first time.
+
+    Status:
+      type: object
+      required: [ok, version, bash_ready, readiness_error]
+      properties:
+        ok:
+          type: boolean
+          description: False when `readiness_error` is not empty.
+        readiness_error:
+          type: string
+          description: Everything that is not ready, with details for the operator.
+        version: {type: string}
+        workspace_root:
+          type: string
+          description: Host path.
+        skills_root:
+          type: string
+          description: Host path. Empty when skills are disabled.
+        skills_skipped:
+          type: array
+          description: >-
+            Entries of the skills root that cannot be used as a skill. They do not affect `ok`.
+          items:
+            type: object
+            required: [name, reason, detail]
+            properties:
+              name: {type: string}
+              reason:
+                type: string
+                enum:
+                  - name_invalid
+                  - not_a_directory
+                  - unreadable
+                  - skill_file_missing
+                  - skill_file_invalid
+                  - env_invalid
+              detail:
+                type: string
+                description: Contains no host paths and no values of variables.
+        runtime_env:
+          type: boolean
+          description: Always true. `/v1/bash` accepts `env` and `skill_env`.
+        bash_env_version: {type: integer}
+        bash_enabled:
+          type: boolean
+          description: False when bash is switched off in the configuration. It does not affect `ok` then.
+        bash_ready: {type: boolean}
+        bash_failure:
+          type: string
+          enum: [startup, self_check, enforcement, cleanup, shutdown]
+          description: |
+            Only present while bash is unavailable: it could not be set up, the test command after the set-up
+            failed, a command could not be isolated, processes of a command could not be killed, or the runtime is shutting down.
+        bash_failed_at:
+          type: integer
+          description: Unix time in seconds since when bash has been unavailable. Only present while it is.
+        bash_sandbox:
+          type: string
+          enum: [namespace, proot, unavailable]
+        bash_sandbox_configured:
+          type: string
+          enum: [auto, namespace, proot]
+        bash_sandbox_fallback_reason:
+          type: string
+          description: Only present when `auto` chose proot.
+        bash_sandbox_landlock_policy:
+          type: string
+          enum: [auto, required, 'off']
+        bash_sandbox_landlock_abi:
+          type: integer
+          description: 0 when Landlock is not used.
+        bash_sandbox_landlock_error:
+          type: string
+          description: Only present when Landlock is not available.
+        bash_sandbox_loopback_error:
+          type: string
+          description: Only present when commands cannot use 127.0.0.1 because the interface could not be enabled.
+        bash_sandbox_ptrace_blocked: {type: boolean}
+        fetch_enabled: {type: boolean}
+        fetch_ready:
+          type: boolean
+          description: Result of a probe of the fetch broker for this request.
+        fetch_warning:
+          type: string
+          description: |
+            Limits of the fetch broker that are lower than those of the runtime. The lower ones
+            apply. Does not affect `ok`.
+        fetch_default_policy:
+          type: string
+          description: >-
+            Policy of commands if neither the request nor its token names one. `none` when fetch is
+            disabled.
+        policy_version:
+          type: string
+          description: Policy of the fetch broker. Empty when fetch is disabled.
+        supervisor_dumpable:
+          type: boolean
+          description: Must be false.
+        trace_write_failures:
+          type: integer
+          description: Trace records that were lost since the start.

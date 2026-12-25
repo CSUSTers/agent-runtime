@@ -10,12 +10,15 @@ RUN mkdir -p src \
     && rm -rf src
 
 COPY src ./src
-RUN cargo build --locked --release --bins
+RUN cargo build --locked --release --bins \
+    && mkdir /audit
 
 FROM debian:bookworm-slim AS runtime-base
 
 LABEL org.opencontainers.image.source="https://github.com/CSUSTers/agent-runtime"
 
+# More Debian packages for the commands, for example "python3 nodejs".
+ARG EXTRA_PACKAGES=""
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         bash \
@@ -33,11 +36,12 @@ RUN apt-get update \
         sed \
         tar \
         unzip \
+        $EXTRA_PACKAGES \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 runtime \
     && useradd --create-home --uid 10001 --gid 10001 runtime \
     && mkdir -p /runtime/workspaces /runtime/skills /runtime/logs \
-    && chown -R runtime:runtime /runtime
+    && chown runtime:runtime /runtime/workspaces /runtime/logs
 
 WORKDIR /runtime
 COPY --from=build /src/target/release/agent-runtime /usr/local/bin/agent-runtime
@@ -52,6 +56,7 @@ ENV AGENT_RUNTIME_TRACE_JSONL=/runtime/logs/runtime-traces.jsonl
 
 USER runtime
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s CMD ["agent-runtime", "healthcheck"]
 CMD ["agent-runtime"]
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS broker
@@ -59,6 +64,8 @@ FROM gcr.io/distroless/cc-debian12:nonroot AS broker
 LABEL org.opencontainers.image.source="https://github.com/CSUSTers/agent-runtime"
 
 COPY --from=build /src/target/release/agent-fetch-broker /usr/local/bin/agent-fetch-broker
+# A new volume at this path gets the owner of the directory.
+COPY --from=build --chown=10002:10001 --chmod=0700 /audit /var/log/agent-fetch
 
 USER 10002:10001
 ENTRYPOINT ["/usr/local/bin/agent-fetch-broker"]

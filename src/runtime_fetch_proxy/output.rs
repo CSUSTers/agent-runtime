@@ -1,51 +1,34 @@
-use super::{CommandBindingPhase, RuntimeFetchProxyError, output_error};
+use super::{CommandLifecycleLease, RuntimeFetchProxyError, output_error};
 use crate::{
-    exec::BashHealth,
     identity::namespace_storage_key,
     workspace_budget::{ReplaceReservation, WorkspaceBudget},
+    workspace_fs::create_temporary_file,
 };
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _};
-use cap_std::fs::{Dir, OpenOptions};
+use cap_std::fs::Dir;
 use std::{
     ffi::OsString,
     io::{self, Write as _},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 mod path;
 pub(super) use path::validate_workspace_output_path;
-use path::{open_output_parent_nofollow, reject_cap_destination, unique_temporary_name};
+use path::{open_output_parent_nofollow, reject_cap_destination};
 
 pub struct OutputCommitGuard {
-    phase: Arc<Mutex<CommandBindingPhase>>,
-    reservation: Option<ReplaceReservation>,
+    lifecycle: CommandLifecycleLease,
     parent: Dir,
     destination_name: OsString,
-    temporary_name: OsString,
-    file: Option<cap_std::fs::File>,
+    file: cap_std::fs::File,
+    // Released after `drop` has removed the temporary file.
+    reservation: ReplaceReservation,
     total: u64,
     committed: bool,
-    health: BashHealth,
     directory_sync: Arc<DirectorySync>,
-    #[cfg(feature = "c7-test-support")]
-    fault: Option<OutputFault>,
 }
 
 type DirectorySync = dyn Fn(&Dir) -> io::Result<()> + Send + Sync;
-
-#[cfg(feature = "c7-test-support")]
-#[derive(Clone, Copy)]
-pub(in crate::runtime_fetch_proxy) enum OutputFault {
-    Write,
-    FileSync,
-    Rename,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutputCommitOutcome {
-    Committed,
-}
 
 impl OutputCommitGuard {
     pub fn new(
@@ -53,52 +36,30 @@ impl OutputCommitGuard {
         namespace: &str,
         output_path: &str,
         budget: &WorkspaceBudget,
-        phase: Arc<Mutex<CommandBindingPhase>>,
+        lifecycle: CommandLifecycleLease,
     ) -> Result<Self, RuntimeFetchProxyError> {
-        Self::new_with_health(
+        Self::with_namespace_key(
             workspace_root,
-            namespace,
+            &namespace_storage_key(namespace),
             output_path,
             budget,
-            phase,
-            BashHealth::ready(),
+            lifecycle,
         )
     }
 
-    pub(crate) fn new_with_health(
-        workspace_root: &Path,
-        namespace: &str,
-        output_path: &str,
-        budget: &WorkspaceBudget,
-        phase: Arc<Mutex<CommandBindingPhase>>,
-        health: BashHealth,
-    ) -> Result<Self, RuntimeFetchProxyError> {
-        let namespace_key = namespace_storage_key(namespace);
-        Self::new_with_health_and_namespace_key(
-            workspace_root,
-            &namespace_key,
-            output_path,
-            budget,
-            phase,
-            health,
-        )
-    }
-
-    pub(crate) fn new_with_health_and_namespace_key(
+    pub(crate) fn with_namespace_key(
         workspace_root: &Path,
         namespace_key: &str,
         output_path: &str,
         budget: &WorkspaceBudget,
-        phase: Arc<Mutex<CommandBindingPhase>>,
-        health: BashHealth,
+        lifecycle: CommandLifecycleLease,
     ) -> Result<Self, RuntimeFetchProxyError> {
         Self::new_inner(
             workspace_root,
             namespace_key,
             output_path,
             budget,
-            phase,
-            health,
+            lifecycle,
             Arc::new(crate::workspace_fs::sync_cap_directory),
         )
     }
@@ -108,146 +69,78 @@ impl OutputCommitGuard {
         namespace_key: &str,
         output_path: &str,
         budget: &WorkspaceBudget,
-        phase: Arc<Mutex<CommandBindingPhase>>,
-        health: BashHealth,
+        lifecycle: CommandLifecycleLease,
         directory_sync: Arc<DirectorySync>,
     ) -> Result<Self, RuntimeFetchProxyError> {
         let relative = validate_workspace_output_path(output_path)?;
-        let (parent, destination_name) =
-            open_output_parent_nofollow(workspace_root, namespace_key, &relative)?;
         let destination = workspace_root.join(namespace_key).join(&relative);
-        reject_cap_destination(&parent, &destination_name)?;
         let reservation = budget
             .begin_replace(&destination)
             .map_err(|error| RuntimeFetchProxyError::policy(error.to_string()))?;
-        let temporary_name = unique_temporary_name(&destination_name)?;
-        let mut options = OpenOptions::new();
-        options
-            .create_new(true)
-            .write(true)
-            .follow(FollowSymlinks::No);
-        let file = parent
-            .open_with(Path::new(&temporary_name), &options)
+        let (parent, destination_name) =
+            open_output_parent_nofollow(workspace_root, namespace_key, &relative)?;
+        let old = reject_cap_destination(&parent, &destination_name)?;
+        let file = create_temporary_file(&parent, reservation.temporary_name(), old.as_ref())
             .map_err(output_error)?;
         Ok(Self {
-            phase,
-            reservation: Some(reservation),
+            lifecycle,
+            reservation,
             parent,
             destination_name,
-            temporary_name,
-            file: Some(file),
+            file,
             total: 0,
             committed: false,
-            health,
             directory_sync,
-            #[cfg(feature = "c7-test-support")]
-            fault: None,
         })
     }
 
     pub fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeFetchProxyError> {
-        #[cfg(feature = "c7-test-support")]
-        if matches!(self.fault, Some(OutputFault::Write)) {
-            return Err(output_error(io::Error::other(
-                "injected output write failure",
-            )));
-        }
-        self.total = self
-            .total
-            .checked_add(bytes.len() as u64)
-            .ok_or_else(|| RuntimeFetchProxyError::new("output length overflow"))?;
+        self.total += bytes.len() as u64;
         self.reservation
-            .as_mut()
-            .ok_or_else(|| RuntimeFetchProxyError::new("output reservation is unavailable"))?
             .reserve_total(self.total)
             .map_err(|error| RuntimeFetchProxyError::policy(error.to_string()))?;
-        self.file
-            .as_mut()
-            .ok_or_else(|| RuntimeFetchProxyError::new("output temporary file is unavailable"))?
-            .write_all(bytes)
-            .map_err(output_error)
+        self.file.write_all(bytes).map_err(output_error)?;
+        self.reservation.written(bytes.len() as u64);
+        Ok(())
     }
 
-    pub fn commit_if_active(mut self) -> Result<OutputCommitOutcome, RuntimeFetchProxyError> {
-        let file = self
-            .file
-            .take()
-            .ok_or_else(|| RuntimeFetchProxyError::new("output temporary file is unavailable"))?;
-        #[cfg(feature = "c7-test-support")]
-        if matches!(self.fault, Some(OutputFault::FileSync)) {
-            return Err(output_error(io::Error::other(
-                "injected output file sync failure",
-            )));
-        }
-        file.sync_all().map_err(output_error)?;
-        drop(file);
-        let phase_lock = Arc::clone(&self.phase);
-        let phase = phase_lock
-            .lock()
-            .map_err(|_| RuntimeFetchProxyError::new("command binding phase is poisoned"))?;
-        if *phase != CommandBindingPhase::Active {
-            return Err(RuntimeFetchProxyError::policy(
-                "command binding was revoked before output commit",
-            ));
-        }
-        reject_cap_destination(&self.parent, &self.destination_name)?;
-        #[cfg(feature = "c7-test-support")]
-        if matches!(self.fault, Some(OutputFault::Rename)) {
-            return Err(output_error(io::Error::other(
-                "injected output rename failure",
-            )));
-        }
-        self.parent
-            .rename(
-                Path::new(&self.temporary_name),
-                &self.parent,
-                Path::new(&self.destination_name),
-            )
-            .map_err(output_error)?;
+    pub fn commit_if_active(mut self) -> Result<(), RuntimeFetchProxyError> {
+        self.file.sync_all().map_err(output_error)?;
+        let temporary_name = self.reservation.temporary_name().to_os_string();
+        // `commit` can wait for a measurement of the namespace, so the lock is taken inside: the end
+        // of the command needs it too.
+        self.reservation.commit(|| {
+            let renamed = self.lifecycle.commit(|| {
+                reject_cap_destination(&self.parent, &self.destination_name)?;
+                self.parent
+                    .rename(
+                        Path::new(&temporary_name),
+                        &self.parent,
+                        Path::new(&self.destination_name),
+                    )
+                    .map_err(output_error)
+            });
+            renamed.unwrap_or_else(|| {
+                Err(RuntimeFetchProxyError::policy(
+                    "command binding was revoked before output commit",
+                ))
+            })
+        })?;
         self.committed = true;
-        if let Some(reservation) = self.reservation.take() {
-            reservation.commit();
+        // The file is complete and visible. Some file systems cannot sync a directory at all.
+        if let Err(error) = (self.directory_sync)(&self.parent) {
+            tracing::warn!(%error, "workspace output directory sync failed after committed rename");
         }
-        drop(phase);
-        if (self.directory_sync)(&self.parent).is_err() {
-            self.health.latch_workspace_durability_failure();
-            tracing::warn!("workspace output directory sync failed after committed rename");
-        }
-        Ok(OutputCommitOutcome::Committed)
-    }
-
-    #[cfg(feature = "c7-test-support")]
-    pub(in crate::runtime_fetch_proxy) fn set_fault(&mut self, fault: OutputFault) {
-        self.fault = Some(fault);
-    }
-
-    #[cfg(feature = "c7-test-support")]
-    pub(in crate::runtime_fetch_proxy) fn with_directory_sync_failure(
-        workspace_root: &Path,
-        namespace: &str,
-        output_path: &str,
-        budget: &WorkspaceBudget,
-        phase: Arc<Mutex<CommandBindingPhase>>,
-        health: BashHealth,
-    ) -> Result<Self, RuntimeFetchProxyError> {
-        let namespace_key = namespace_storage_key(namespace);
-        Self::new_inner(
-            workspace_root,
-            &namespace_key,
-            output_path,
-            budget,
-            phase,
-            health,
-            Arc::new(|_| Err(io::Error::other("injected directory sync failure"))),
-        )
+        Ok(())
     }
 }
 
 impl Drop for OutputCommitGuard {
     fn drop(&mut self) {
         if !self.committed {
-            self.file.take();
-            let _ = self.parent.remove_file(Path::new(&self.temporary_name));
+            let _ = self
+                .parent
+                .remove_file(Path::new(self.reservation.temporary_name()));
         }
     }
 }

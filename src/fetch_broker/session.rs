@@ -3,39 +3,50 @@ mod handshake;
 mod outcome;
 mod request;
 mod response;
+mod tunnel;
 mod upload;
 
 use super::{
     BrokerError, BrokerState, PeerCred, PinnedConnector, Resolver, admission::PreAuthAdmission,
+    stream::FrameWriter, transport::BodyDigest,
 };
 use crate::{
-    audit::{AuditBodyDigest, AuditCancellationReason, AuditSink},
+    audit::AuditCancellationReason,
     fetch_protocol::{
         BrokerFrame, ClientFrame, FETCH_PROTOCOL_VERSION, FetchProtocolErrorFrame,
-        FetchResponseEnd, read_client_frame, write_broker_frame,
+        FetchResponseEnd, FrameReader,
     },
 };
-use outcome::{AuditProgress, CompletedRequest, Failure, completion, protocol_io};
-use request::{RequestBodyDigest, audit_start, digest_snapshot, request_timeout, review_request};
-use std::{
-    sync::{Arc, Mutex, atomic::Ordering},
-    time::Instant,
+use outcome::{
+    AuditProgress, CompletedRequest, DEADLINE, Failure, completion, protocol_failure, protocol_io,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
+use request::{audit_start, request_timeout, review_request};
+use std::{
+    sync::{Arc, Mutex, PoisonError, atomic::Ordering},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    time::{Instant, timeout, timeout_at},
+};
 
-pub(crate) async fn serve_connection<S, R, C, A>(
+const ERROR_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
+
+pub(crate) async fn run<S, R, C>(
     stream: S,
     peer: PeerCred,
-    state: Arc<BrokerState<R, C, A>>,
+    state: Arc<BrokerState<R, C>>,
     admission: PreAuthAdmission,
+    closed: impl Future<Output = ()> + Send,
 ) -> Result<(), BrokerError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     R: Resolver + 'static,
     C: PinnedConnector + 'static,
-    A: AuditSink + 'static,
 {
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (reader, writer) = tokio::io::split(stream);
+    let mut reader = FrameReader::new(reader);
+    let mut writer = FrameWriter::new(writer);
     let pre_auth = tokio::select! {
         _ = state.shutdown.cancelled() => return Ok(()),
         result = tokio::time::timeout_at(
@@ -43,7 +54,7 @@ where
             handshake::authenticate(&mut reader, &mut writer, peer, &state),
         ) => result,
     };
-    let outcome = match pre_auth {
+    let authenticated = match pre_auth {
         Ok(result) => result?,
         Err(_) => {
             state
@@ -53,12 +64,14 @@ where
             return Ok(());
         }
     };
-    let handshake::PreAuthOutcome::Authenticated(claims) = outcome else {
+    let Some((claims, credentials)) = authenticated else {
         return Ok(());
     };
+    // Held until the end, also while the last frame waits for the client.
+    let session = state.sessions.try_acquire();
     let head = match tokio::select! {
         _ = state.shutdown.cancelled() => return Ok(()),
-        result = tokio::time::timeout_at(admission.deadline(), read_client_frame(&mut reader)) => result,
+        result = tokio::time::timeout_at(admission.deadline(), reader.client_frame()) => result,
     } {
         Ok(Ok(ClientFrame::Request(head))) => head,
         Ok(_) => return reject(&mut writer, Failure::Protocol).await,
@@ -71,144 +84,139 @@ where
         }
     };
     drop(admission);
-    let request = match review_request(&state, &claims, head) {
-        Ok(request) => request,
-        Err(failure) => return reject(&mut writer, failure).await,
-    };
-    let lease = match state.quotas.acquire(&claims) {
-        Ok(lease) => lease,
-        Err(_) => return reject(&mut writer, Failure::Auth).await,
-    };
-    let transaction = match state
-        .audit
-        .begin(audit_start(&claims, &request, &state))
-        .await
-    {
+    let transaction = match state.audit.begin(audit_start(&claims, &head, &state)).await {
         Ok(transaction) => transaction,
-        Err(_) => return reject(&mut writer, Failure::Auth).await,
+        Err(_) => return reject(&mut writer, Failure::Audit).await,
     };
     let started = Instant::now();
-    let deadline = started + request_timeout(&state, &request);
+    let mut deadline = started + state.config.total_timeout;
+    let mut lease = None;
     let audit_progress = AuditProgress::new();
-    if let Err(error) = write_broker_frame(&mut writer, &BrokerFrame::Continue).await {
-        let completion = completion(
-            &Err(Failure::Canceled(AuditCancellationReason::BrokenPipe)),
-            started.elapsed(),
-            &lease,
-            &audit_progress,
-            AuditBodyDigest::empty(),
-        );
-        let _ = state.audit.complete(transaction, completion).await;
-        return Err(protocol_io(error));
-    }
-    let digest = Arc::new(Mutex::new(RequestBodyDigest::default()));
-    let result = run_request(
-        Arc::clone(&state),
-        &mut reader,
-        &mut writer,
-        request,
-        deadline,
-        Arc::clone(&digest),
-        &audit_progress,
-    )
-    .await;
+    let digest = Arc::new(Mutex::new(BodyDigest::default()));
+    let admitted = match &session {
+        Ok(_) => review_request(&state, &claims, &credentials, head).and_then(|request| {
+            lease = Some(state.quotas.acquire(&claims).map_err(quota_failure)?);
+            Ok(request)
+        }),
+        Err(_) => Err(quota_failure(format_args!(
+            "the broker already has {} requests at the same time, try again later",
+            state.config.max_sessions
+        ))),
+    };
+    let result = match admitted {
+        Ok(request) => {
+            let (allowed, timed_out) = request_timeout(&state, &request);
+            deadline = started + allowed;
+            let request = run_request(
+                &state,
+                &mut reader,
+                &mut writer,
+                &request,
+                &digest,
+                &audit_progress,
+            );
+            // Dropping the request also ends its connection to the server.
+            tokio::select! {
+                biased;
+                () = state.shutdown.cancelled() => {
+                    Err(Failure::Canceled(AuditCancellationReason::BrokerShutdown))
+                }
+                result = timeout_at(deadline, request) => result.unwrap_or(Err(timed_out)),
+                // While the request waits for the server, it does not read from the client.
+                () = closed => {
+                    Err(Failure::Canceled(AuditCancellationReason::ClientDisconnect))
+                }
+            }
+        }
+        Err(failure) => Err(failure),
+    };
+    let request_body = digest
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .snapshot();
     let completion = completion(
         &result,
         started.elapsed(),
-        &lease,
+        lease.as_ref(),
         &audit_progress,
-        digest_snapshot(&digest),
+        request_body,
     );
-    let completion_result = state.audit.complete(transaction, completion).await;
+    // The client may send its next request as soon as this one has failed.
     drop(lease);
+    let completion_result = state.audit.complete(transaction, completion).await;
     match (result, completion_result) {
-        (Ok(done), Ok(())) => write_broker_frame(
-            &mut writer,
-            &BrokerFrame::ResponseEnd(FetchResponseEnd {
+        (Ok(done), Ok(())) => {
+            let end = BrokerFrame::ResponseEnd(FetchResponseEnd {
                 protocol_version: FETCH_PROTOCOL_VERSION,
                 body_bytes: done.decoded_bytes,
-            }),
-        )
-        .await
-        .map_err(protocol_io),
-        (Ok(_), Err(_)) => reject(&mut writer, Failure::Auth).await,
+            });
+            match timeout_at(deadline, writer.send(&end)).await {
+                Ok(sent) => sent.map_err(protocol_io),
+                Err(_) => reject(&mut writer, Failure::Timeout(DEADLINE)).await,
+            }
+        }
+        (Ok(_), Err(_)) => reject(&mut writer, Failure::Audit).await,
         (Err(Failure::Canceled(_)), _) => Ok(()),
         (Err(failure), _) => reject(&mut writer, failure).await,
     }
 }
 
-async fn run_request<R, C, A, Reader, Writer>(
-    state: Arc<BrokerState<R, C, A>>,
-    reader: &mut Reader,
-    writer: &mut Writer,
-    request: request::SessionRequest,
-    deadline: Instant,
-    digest: Arc<Mutex<RequestBodyDigest>>,
+fn quota_failure(reason: impl std::fmt::Display) -> Failure {
+    super::log::event("quota rejected a request", &reason);
+    Failure::Quota(reason.to_string())
+}
+
+async fn run_request<R, C, Reader, Writer>(
+    state: &BrokerState<R, C>,
+    reader: &mut FrameReader<Reader>,
+    writer: &mut FrameWriter<Writer>,
+    request: &request::SessionRequest,
+    digest: &Arc<Mutex<BodyDigest>>,
     audit_progress: &AuditProgress,
 ) -> Result<CompletedRequest, Failure>
 where
-    R: Resolver + 'static,
-    C: PinnedConnector + 'static,
-    A: AuditSink + 'static,
+    R: Resolver,
+    C: PinnedConnector,
     Reader: AsyncRead + Unpin,
     Writer: AsyncWrite + Unpin,
 {
-    if state.shutdown.is_cancelled() {
-        return Err(Failure::Canceled(AuditCancellationReason::BrokerShutdown));
+    writer
+        .send(&BrokerFrame::Continue)
+        .await
+        .map_err(protocol_failure)?;
+    if request.request.method == http::Method::CONNECT {
+        return tunnel::run(state, reader, writer, request, digest, audit_progress).await;
     }
-    let (initial_response, upload) = upload::stream_initial(
-        Arc::clone(&state),
-        reader,
-        &request,
-        deadline,
-        Arc::clone(&digest),
-        audit_progress.clone(),
-    )
-    .await?;
-    if state.shutdown.is_cancelled() {
-        return Err(Failure::Canceled(AuditCancellationReason::BrokerShutdown));
-    }
-    let (response, approved_ip) = match initial_response {
-        Ok(response) => response,
-        Err(Failure::Network)
-            if upload.bytes == 0 && is_idempotent_method(&request.request.method) =>
+    let (response, uploaded) =
+        upload::stream_initial(state, reader, request, digest, audit_progress).await?;
+    let response = match response {
+        Err(Failure::Network(_))
+            if uploaded == 0 && is_idempotent_method(&request.request.method) =>
         {
-            tokio::select! {
-                _ = state.shutdown.cancelled() => {
-                    return Err(Failure::Canceled(AuditCancellationReason::BrokerShutdown));
-                }
-                result = attempt::attempt_with_cancel(
-                    &state,
-                    reader,
-                    &request.request,
-                    super::transport::BodyStream::empty(),
-                    deadline,
-                    audit_progress,
-                ) => result?,
-            }
+            attempt::attempt_with_cancel(
+                state,
+                reader,
+                &request.request,
+                &request.rules,
+                super::transport::BodyStream::empty(),
+                audit_progress,
+            )
+            .await?
         }
-        Err(failure) => return Err(failure),
+        response => response?,
     };
-    let response = tokio::select! {
-        _ = state.shutdown.cancelled() => {
-            return Err(Failure::Canceled(AuditCancellationReason::BrokerShutdown));
-        }
-        response = attempt::follow_redirects(
-            &state,
-            reader,
-            &request,
-            response,
-            approved_ip,
-            upload.bytes,
-            deadline,
-            audit_progress,
-        ) => response?,
-    };
-    let mut completed =
-        response::forward_response(&state, reader, writer, response, deadline, audit_progress)
+    let response =
+        attempt::follow_redirects(state, reader, request, response, uploaded, audit_progress)
             .await?;
-    completed.request_bytes = upload.bytes;
-    Ok(completed)
+    response::forward_response(
+        state,
+        reader,
+        writer,
+        response,
+        &request.rules,
+        audit_progress,
+    )
+    .await
 }
 
 fn is_idempotent_method(method: &http::Method) -> bool {
@@ -223,17 +231,18 @@ fn is_idempotent_method(method: &http::Method) -> bool {
 }
 
 async fn reject<W: AsyncWrite + Unpin>(
-    writer: &mut W,
+    writer: &mut FrameWriter<W>,
     failure: Failure,
 ) -> Result<(), BrokerError> {
-    write_broker_frame(
-        writer,
-        &BrokerFrame::Error(FetchProtocolErrorFrame {
-            protocol_version: FETCH_PROTOCOL_VERSION,
-            code: failure.code(),
-            message: failure.message().to_string(),
-        }),
-    )
-    .await
-    .map_err(protocol_io)
+    if writer.interrupted() {
+        return Ok(());
+    }
+    let error = BrokerFrame::Error(FetchProtocolErrorFrame {
+        protocol_version: FETCH_PROTOCOL_VERSION,
+        code: failure.code(),
+        message: failure.message(),
+    });
+    // The peer has often gone already, for example because its own time is over too.
+    let _ = timeout(ERROR_FRAME_TIMEOUT, writer.send(&error)).await;
+    Ok(())
 }

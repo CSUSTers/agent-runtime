@@ -1,7 +1,5 @@
 #[cfg(target_os = "linux")]
 mod body;
-#[cfg(all(feature = "c7-test-support", target_os = "linux"))]
-pub mod c7_test_support;
 mod client;
 mod expression;
 mod parser;
@@ -13,13 +11,47 @@ use serde_json::Value;
 use std::{fmt, path::PathBuf, time::Duration};
 
 pub use client::run_fetch;
+#[cfg(target_os = "linux")]
+pub use client::run_proxy;
 
-pub const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
-pub const EXIT_USAGE: i32 = FetchExit::Usage as i32;
-pub const EXIT_AUTH: i32 = FetchExit::Unavailable as i32;
-pub const EXIT_NETWORK_PROTOCOL: i32 = FetchExit::Unavailable as i32;
-pub const EXIT_STATUS: i32 = FetchExit::HttpStatus as i32;
-pub const EXIT_OUTPUT_IO: i32 = FetchExit::Internal as i32;
+pub const HELP: &str = "\
+Sends an HTTP request and writes the body of the response to standard output.
+
+Usage: fetch [OPTION...] [METHOD] URL [ITEM...]
+       fetch proxy -- COMMAND [ARGUMENT...]
+
+Without METHOD it is GET, or POST if there is a body.
+
+Items:
+  name=text        field of a JSON object, or of a form with --form
+  name:=json       field with a JSON value, for example count:=3
+  name@path        file to upload, sends multipart/form-data
+  @path            file with the whole body, @- for standard input
+  Name:value       request header
+
+Options:
+  --follow         follow redirects
+  --output PATH    save the body to a file in the workspace
+  --headers        write the status line and the headers of the response to standard error
+  --check-status   exit with 22 if the status is 4xx or 5xx
+  --timeout TIME   for example 500ms, 30s or 1m30s (default 30s)
+  --form           send a form instead of JSON
+
+Exit codes:
+  0 a response came, also one like 404   2 wrong arguments   28 timeout
+  65 refused by a rule or a limit   69 no connection   70 cannot write the file
+
+`fetch proxy` runs a command that needs HTTPS_PROXY, for example git. Not every deployment allows it.
+
+Examples:
+  fetch --follow https://example.com/data.json | jq .
+  fetch --follow --output data.zip https://example.com/data.zip
+  fetch https://example.com/items name=book count:=3
+  fetch PUT https://example.com/items/1 @body.json Content-Type:application/json
+";
+
+/// Applies unless the runtime passes another limit to the command.
+pub const MAX_REQUEST_BODY_BYTES: usize = crate::fetch_limits::DEFAULT_REQUEST_BYTES as usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]

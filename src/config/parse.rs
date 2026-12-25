@@ -1,6 +1,11 @@
 use super::{ConfigError, ConfiguredSandboxMode, LandlockPolicy};
+use crate::fetch_auth::MIN_SIGNING_KEY_BYTES;
 use serde::Deserialize;
-use std::{fs, io::Read, path::PathBuf, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -10,33 +15,19 @@ struct RuntimeFileConfig {
 }
 
 fn read_runtime_file(path: PathBuf) -> Result<RuntimeFileConfig, ConfigError> {
-    const MAX_BYTES: usize = 64 * 1024;
-    let unreadable = |_| ConfigError::new("AGENT_RUNTIME_CONFIG_FILE cannot be read");
     if !path.is_absolute() {
         return Err(ConfigError::new(
             "AGENT_RUNTIME_CONFIG_FILE must be an absolute path",
         ));
     }
-    let file = fs::File::open(path).map_err(unreadable)?;
-    if !file.metadata().map_err(unreadable)?.is_file() {
-        return Err(ConfigError::new(
-            "AGENT_RUNTIME_CONFIG_FILE must be a regular file",
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(unreadable)?;
-    if bytes.len() > MAX_BYTES {
-        return Err(ConfigError::new("AGENT_RUNTIME_CONFIG_FILE exceeds 64 KiB"));
-    }
-    if !bytes.trim_ascii_start().starts_with(b"{") {
-        return Err(ConfigError::new(
-            "AGENT_RUNTIME_CONFIG_FILE must contain a JSON object",
-        ));
-    }
-    serde_json::from_slice(&bytes)
-        .map_err(|_| ConfigError::new("AGENT_RUNTIME_CONFIG_FILE contains invalid configuration"))
+    let bytes = fs::read(path).map_err(|error| {
+        ConfigError::new(format!("AGENT_RUNTIME_CONFIG_FILE cannot be read: {error}"))
+    })?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        ConfigError::new(format!(
+            "AGENT_RUNTIME_CONFIG_FILE contains invalid configuration: {error}"
+        ))
+    })
 }
 
 pub(super) fn sandbox_config(
@@ -46,8 +37,8 @@ pub(super) fn sandbox_config(
         .map(read_runtime_file)
         .transpose()?
         .unwrap_or_default();
-    let mut mode = ConfiguredSandboxMode::Auto;
-    let mut policy = LandlockPolicy::Auto;
+    let mut mode = ConfiguredSandboxMode::default();
+    let mut policy = LandlockPolicy::default();
     for value in file
         .bash_sandbox
         .into_iter()
@@ -83,6 +74,25 @@ pub(super) fn sandbox_config(
     Ok((mode, policy))
 }
 
+/// Reports all missing variables together. The operator would otherwise find them one by one.
+pub(crate) fn require_all(
+    get: &impl Fn(&str) -> Option<String>,
+    names: &[&str],
+) -> Result<(), ConfigError> {
+    let missing = names
+        .iter()
+        .copied()
+        .filter(|name| get(name).is_none_or(|value| value.trim().is_empty()))
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(ConfigError::new(format!(
+        "required and missing or blank: {}",
+        missing.join(", ")
+    )))
+}
+
 pub(crate) fn required_string(
     get: &impl Fn(&str) -> Option<String>,
     name: &str,
@@ -114,7 +124,7 @@ pub(crate) fn required_list(
         .map(str::trim)
         .map(str::to_string)
         .collect::<Vec<_>>();
-    if values.is_empty() || values.iter().any(String::is_empty) {
+    if values.iter().any(String::is_empty) {
         return Err(ConfigError::new(format!(
             "{name} must be a non-empty comma-separated list"
         )));
@@ -147,7 +157,7 @@ pub(crate) fn bounded_number<T>(
     maximum: T,
 ) -> Result<T, ConfigError>
 where
-    T: std::str::FromStr + PartialEq + PartialOrd + From<u8> + Copy,
+    T: std::str::FromStr + PartialEq + PartialOrd + From<u8> + Copy + std::fmt::Display,
 {
     let Some(raw) = get(name) else {
         return Ok(default);
@@ -156,9 +166,9 @@ where
         .trim()
         .parse::<T>()
         .map_err(|_| ConfigError::new(format!("{name} must be a positive integer")))?;
-    if raw.trim().is_empty() || value == T::from(0) || value > maximum {
+    if value == T::from(0) || value > maximum {
         return Err(ConfigError::new(format!(
-            "{name} is outside the approved range"
+            "{name} must be between 1 and {maximum}"
         )));
     }
     Ok(value)
@@ -171,18 +181,18 @@ pub(crate) fn bounded_nonnegative_number<T>(
     maximum: T,
 ) -> Result<T, ConfigError>
 where
-    T: std::str::FromStr + PartialOrd + Copy,
+    T: std::str::FromStr + PartialOrd + Copy + std::fmt::Display,
 {
     let Some(raw) = get(name) else {
         return Ok(default);
     };
-    let trimmed = raw.trim();
-    let value = trimmed
+    let value = raw
+        .trim()
         .parse::<T>()
         .map_err(|_| ConfigError::new(format!("{name} must be a non-negative integer")))?;
-    if trimmed.is_empty() || value > maximum {
+    if value > maximum {
         return Err(ConfigError::new(format!(
-            "{name} is outside the approved range"
+            "{name} must be between 0 and {maximum}"
         )));
     }
     Ok(value)
@@ -191,23 +201,25 @@ where
 pub(crate) fn bounded_duration(
     get: &impl Fn(&str) -> Option<String>,
     name: &str,
-    maximum_ms: u64,
+    default: Duration,
+    maximum: Duration,
 ) -> Result<Duration, ConfigError> {
     Ok(Duration::from_millis(bounded_number(
-        get, name, maximum_ms, maximum_ms,
+        get,
+        name,
+        default.as_millis() as u64,
+        maximum.as_millis() as u64,
     )?))
 }
 
-pub(crate) fn load_signing_key(path: &PathBuf, owner: &str) -> Result<Vec<u8>, ConfigError> {
-    let key = std::fs::read(path).map_err(|_| {
-        ConfigError::new(format!(
-            "AGENT_FETCH_HMAC_KEY_FILE cannot be read at {owner} startup"
-        ))
-    })?;
-    if key.is_empty() {
-        return Err(ConfigError::new(
-            "AGENT_FETCH_HMAC_KEY_FILE must not contain an empty key",
-        ));
+pub fn load_signing_key(variable: &str, path: &Path) -> Result<Vec<u8>, ConfigError> {
+    let file = format!("{variable}: {}", path.display());
+    let key = fs::read(path)
+        .map_err(|error| ConfigError::new(format!("{file} cannot be read: {error}")))?;
+    if key.len() < MIN_SIGNING_KEY_BYTES {
+        return Err(ConfigError::new(format!(
+            "{file} must contain at least {MIN_SIGNING_KEY_BYTES} bytes"
+        )));
     }
     Ok(key)
 }
@@ -271,5 +283,26 @@ pub(super) fn optional_bool(
         Some(_) => Err(ConfigError::new(format!(
             "{name} must be exactly true or false"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_signing_key_error_names_the_minimum_length() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fetch.key");
+        fs::write(&path, [b'k'; 31]).unwrap();
+        assert_eq!(
+            load_signing_key("VARIABLE", &path).unwrap_err().to_string(),
+            format!(
+                "VARIABLE: {} must contain at least 32 bytes",
+                path.display()
+            )
+        );
+        fs::write(&path, [b'k'; 32]).unwrap();
+        assert_eq!(load_signing_key("VARIABLE", &path).unwrap(), [b'k'; 32]);
     }
 }

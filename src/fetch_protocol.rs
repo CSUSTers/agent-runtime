@@ -1,20 +1,20 @@
 mod codec;
 
 pub use codec::{
-    read_broker_frame, read_client_frame, read_local_client_frame, read_local_runtime_frame,
-    write_broker_frame, write_client_frame, write_local_client_frame, write_local_runtime_frame,
+    FrameReader, FrameWriter, read_broker_frame, read_client_frame, read_local_client_frame,
+    read_local_runtime_frame, write_broker_frame, write_client_frame, write_local_client_frame,
+    write_local_runtime_frame,
 };
 
+use crate::fetch_auth::EffectiveLimits;
 use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::{fmt, io};
+use std::{collections::BTreeMap, fmt, io};
 use zeroize::Zeroize;
 
 pub const FETCH_PROTOCOL_VERSION: u16 = 1;
 pub const MAX_METADATA_BYTES: usize = 32 * 1024;
 pub const MAX_BODY_FRAME_BYTES: usize = 64 * 1024;
-pub const MAX_ERROR_TEXT_BYTES: usize = 4 * 1024;
-pub const LOCAL_SESSION_CHANNEL_CAPACITY: usize = 1;
 
 pub(super) const CLIENT_HELLO: u8 = 0x01;
 pub(super) const CLIENT_AUTH: u8 = 0x02;
@@ -83,6 +83,10 @@ impl<'de> Deserialize<'de> for SecretString {
     }
 }
 
+/// Values of the headers that the policy of a command takes from its request, by their names in
+/// the policy file.
+pub type FetchCredentials = BTreeMap<String, SecretString>;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
     pub protocol_version: u16,
@@ -97,6 +101,8 @@ pub struct BrokerHello {
 pub struct AuthMetadata {
     pub protocol_version: u16,
     pub token: SecretString,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub credentials: FetchCredentials,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +119,8 @@ pub struct FetchReady {
     pub policy_version: String,
     pub nonce: [u8; 16],
     pub mac: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<EffectiveLimits>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +160,7 @@ pub struct LocalResponseEnd {
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     Auth,
+    Quota,
     Policy,
     Timeout,
     Network,
@@ -211,7 +220,6 @@ pub enum ProtocolError {
     UnknownFrame(u8),
     FrameTooLarge { size: usize, limit: usize },
     MetadataTooLarge { size: usize, limit: usize },
-    ErrorTextTooLarge { size: usize, limit: usize },
     MalformedMetadata,
     UnsupportedVersion(u16),
     UnexpectedPayload,
@@ -232,12 +240,6 @@ impl fmt::Display for ProtocolError {
                 write!(
                     formatter,
                     "protocol metadata is {size} bytes; limit is {limit}"
-                )
-            }
-            Self::ErrorTextTooLarge { size, limit } => {
-                write!(
-                    formatter,
-                    "protocol error text is {size} bytes; limit is {limit}"
                 )
             }
             Self::MalformedMetadata => formatter.write_str("protocol metadata is malformed"),

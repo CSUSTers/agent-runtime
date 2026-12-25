@@ -1,101 +1,83 @@
-use crate::{runtime_security::RuntimeFetchSecurity, workspace_budget::WorkspaceBudget};
+use crate::{
+    fetch_policy::{NO_FETCH_POLICY, PUBLIC_POLICY},
+    fetch_protocol::{ErrorCode, FetchCredentials},
+    runtime_security::RuntimeFetchSecurity,
+    workspace_budget::WorkspaceBudget,
+};
 use std::{
-    collections::HashMap,
     fmt, io,
     path::Path,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 mod binding;
-#[cfg(all(feature = "c7-test-support", target_os = "linux"))]
-pub mod c7_test_support;
 #[cfg(target_os = "linux")]
 mod control;
-#[cfg(target_os = "linux")]
-mod guardian;
 mod lifecycle;
 mod output;
 mod protocol;
-mod registry;
 #[cfg(target_os = "linux")]
 mod response;
 #[cfg(target_os = "linux")]
 mod session;
 #[cfg(target_os = "linux")]
 mod socket;
-#[cfg(target_os = "linux")]
-mod terminal;
 
-pub use binding::{CommandBindingLease, CommandLaunch};
-pub use lifecycle::{
-    BindingDrainError, BindingDrainReceipt, CommandBindingPhase, CommandLifecycleLease,
-    ControlReaderOutcome, GuardianReceipt,
-};
-pub use output::{OutputCommitGuard, OutputCommitOutcome};
-pub use protocol::{
-    CommandControlPacket, LocalRequestState, LocalResponseState, MAX_COMMAND_CONTROL_PACKET_BYTES,
-};
+pub use binding::CommandLaunch;
+pub use lifecycle::{CommandLifecycleLease, DrainTimeout};
+pub use output::OutputCommitGuard;
+pub use protocol::{CommandControlPacket, MAX_COMMAND_CONTROL_PACKET_BYTES};
 
-pub const LOCAL_SESSION_CHANNEL_CAPACITY: usize =
-    crate::fetch_protocol::LOCAL_SESSION_CHANNEL_CAPACITY;
 pub const COMMAND_CONTROL_CANCEL_GRACE: Duration = Duration::from_millis(100);
-pub const MAX_COMMAND_CONTROL_PACKETS: usize = 20;
-pub const MAX_ACTIVE_LOCAL_SESSIONS: usize = 2;
-pub const SESSION_JOB_CHANNEL_CAPACITY: usize = 2;
-const OWNER_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+/// Requests of one command that may wait for others to finish. Each of them occupies a file
+/// descriptor of the runtime.
+#[cfg(target_os = "linux")]
+const MAX_QUEUED_SESSIONS: usize = 32;
+const PROBE_REUSE: Duration = Duration::from_secs(5);
+const FETCH_DISABLED: &str = "fetch is disabled in this runtime";
 
 #[derive(Debug)]
 pub struct RuntimeFetchProxyError {
-    category: RuntimeFetchProxyErrorCategory,
+    code: ErrorCode,
     message: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RuntimeFetchProxyErrorCategory {
-    Auth,
-    Policy,
-    Network,
-    Timeout,
-    Protocol,
-    Internal,
 }
 
 impl RuntimeFetchProxyError {
     fn new(message: impl Into<String>) -> Self {
         Self {
-            category: RuntimeFetchProxyErrorCategory::Internal,
+            code: ErrorCode::Internal,
             message: message.into(),
         }
     }
 
     fn protocol(message: String) -> Self {
-        Self::with_category(RuntimeFetchProxyErrorCategory::Protocol, message)
+        Self::with_code(ErrorCode::Protocol, message)
     }
 
     fn policy(message: impl Into<String>) -> Self {
-        Self::with_category(RuntimeFetchProxyErrorCategory::Policy, message)
+        Self::with_code(ErrorCode::Policy, message)
     }
 
     #[cfg(target_os = "linux")]
     fn network(message: impl Into<String>) -> Self {
-        Self::with_category(RuntimeFetchProxyErrorCategory::Network, message)
+        Self::with_code(ErrorCode::Network, message)
     }
 
     #[cfg(target_os = "linux")]
     fn timeout(message: impl Into<String>) -> Self {
-        Self::with_category(RuntimeFetchProxyErrorCategory::Timeout, message)
+        Self::with_code(ErrorCode::Timeout, message)
     }
 
-    fn with_category(category: RuntimeFetchProxyErrorCategory, message: impl Into<String>) -> Self {
+    fn with_code(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
-            category,
+            code,
             message: message.into(),
         }
     }
 
-    pub fn category(&self) -> RuntimeFetchProxyErrorCategory {
-        self.category
+    pub fn code(&self) -> ErrorCode {
+        self.code
     }
 }
 
@@ -107,17 +89,27 @@ impl fmt::Display for RuntimeFetchProxyError {
 
 impl std::error::Error for RuntimeFetchProxyError {}
 
+#[cfg(target_os = "linux")]
 fn state_error(message: &'static str) -> RuntimeFetchProxyError {
     RuntimeFetchProxyError::protocol(message.to_string())
 }
 
 fn output_error(error: io::Error) -> RuntimeFetchProxyError {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    ) {
+        return RuntimeFetchProxyError::policy("underlying filesystem capacity is insufficient");
+    }
     RuntimeFetchProxyError::new(format!("proxy output failed: {error}"))
 }
 
 #[derive(Clone)]
 pub struct RuntimeFetchProxy {
     inner: Arc<ProxyInner>,
+    policy: Arc<str>,
+    credentials: FetchCredentials,
+    tunnels: bool,
 }
 
 enum ProxyMode {
@@ -129,27 +121,62 @@ enum ProxyMode {
 struct ProxyInner {
     mode: ProxyMode,
     workspace_budget: WorkspaceBudget,
-    registry: Mutex<HashMap<String, Arc<registry::BindingEntry>>>,
+    /// Of all commands.
+    lifecycle: CommandLifecycleLease,
+    last_probe: tokio::sync::Mutex<Option<(Instant, bool)>>,
+    /// Only changes are logged.
+    logged_probe: Mutex<Option<Result<String, String>>>,
 }
 
 impl RuntimeFetchProxy {
     pub fn disabled(workspace_budget: WorkspaceBudget) -> Self {
-        Self {
-            inner: Arc::new(ProxyInner {
-                mode: ProxyMode::Disabled,
-                workspace_budget,
-                registry: Mutex::new(HashMap::new()),
-            }),
-        }
+        Self::new(ProxyMode::Disabled, workspace_budget)
     }
 
     pub fn enabled(security: RuntimeFetchSecurity, workspace_budget: WorkspaceBudget) -> Self {
+        Self::new(ProxyMode::Enabled(security), workspace_budget)
+    }
+
+    fn new(mode: ProxyMode, workspace_budget: WorkspaceBudget) -> Self {
         Self {
             inner: Arc::new(ProxyInner {
-                mode: ProxyMode::Enabled(security),
+                mode,
                 workspace_budget,
-                registry: Mutex::new(HashMap::new()),
+                lifecycle: CommandLifecycleLease::default(),
+                last_probe: tokio::sync::Mutex::new(None),
+                logged_probe: Mutex::new(None),
             }),
+            policy: PUBLIC_POLICY.into(),
+            credentials: FetchCredentials::new(),
+            tunnels: false,
+        }
+    }
+
+    /// The policy for the next commands. The broker rejects names that it does not know.
+    pub fn with_policy(mut self, policy: &str) -> Self {
+        self.policy = policy.into();
+        self
+    }
+
+    /// For the next commands. The broker ignores names that their policy does not use.
+    pub fn with_credentials(mut self, credentials: FetchCredentials) -> Self {
+        self.credentials = credentials;
+        self
+    }
+
+    /// The next commands may open tunnels, if their policy allows it. Only for sandboxes with their
+    /// own network: elsewhere other processes could use the proxy that listens for the command.
+    pub fn with_tunnels(mut self) -> Self {
+        self.tunnels = true;
+        self
+    }
+
+    /// The policy that really applies.
+    pub fn policy(&self) -> &str {
+        if self.is_enabled() {
+            &self.policy
+        } else {
+            NO_FETCH_POLICY
         }
     }
 
@@ -157,26 +184,41 @@ impl RuntimeFetchProxy {
         matches!(self.inner.mode, ProxyMode::Enabled(_))
     }
 
-    pub fn new_command_id(&self) -> Result<String, RuntimeFetchProxyError> {
-        match &self.inner.mode {
-            ProxyMode::Enabled(security) => security
-                .new_command_id()
-                .map_err(|error| RuntimeFetchProxyError::new(error.to_string())),
-            ProxyMode::Disabled => {
-                let mut bytes = [0_u8; 16];
-                getrandom::fill(&mut bytes).map_err(|_| {
-                    RuntimeFetchProxyError::new("runtime could not create a command identity")
-                })?;
-                Ok(crate::hex_string(&bytes))
+    /// Whether commands can use fetch, or why not. If they can, the text names limits of the
+    /// broker that are lower than those of the runtime.
+    pub async fn probe(&self) -> Result<String, String> {
+        let ProxyMode::Enabled(security) = &self.inner.mode else {
+            return Err(FETCH_DISABLED.to_string());
+        };
+        let result = security.probe().await.map_err(|error| error.to_string());
+        let mut logged = self
+            .inner
+            .logged_probe
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if logged.as_ref() != Some(&result) {
+            match &result {
+                Ok(warning) if warning.is_empty() => tracing::info!("fetch broker is ready"),
+                Ok(warning) => tracing::warn!("fetch broker is ready with lower limits: {warning}"),
+                Err(reason) => tracing::warn!("fetch broker unavailable: {reason}"),
             }
+            *logged = Some(result.clone());
         }
+        result
     }
 
-    pub async fn probe(&self) -> bool {
-        match &self.inner.mode {
-            ProxyMode::Disabled => false,
-            ProxyMode::Enabled(security) => security.probe().await,
+    /// Like `probe`, but reuses a result of the last few seconds. Concurrent callers wait for the
+    /// same probe, so callers without a token cannot keep the broker busy.
+    pub async fn recently_ready(&self) -> bool {
+        let mut last_probe = self.inner.last_probe.lock().await;
+        if let Some((at, ready)) = *last_probe
+            && at.elapsed() < PROBE_REUSE
+        {
+            return ready;
         }
+        let ready = self.probe().await.is_ok();
+        *last_probe = Some((Instant::now(), ready));
+        ready
     }
 
     pub fn policy_version(&self) -> &str {
@@ -194,6 +236,13 @@ impl RuntimeFetchProxy {
     }
 
     pub fn shell_environment(&self) -> Vec<(String, String)> {
-        crate::runtime_security::default_shell_environment()
+        let mut environment = crate::runtime_security::default_shell_environment();
+        if let ProxyMode::Enabled(security) = &self.inner.mode {
+            environment.push((
+                crate::fetch_limits::REQUEST_BYTES_VARIABLE.to_string(),
+                security.max_request_bytes().to_string(),
+            ));
+        }
+        environment
     }
 }

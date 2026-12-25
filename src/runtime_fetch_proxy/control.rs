@@ -1,264 +1,98 @@
 use super::{
-    CommandBindingPhase, MAX_COMMAND_CONTROL_PACKET_BYTES, MAX_COMMAND_CONTROL_PACKETS,
-    RuntimeFetchProxyError, registry::ControlReport,
+    CommandControlPacket, MAX_COMMAND_CONTROL_PACKET_BYTES,
+    binding::CommandContext,
+    session::{refuse_local_session, serve_local_session},
 };
-use std::{io, sync::Arc};
-use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
-
-#[cfg(any(test, feature = "c7-test-support"))]
-mod fault;
-#[cfg(feature = "c7-test-support")]
-pub(super) use fault::BlockingSessionFault;
-#[cfg(any(test, feature = "c7-test-support"))]
-pub(super) use fault::SessionFault;
-
-pub(super) struct SessionJob {
-    pub(super) packet: ReceivedControlPacket,
-    pub(super) permit: tokio::sync::OwnedSemaphorePermit,
-    #[cfg(any(test, feature = "c7-test-support"))]
-    pub(super) fault: Option<SessionFault>,
-}
-
-pub(super) async fn control_reader(
-    endpoint: std::os::fd::OwnedFd,
-    phase: Arc<std::sync::Mutex<CommandBindingPhase>>,
-    permits: Arc<tokio::sync::Semaphore>,
-    cancel: CancellationToken,
-    jobs: mpsc::Sender<SessionJob>,
-) -> Result<ControlReport, RuntimeFetchProxyError> {
-    // SAFETY: `endpoint` is an owned descriptor that remains open and unchanged
-    // for the lifetime of the `AsyncFd`.
-    let mut endpoint = match unsafe { tokio::io::unix::AsyncFd::register(endpoint) } {
-        Ok(endpoint) => Some(endpoint),
-        Err(_) => {
-            return Err(RuntimeFetchProxyError::new(
-                "command binding control reader could not start",
-            ));
-        }
-    };
-    let mut packets = 0_usize;
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => break,
-            packet = receive_next_control_packet(endpoint.as_ref()) => {
-                packets += 1;
-                if packets >= MAX_COMMAND_CONTROL_PACKETS {
-                    endpoint.take();
-                }
-                let packet = match packet {
-                    Ok(packet) => packet,
-                    Err(ControlReceiveError::Rejected) => continue,
-                    Err(ControlReceiveError::Closed(error)) => return Err(error),
-                };
-                let packet = match packet.into_parsed() {
-                    Ok(packet) => packet,
-                    Err(_) => continue,
-                };
-                let _ = with_active_binding(&phase, || {
-                    let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                        return false;
-                    };
-                    jobs.try_send(SessionJob {
-                        packet,
-                        permit,
-                        #[cfg(any(test, feature = "c7-test-support"))]
-                        fault: None,
-                    }).is_ok()
-                });
-            }
-        }
-    }
-    Ok(ControlReport)
-}
-
-fn with_active_binding<T>(
-    phase: &Arc<std::sync::Mutex<CommandBindingPhase>>,
-    action: impl FnOnce() -> T,
-) -> Result<Option<T>, RuntimeFetchProxyError> {
-    let phase = phase
-        .lock()
-        .map_err(|_| RuntimeFetchProxyError::new("command binding phase is poisoned"))?;
-    if *phase == CommandBindingPhase::Active {
-        Ok(Some(action()))
-    } else {
-        Ok(None)
-    }
-}
+use rustix::net::{
+    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SocketType,
+    getpeername, recvmsg,
+    sockopt::{socket_domain, socket_type},
+};
+use std::{
+    io::{self, IoSliceMut},
+    mem::MaybeUninit,
+    os::fd::OwnedFd,
+    sync::Arc,
+};
+use tokio::io::unix::AsyncFd;
 
 pub(super) struct ReceivedControlPacket {
-    pub(super) metadata: super::CommandControlPacket,
-    pub(super) stream: std::os::fd::OwnedFd,
+    pub(super) metadata: CommandControlPacket,
+    pub(super) stream: OwnedFd,
 }
 
-struct RawControlPacket {
-    payload: Vec<u8>,
-    stream: std::os::fd::OwnedFd,
-}
-
-impl RawControlPacket {
-    fn into_parsed(self) -> Result<ReceivedControlPacket, RuntimeFetchProxyError> {
-        let metadata: super::CommandControlPacket = serde_json::from_slice(&self.payload)
-            .map_err(|_| RuntimeFetchProxyError::new("malformed control metadata"))?;
-        metadata.validate()?;
-        Ok(ReceivedControlPacket {
-            metadata,
-            stream: self.stream,
-        })
-    }
-}
-
-async fn receive_control_packet(
-    endpoint: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
-) -> Result<RawControlPacket, ControlReceiveError> {
+/// Starts a session for every request of the command until it closes its end. The broker counts
+/// them.
+pub(super) async fn serve_requests(
+    endpoint: AsyncFd<OwnedFd>,
+    context: Arc<CommandContext>,
+    max_sessions: usize,
+) {
     loop {
-        let mut ready = endpoint.readable().await.map_err(|_| {
-            ControlReceiveError::Closed(RuntimeFetchProxyError::new("control receive failed"))
-        })?;
-        match ready.try_io(|inner| recv_control_packet(inner.get_ref())) {
-            Ok(Ok(packet)) => return Ok(packet),
-            Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
-                return Err(ControlReceiveError::Rejected);
-            }
-            Ok(Err(_)) => {
-                return Err(ControlReceiveError::Closed(RuntimeFetchProxyError::new(
-                    "control receive failed",
-                )));
-            }
-            Err(_) => continue,
-        }
-    }
-}
-
-async fn receive_next_control_packet(
-    endpoint: Option<&tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
-) -> Result<RawControlPacket, ControlReceiveError> {
-    match endpoint {
-        Some(endpoint) => receive_control_packet(endpoint).await,
-        None => std::future::pending().await,
-    }
-}
-
-fn recv_control_packet(endpoint: &std::os::fd::OwnedFd) -> io::Result<RawControlPacket> {
-    use std::mem::{MaybeUninit, size_of};
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-
-    let mut payload = [0_u8; MAX_COMMAND_CONTROL_PACKET_BYTES];
-    let mut control = [MaybeUninit::<libc::cmsghdr>::uninit(); 16];
-    let mut iovec = libc::iovec {
-        iov_base: payload.as_mut_ptr().cast(),
-        iov_len: payload.len(),
-    };
-    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-    message.msg_iov = &mut iovec;
-    message.msg_iovlen = 1;
-    message.msg_control = control.as_mut_ptr().cast();
-    message.msg_controllen = size_of::<[MaybeUninit<libc::cmsghdr>; 16]>();
-    let received =
-        unsafe { libc::recvmsg(endpoint.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) };
-    if received < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut descriptor = None::<OwnedFd>;
-    let mut unknown_ancillary = false;
-    unsafe {
-        let control_start = message.msg_control as usize;
-        let control_end = control_start.saturating_add(message.msg_controllen);
-        let mut header = libc::CMSG_FIRSTHDR(&message);
-        while !header.is_null() {
-            let header_start = header as usize;
-            let header_length = (*header).cmsg_len;
-            if header_length < libc::CMSG_LEN(0) as usize
-                || header_start < control_start
-                || header_start.saturating_add(header_length) > control_end
-            {
-                unknown_ancillary = true;
-                break;
-            }
-            if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
-                let data_bytes = header_length - libc::CMSG_LEN(0) as usize;
-                if !data_bytes.is_multiple_of(size_of::<i32>()) {
-                    unknown_ancillary = true;
-                } else {
-                    let count = data_bytes / size_of::<i32>();
-                    let data = libc::CMSG_DATA(header).cast::<i32>();
-                    for index in 0..count {
-                        let received = OwnedFd::from_raw_fd(*data.add(index));
-                        if descriptor.is_none() {
-                            descriptor = Some(received);
-                        } else {
-                            unknown_ancillary = true;
-                        }
-                    }
-                }
+        let packet = match receive_control_packet(&endpoint).await {
+            Ok(packet) => packet,
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
+            Err(_) => return,
+        };
+        // This task counts as well.
+        let too_many = context.lifecycle.running_tasks() > max_sessions;
+        let session = Arc::clone(&context);
+        context.lifecycle.spawn(async move {
+            if too_many {
+                refuse_local_session(packet).await;
             } else {
-                unknown_ancillary = true;
+                serve_local_session(packet, &session).await;
             }
-            header = libc::CMSG_NXTHDR(&message, header);
+        });
+    }
+}
+
+async fn receive_control_packet(endpoint: &AsyncFd<OwnedFd>) -> io::Result<ReceivedControlPacket> {
+    loop {
+        let mut ready = endpoint.readable().await?;
+        if let Ok(received) = ready.try_io(|endpoint| recv_control_packet(endpoint.get_ref())) {
+            let (payload, stream) = received?;
+            let metadata: CommandControlPacket = serde_json::from_slice(&payload)?;
+            metadata
+                .validate()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            return Ok(ReceivedControlPacket { metadata, stream });
         }
     }
-    if received == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "command control endpoint closed",
-        ));
-    }
-    if message.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
-        || unknown_ancillary
-        || descriptor.is_none()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "control packet must be untruncated with exactly one SCM_RIGHTS descriptor",
-        ));
-    }
-    let received = usize::try_from(received).map_err(|_| io::ErrorKind::InvalidData)?;
-    let stream = descriptor.expect("exact descriptor count checked");
-    let mut socket_type = 0_i32;
-    let mut length = size_of::<i32>() as libc::socklen_t;
-    if unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_TYPE,
-            (&mut socket_type as *mut i32).cast(),
-            &mut length,
-        )
-    } != 0
-        || socket_type != libc::SOCK_STREAM
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "control descriptor must be a SOCK_STREAM socket",
-        ));
-    }
-    let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let mut address_length = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    if unsafe {
-        libc::getsockname(
-            stream.as_raw_fd(),
-            (&mut address as *mut libc::sockaddr_storage).cast(),
-            &mut address_length,
-        )
-    } != 0
-        || i32::from(address.ss_family) != libc::AF_UNIX
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "control descriptor must be an AF_UNIX socket",
-        ));
-    }
-    Ok(RawControlPacket {
-        payload: payload[..received].to_vec(),
-        stream,
-    })
 }
 
-enum ControlReceiveError {
-    Rejected,
-    Closed(RuntimeFetchProxyError),
+/// Descriptors that are not returned are closed.
+fn recv_control_packet(endpoint: &OwnedFd) -> io::Result<(Vec<u8>, OwnedFd)> {
+    let mut payload = vec![0; MAX_COMMAND_CONTROL_PACKET_BYTES];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+    let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+    let received = recvmsg(
+        endpoint,
+        &mut [IoSliceMut::new(&mut payload)],
+        &mut ancillary,
+        RecvFlags::CMSG_CLOEXEC,
+    )?;
+    if received.bytes == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    payload.truncate(received.bytes);
+    let mut descriptors = ancillary
+        .drain()
+        .filter_map(|message| match message {
+            RecvAncillaryMessage::ScmRights(descriptors) => Some(descriptors),
+            _ => None,
+        })
+        .flatten();
+    let truncated = ReturnFlags::TRUNC | ReturnFlags::CTRUNC;
+    match (descriptors.next(), descriptors.next()) {
+        (Some(stream), None)
+            if !received.flags.intersects(truncated)
+                && socket_type(&stream) == Ok(SocketType::STREAM)
+                && socket_domain(&stream) == Ok(AddressFamily::UNIX)
+                && getpeername(&stream).is_ok() =>
+        {
+            Ok((payload, stream))
+        }
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
 }
-
-#[cfg(test)]
-mod tests;

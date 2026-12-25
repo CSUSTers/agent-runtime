@@ -1,7 +1,11 @@
 use crate::exec::COMMAND_CONTROL_FD;
 use crate::{
     config::FetchClaimLimits,
-    fetch_auth::{FetchClaims, ProbeAuthenticator, TokenIssuer},
+    fetch_auth::{
+        EffectiveLimits, FetchClaims, POLICY_TOKEN_VERSION, PUBLIC_TOKEN_VERSION,
+        ProbeAuthenticator, TokenIssuer,
+    },
+    fetch_policy::PUBLIC_POLICY,
     fetch_protocol::{
         BrokerFrame, ClientFrame, SecretString, read_broker_frame, write_client_frame,
     },
@@ -16,8 +20,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 pub const SHELL_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const TOKEN_GRACE: Duration = Duration::from_secs(10);
+#[cfg(unix)]
+const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct RuntimeFetchSecurity {
     socket_path: PathBuf,
     limits: FetchClaimLimits,
@@ -25,19 +31,18 @@ pub struct RuntimeFetchSecurity {
     probe_authenticator: Arc<ProbeAuthenticator>,
 }
 
+#[derive(Debug)]
 pub struct IssuedFetchCommand {
     pub claims: FetchClaims,
     pub token: SecretString,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeSecurityError {
     InvalidSigningKey,
     Clock,
-    InvalidTimeout,
     Randomness,
-    IssueToken,
-    BrokerUnavailable,
+    BrokerUnavailable(String),
 }
 
 impl RuntimeFetchSecurity {
@@ -59,48 +64,31 @@ impl RuntimeFetchSecurity {
         })
     }
 
-    pub fn issue_command(
-        &self,
-        namespace: &str,
-        run_id: &str,
-        effective_timeout: Duration,
-        now: SystemTime,
-    ) -> Result<IssuedFetchCommand, RuntimeSecurityError> {
-        let command_id = self.new_command_id()?;
-        self.issue_for_command(namespace, run_id, command_id, effective_timeout, now)
-    }
-
-    pub fn new_command_id(&self) -> Result<String, RuntimeSecurityError> {
-        random_command_id()
-    }
-
     pub fn issue_for_command(
         &self,
         namespace: &str,
         run_id: &str,
         command_id: String,
+        policy: &str,
         effective_timeout: Duration,
         now: SystemTime,
     ) -> Result<IssuedFetchCommand, RuntimeSecurityError> {
-        if effective_timeout.is_zero() {
-            return Err(RuntimeSecurityError::InvalidTimeout);
-        }
         let issued_at_unix = i64::try_from(
             now.duration_since(UNIX_EPOCH)
                 .map_err(|_| RuntimeSecurityError::Clock)?
                 .as_secs(),
         )
         .map_err(|_| RuntimeSecurityError::Clock)?;
-        let lifetime = effective_timeout
-            .checked_add(TOKEN_GRACE)
-            .ok_or(RuntimeSecurityError::InvalidTimeout)?;
-        let lifetime =
-            i64::try_from(lifetime.as_secs()).map_err(|_| RuntimeSecurityError::InvalidTimeout)?;
-        let expires_at_unix = issued_at_unix
-            .checked_add(lifetime)
-            .ok_or(RuntimeSecurityError::InvalidTimeout)?;
+        let lifetime = effective_timeout.saturating_add(TOKEN_GRACE).as_secs();
+        let expires_at_unix = issued_at_unix.saturating_add_unsigned(lifetime);
+        let (protocol_version, policy) = if policy == PUBLIC_POLICY {
+            (PUBLIC_TOKEN_VERSION, None)
+        } else {
+            (POLICY_TOKEN_VERSION, Some(policy.to_string()))
+        };
         let claims = FetchClaims {
-            protocol_version: self.limits.protocol_version,
+            protocol_version,
+            policy,
             policy_version: self.limits.policy_version.clone(),
             namespace: namespace.to_string(),
             run_id: run_id.to_string(),
@@ -112,15 +100,8 @@ impl RuntimeFetchSecurity {
             max_request_bytes: self.limits.max_request_bytes,
             max_response_bytes: self.limits.max_response_bytes,
         };
-        let token = self
-            .issuer
-            .issue(&claims)
-            .map_err(|_| RuntimeSecurityError::IssueToken)?;
+        let token = self.issuer.issue(&claims);
         Ok(IssuedFetchCommand { claims, token })
-    }
-
-    pub fn shell_environment(&self) -> Vec<(String, String)> {
-        default_shell_environment()
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -131,7 +112,13 @@ impl RuntimeFetchSecurity {
         &self.limits.policy_version
     }
 
-    pub async fn probe_stream<S>(&self, stream: &mut S) -> Result<(), RuntimeSecurityError>
+    pub(crate) fn max_request_bytes(&self) -> u64 {
+        self.limits.max_request_bytes
+    }
+
+    /// Names the limits of the broker that are lower than those of the runtime. The lower ones
+    /// apply, so this is no error.
+    pub async fn probe_stream<S>(&self, stream: &mut S) -> Result<String, RuntimeSecurityError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -144,62 +131,59 @@ impl RuntimeFetchSecurity {
         );
         write_client_frame(stream, &ClientFrame::Probe(probe))
             .await
-            .map_err(|_| RuntimeSecurityError::BrokerUnavailable)?;
-        let ready = match read_broker_frame(stream)
-            .await
-            .map_err(|_| RuntimeSecurityError::BrokerUnavailable)?
-        {
+            .map_err(unavailable)?;
+        let ready = match read_broker_frame(stream).await.map_err(unavailable)? {
             BrokerFrame::Ready(ready) => ready,
-            _ => return Err(RuntimeSecurityError::BrokerUnavailable),
+            BrokerFrame::Error(error) => return Err(unavailable(error.message)),
+            _ => return Err(unavailable("the answer to the probe is no answer")),
         };
         if ready.protocol_version != self.limits.protocol_version
             || ready.policy_version != self.limits.policy_version
             || ready.nonce != nonce
             || self.probe_authenticator.verify_ready(&ready).is_err()
         {
-            return Err(RuntimeSecurityError::BrokerUnavailable);
+            return Err(unavailable(
+                "the answer to the probe is not signed correctly",
+            ));
         }
-        Ok(())
+        let limits = EffectiveLimits {
+            max_concurrency: self.limits.max_concurrency,
+            max_requests: self.limits.max_requests,
+            max_request_bytes: self.limits.max_request_bytes,
+            max_response_bytes: self.limits.max_response_bytes,
+        };
+        Ok(ready
+            .limits
+            .map(|broker| broker.lower_than(&limits))
+            .unwrap_or_default())
     }
 
-    pub async fn probe(&self) -> bool {
+    pub async fn probe(&self) -> Result<String, RuntimeSecurityError> {
         #[cfg(unix)]
         {
-            let result = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::time::timeout(PROBE_TIMEOUT, async {
                 let mut stream = tokio::net::UnixStream::connect(&self.socket_path)
                     .await
-                    .map_err(|_| RuntimeSecurityError::BrokerUnavailable)?;
+                    .map_err(|error| {
+                        unavailable(format_args!(
+                            "cannot connect to {}: {error}",
+                            self.socket_path.display()
+                        ))
+                    })?;
                 self.probe_stream(&mut stream).await
             })
-            .await;
-            matches!(result, Ok(Ok(())))
+            .await
+            .unwrap_or_else(|_| Err(unavailable("the broker did not answer in time")))
         }
         #[cfg(not(unix))]
         {
-            false
+            Err(unavailable("fetch requires Unix sockets"))
         }
     }
 }
 
-impl fmt::Debug for RuntimeFetchSecurity {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RuntimeFetchSecurity")
-            .field("socket_path", &self.socket_path)
-            .field("limits", &self.limits)
-            .field("issuer", &"[REDACTED]")
-            .finish()
-    }
-}
-
-impl fmt::Debug for IssuedFetchCommand {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("IssuedFetchCommand")
-            .field("claims", &self.claims)
-            .field("token", &"[REDACTED]")
-            .finish()
-    }
+fn unavailable(reason: impl fmt::Display) -> RuntimeSecurityError {
+    RuntimeSecurityError::BrokerUnavailable(reason.to_string())
 }
 
 impl fmt::Display for RuntimeSecurityError {
@@ -207,10 +191,8 @@ impl fmt::Display for RuntimeSecurityError {
         formatter.write_str(match self {
             Self::InvalidSigningKey => "runtime fetch signing key is invalid",
             Self::Clock => "runtime clock cannot issue fetch credentials",
-            Self::InvalidTimeout => "effective command timeout cannot issue fetch credentials",
             Self::Randomness => "runtime could not create a command identity",
-            Self::IssueToken => "runtime could not issue fetch credentials",
-            Self::BrokerUnavailable => "fetch broker readiness probe failed",
+            Self::BrokerUnavailable(reason) => reason,
         })
     }
 }
@@ -228,7 +210,7 @@ pub(crate) fn default_shell_environment() -> Vec<(String, String)> {
     ]
 }
 
-fn random_command_id() -> Result<String, RuntimeSecurityError> {
+pub(crate) fn random_command_id() -> Result<String, RuntimeSecurityError> {
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| RuntimeSecurityError::Randomness)?;
     Ok(crate::hex_string(&bytes))

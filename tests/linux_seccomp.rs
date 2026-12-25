@@ -1,7 +1,16 @@
 #[cfg(target_os = "linux")]
+#[path = "support/sandbox.rs"]
+mod sandbox;
+
+#[cfg(target_os = "linux")]
 mod linux_seccomp {
-    use agent_runtime::exec::{
-        EXEC_CONFIG_FD, EXEC_CONFIG_FLAG, ExecSpec, RlimitSpec, install_exec_fds,
+    use super::sandbox::{proot_available, skip};
+    use agent_runtime::{
+        config::LandlockPolicy,
+        exec::{
+            EXEC_CONFIG_FD, EXEC_CONFIG_FLAG, ExecSandboxSpec, ExecSpec, HostPaths, RlimitSpec,
+            install_exec_fds,
+        },
     };
     use std::{
         fs,
@@ -29,7 +38,14 @@ mod linux_seccomp {
         let cgroup_procs = fixture.path().join("cgroup.procs");
         fs::write(&cgroup_procs, b"").unwrap();
         let spec = ExecSpec {
-            sandbox: Default::default(),
+            // Like a command in proot, which may use all files here.
+            sandbox: ExecSandboxSpec::Proot {
+                landlock: LandlockPolicy::Auto,
+                files: HostPaths {
+                    writable: vec!["/".into()],
+                    readonly: Vec::new(),
+                },
+            },
             cgroup_procs,
             program: program.to_path_buf(),
             args: args.to_vec(),
@@ -161,27 +177,6 @@ mod linux_seccomp {
     }
 
     #[test]
-    fn ptrace_attach_rejects_invalid_arguments_without_attaching() {
-        for args in [
-            Vec::<&str>::new(),
-            vec!["0"],
-            vec!["-1"],
-            vec!["not-a-pid"],
-            vec!["1", "trailing"],
-        ] {
-            let output = Command::new(probe())
-                .arg("ptrace-attach")
-                .args(&args)
-                .output()
-                .unwrap();
-            assert!(
-                !output.status.success(),
-                "invalid ptrace arguments unexpectedly succeeded: {args:?}"
-            );
-        }
-    }
-
-    #[test]
     fn internet_socket_families_are_denied_but_unix_connects() {
         for family in ["inet", "inet6", "packet", "netlink"] {
             assert_probe_errno(&["socket", family], EPERM);
@@ -233,6 +228,20 @@ mod linux_seccomp {
         assert_eq!(String::from_utf8_lossy(&self_kill.stdout).trim(), "kill=ok");
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_x32_abi_does_not_exist() {
+        assert_probe_errno(&["syscall", "x32_getpid"], libc::ENOSYS);
+    }
+
+    #[test]
+    fn processes_outside_of_the_command_cannot_be_signaled() {
+        if !agent_runtime::sandbox::landlock::probe_abi().is_ok_and(|abi| abi >= 6) {
+            return skip("this kernel cannot limit signals with Landlock");
+        }
+        assert_probe_errno(&["kill", &std::process::id().to_string()], EPERM);
+    }
+
     #[test]
     fn every_namespace_clone_flag_is_denied() {
         for flag in [
@@ -272,8 +281,7 @@ mod linux_seccomp {
 
     #[test]
     fn proot_still_works_when_available() {
-        if Command::new("proot").arg("--version").output().is_err() {
-            eprintln!("proot is unavailable; runtime-image coverage remains required");
+        if !proot_available() {
             return;
         }
         let output = run_target(

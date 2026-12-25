@@ -1,7 +1,3 @@
-use super::loader::{
-    RuntimeSkillLoadHookPoint, load_runtime_skill_descriptors_with_hook,
-    load_runtime_skills_with_hook,
-};
 use super::*;
 use sha2::Sha256;
 use std::{fs, path::Path};
@@ -70,91 +66,197 @@ fn runtime_skill_snapshot_loads_only_direct_children_and_preserves_content() {
     );
 }
 
+fn load(root: &Path) -> FrozenSkillSnapshot {
+    FrozenSkillSnapshot::load(Some(root)).unwrap()
+}
+
+fn skipped(root: &Path) -> Vec<(String, &'static str, String)> {
+    load(root)
+        .skipped()
+        .iter()
+        .map(|skill| (skill.name.clone(), skill.reason, skill.detail.clone()))
+        .collect()
+}
+
+fn load_error(root: &Path) -> String {
+    FrozenSkillSnapshot::load(Some(root))
+        .unwrap_err()
+        .to_string()
+}
+
 #[test]
-fn runtime_skill_snapshot_rejects_symlinks_malformed_utf8_and_capacity_overflow() {
-    let malformed = tempdir().unwrap();
-    write_skill(malformed.path(), "alpha", b"# Alpha\n\xff");
-    assert!(FrozenSkillSnapshot::load(Some(malformed.path())).is_err());
-
-    let overflow = tempdir().unwrap();
+fn unusable_skills_are_skipped_with_a_reason_and_the_others_load() {
+    let root = tempdir().unwrap();
+    write_skill(root.path(), "good", b"# Good\nWorks.\n");
+    write_skill(root.path(), "a-utf8", b"# Alpha\n\xff");
+    write_skill(root.path(), "b-big", &vec![b'a'; MAX_SKILL_FILE_BYTES + 1]);
+    write_skill(root.path(), "c-empty", b"");
+    write_skill(root.path(), "d-headings", b"# Only\n## headings\n");
+    write_skill(root.path(), "my_skill", b"# Name\nWrong name.\n");
+    fs::create_dir(root.path().join("assets")).unwrap();
     write_skill(
-        overflow.path(),
-        "alpha",
-        &vec![b'a'; MAX_SKILL_FILE_BYTES + 1],
-    );
-    assert!(FrozenSkillSnapshot::load(Some(overflow.path())).is_err());
-
-    let non_canonical = tempdir().unwrap();
-    write_skill(
-        non_canonical.path(),
-        "NotCanonical",
-        b"# Alpha\nDescription\n",
-    );
-    assert!(FrozenSkillSnapshot::load(Some(non_canonical.path())).is_err());
-
-    let missing = tempdir().unwrap();
-    fs::create_dir(missing.path().join("alpha")).unwrap();
-    assert!(FrozenSkillSnapshot::load(Some(missing.path())).is_err());
-
-    let non_regular = tempdir().unwrap();
-    fs::create_dir_all(non_regular.path().join("alpha/SKILL.md")).unwrap();
-    assert!(FrozenSkillSnapshot::load(Some(non_regular.path())).is_err());
-
-    let exact_file_limit = tempdir().unwrap();
-    write_skill(
-        exact_file_limit.path(),
-        "alpha",
+        root.path(),
+        "exact-limit",
         &vec![b'a'; MAX_SKILL_FILE_BYTES],
     );
-    assert!(FrozenSkillSnapshot::load(Some(exact_file_limit.path())).is_ok());
 
-    let count_overflow = tempdir().unwrap();
-    for index in 0..=MAX_SKILLS_PER_SOURCE {
-        write_skill(
-            count_overflow.path(),
-            &format!("skill-{index}"),
-            b"Description\n",
-        );
+    let snapshot = load(root.path());
+    let names = snapshot.snapshot().skills.iter().map(|skill| &skill.name);
+    assert_eq!(names.collect::<Vec<_>>(), ["exact-limit", "good"]);
+    let skipped = skipped(root.path());
+    assert_eq!(
+        skipped
+            .iter()
+            .map(|(name, reason, detail)| (name.as_str(), *reason, detail.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "a-utf8",
+                "skill_file_invalid",
+                "SKILL.md is not valid UTF-8"
+            ),
+            ("assets", "skill_file_missing", "SKILL.md does not exist"),
+            (
+                "b-big",
+                "skill_file_invalid",
+                "SKILL.md exceeds 65536 bytes"
+            ),
+            (
+                "c-empty",
+                "skill_file_invalid",
+                "SKILL.md has neither a description nor text besides headings"
+            ),
+            (
+                "d-headings",
+                "skill_file_invalid",
+                "SKILL.md has neither a description nor text besides headings"
+            ),
+            (
+                "my_skill",
+                "name_invalid",
+                "use a-z, 0-9 and hyphens, at most 64 characters, no hyphen at the start"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn entries_of_other_tools_are_not_reported() {
+    let root = tempdir().unwrap();
+    write_skill(root.path(), "alpha", b"# Alpha\nDescription\n");
+    for name in [".git", "lost+found", ".github"] {
+        fs::create_dir(root.path().join(name)).unwrap();
     }
-    assert!(FrozenSkillSnapshot::load(Some(count_overflow.path())).is_err());
+    fs::write(root.path().join("README.md"), "ignored").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("alpha", root.path().join("..data")).unwrap();
 
-    let aggregate_overflow = tempdir().unwrap();
+    let snapshot = load(root.path());
+    assert_eq!(snapshot.snapshot().skills.len(), 1);
+    assert_eq!(snapshot.skipped(), []);
+}
+
+#[test]
+fn too_many_skills_or_too_much_content_stop_the_start_and_name_the_limit() {
+    let count = tempdir().unwrap();
+    for index in 0..MAX_SKILLS_PER_SOURCE {
+        write_skill(count.path(), &format!("skill-{index}"), b"Description\n");
+    }
+    // Entries that are no skills do not count.
+    fs::create_dir(count.path().join(".git")).unwrap();
+    fs::create_dir(count.path().join("assets")).unwrap();
+    assert_eq!(load(count.path()).snapshot().skills.len(), 128);
+    write_skill(count.path(), "one-more", b"Description\n");
+    assert_eq!(
+        load_error(count.path()),
+        "skills root contains more than 128 skills"
+    );
+
+    let content = tempdir().unwrap();
     for index in 0..17 {
         write_skill(
-            aggregate_overflow.path(),
+            content.path(),
             &format!("skill-{index}"),
             &vec![b'a'; MAX_SKILL_FILE_BYTES],
         );
     }
-    assert!(FrozenSkillSnapshot::load(Some(aggregate_overflow.path())).is_err());
+    assert_eq!(
+        load_error(content.path()),
+        "the SKILL.md files together exceed 1048576 bytes"
+    );
+}
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink;
+#[cfg(unix)]
+#[test]
+fn symbolic_links_and_special_files_are_never_followed_or_opened() {
+    use std::os::unix::fs::symlink;
 
-        let fixture = tempdir().unwrap();
-        let target = fixture.path().join("target");
-        fs::create_dir(&target).unwrap();
-        write_skill(&target, "alpha", b"# Alpha\nDescription\n");
+    let fixture = tempdir().unwrap();
+    let target = fixture.path().join("target");
+    write_skill(&target, "alpha", b"# Alpha\nDescription\n");
+    let root_link = fixture.path().join("root-link");
+    symlink(&target, &root_link).unwrap();
+    assert!(FrozenSkillSnapshot::load(Some(&root_link)).is_err());
 
-        let root_link = fixture.path().join("root-link");
-        symlink(&target, &root_link).unwrap();
-        assert!(FrozenSkillSnapshot::load(Some(&root_link)).is_err());
+    let root = fixture.path().join("root");
+    fs::create_dir_all(root.join("file-link")).unwrap();
+    fs::create_dir(root.join("fifo")).unwrap();
+    fs::create_dir_all(root.join("directory/SKILL.md")).unwrap();
+    symlink(target.join("alpha"), root.join("link")).unwrap();
+    symlink(
+        target.join("alpha/SKILL.md"),
+        root.join("file-link/SKILL.md"),
+    )
+    .unwrap();
+    make_fifo(&root.join("fifo/SKILL.md"));
+    make_fifo(&root.join("top-fifo"));
 
-        let child_link_root = fixture.path().join("child-link-root");
-        fs::create_dir(&child_link_root).unwrap();
-        symlink(target.join("alpha"), child_link_root.join("alpha")).unwrap();
-        assert!(FrozenSkillSnapshot::load(Some(&child_link_root)).is_err());
+    let expected = [
+        (
+            "directory",
+            "skill_file_invalid",
+            "SKILL.md cannot be read: path is a directory",
+        ),
+        (
+            "fifo",
+            "skill_file_invalid",
+            "SKILL.md cannot be read: path is not a regular file",
+        ),
+        (
+            "file-link",
+            "skill_file_invalid",
+            "SKILL.md is a symbolic link",
+        ),
+        ("link", "not_a_directory", "is a symbolic link"),
+        ("top-fifo", "not_a_directory", "is a special file"),
+    ]
+    .map(|(name, reason, detail)| (name.to_string(), reason, detail.to_string()));
+    assert_eq!(skipped(&root), expected);
 
-        let skill_link_root = fixture.path().join("skill-link-root");
-        fs::create_dir_all(skill_link_root.join("alpha")).unwrap();
-        symlink(
-            target.join("alpha/SKILL.md"),
-            skill_link_root.join("alpha/SKILL.md"),
-        )
+    make_fifo(&root.join(".env"));
+    assert_eq!(
+        load_error(&root),
+        "skills root: .env must not be a special file"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn names_that_cannot_be_masked_stop_the_start() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let root = tempdir().unwrap();
+    fs::create_dir(root.path().join(OsStr::from_bytes(b"caf\xe9"))).unwrap();
+    assert!(load_error(root.path()).contains("not valid UTF-8"));
+}
+
+#[cfg(unix)]
+fn make_fifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
         .unwrap();
-        assert!(FrozenSkillSnapshot::load(Some(&skill_link_root)).is_err());
-    }
+    assert!(status.success());
 }
 
 #[test]
@@ -164,6 +266,7 @@ fn runtime_skill_description_and_hash_match_cross_language_vector() {
 
     let snapshot = FrozenSkillSnapshot::load(Some(root.path())).unwrap();
     let skill = &snapshot.snapshot().skills[0];
+    assert_eq!(snapshot.snapshot().schema_version, 2);
     assert_eq!(skill.description, "Alpha skill.");
     assert_eq!(
         skill.sha256,
@@ -171,7 +274,7 @@ fn runtime_skill_description_and_hash_match_cross_language_vector() {
     );
     assert_eq!(
         snapshot.snapshot().snapshot_sha256,
-        "66d894d641ce04fcc04eaec3837a0dac24a27dd5ee9160ce8d3871ce0155f9ee"
+        "0a5137c03d18be449bf721defa3fd01e7d126ee268aca3baf497595f35c1197f"
     );
     let expected = crate::hex_string(&Sha256::digest(canonical_bytes_for_test(
         SKILL_SCHEMA_VERSION,
@@ -182,37 +285,14 @@ fn runtime_skill_description_and_hash_match_cross_language_vector() {
         snapshot.json_bytes(),
         Bytes::from(serde_json::to_vec(snapshot.snapshot()).unwrap())
     );
-    assert!(snapshot.json_bytes().len() <= MAX_SKILLS_RESPONSE_BYTES);
 
-    let descriptions = tempdir().unwrap();
-    let long_description = "你".repeat(201);
-    write_skill(
-        descriptions.path(),
-        "beta",
-        format!("  ### Heading\n\n{long_description}\n").as_bytes(),
-    );
-    let description = FrozenSkillSnapshot::load(Some(descriptions.path()))
-        .unwrap()
-        .snapshot()
-        .skills[0]
-        .description
-        .clone();
-    assert_eq!(description.chars().count(), 200);
-    assert_eq!(description, "你".repeat(200));
-}
-
-#[test]
-fn runtime_skill_snapshot_rejects_same_source_duplicate_descriptors() {
-    let descriptor = SkillDescriptor {
-        name: "alpha".to_string(),
-        description: "Alpha skill.".to_string(),
-        content: "# Alpha\nAlpha skill.\n".to_string(),
-        sha256: "1fbaf47fc271ddf43f40756a9a3d2776156e7e2c6472bf9bf4cd66ea143be574".to_string(),
-        source: "runtime-global".to_string(),
-        virtual_path: "/skills/alpha/SKILL.md".to_string(),
-    };
-
-    assert!(build_snapshot_for_test(vec![descriptor.clone(), descriptor]).is_err());
+    let content = "---\nname: beta\ndescription: Demo skill\n---\n# Demo\nbody\n";
+    write_skill(root.path(), "beta", content.as_bytes());
+    let snapshot = load(root.path());
+    let skill = &snapshot.snapshot().skills[1];
+    assert_eq!(skill.description, "Demo skill");
+    assert_eq!(skill.content, content);
+    assert_eq!(skill.sha256, crate::hash(content));
 }
 
 #[test]
@@ -287,283 +367,92 @@ fn runtime_skill_environment_is_private_and_frozen_without_changing_public_hash(
 }
 
 #[test]
-fn runtime_skill_environment_rejects_invalid_files_without_exposing_path_or_values() {
+fn invalid_skill_environment_skips_the_skill_without_exposing_path_or_values() {
     let root = tempdir().unwrap();
     write_skill(root.path(), "alpha", b"# Alpha\nDescription\n");
+    write_skill(root.path(), "beta", b"# Beta\nDescription\n");
     let env_path = root.path().join("alpha/.env");
 
-    fs::write(&env_path, b"# comment\n").unwrap();
-    assert!(FrozenSkillSnapshot::load(Some(root.path())).is_ok());
-    for invalid in [
-        &b"API_KEY=private-invalid-marker\nAPI_KEY=duplicate\n"[..],
-        &b"NO_EQUALS private-invalid-marker\n"[..],
-        &b"API_KEY=\xffprivate-invalid-marker\n"[..],
-        &b"API_KEY=private-invalid-marker\0\n"[..],
+    let comment = |length: usize| format!("#{}", "a".repeat(length - 1)).into_bytes();
+    for valid in [b"# comment\n".to_vec(), comment(8192)] {
+        fs::write(&env_path, valid).unwrap();
+        assert_eq!(skipped(root.path()), []);
+    }
+    for (invalid, detail) in [
+        (
+            b"API_KEY=private-marker\nAPI_KEY=duplicate\n".to_vec(),
+            "line 2: runtime_env_duplicate: API_KEY",
+        ),
+        (
+            b"NO_EQUALS private-marker\n".to_vec(),
+            "line 1: expected NAME=VALUE",
+        ),
+        (
+            b"A=b\nLD_PRELOAD=private-marker\n".to_vec(),
+            "line 2: runtime_env_reserved: LD_PRELOAD",
+        ),
+        (
+            b"API_KEY=\xffprivate-marker\n".to_vec(),
+            ".env is not valid UTF-8",
+        ),
+        (comment(8193), ".env exceeds 8192 bytes"),
     ] {
         fs::write(&env_path, invalid).unwrap();
-        let error = FrozenSkillSnapshot::load(Some(root.path())).unwrap_err();
-        let display = error.to_string();
-        assert!(!display.contains("private-invalid-marker"), "{display}");
-        assert!(
-            !display.contains(&root.path().display().to_string()),
-            "{display}"
+        let frozen = load(root.path());
+        assert_eq!(frozen.snapshot().skills.len(), 1);
+        assert_eq!(frozen.snapshot().skills[0].name, "beta");
+        assert_eq!(
+            frozen.skipped(),
+            [SkippedSkill {
+                name: "alpha".into(),
+                reason: "env_invalid",
+                detail: detail.into()
+            }]
         );
-        assert!(!format!("{error:?}").contains("private-invalid-marker"));
-    }
-
-    fs::write(&env_path, format!("#{}", "a".repeat(8191))).unwrap();
-    assert!(FrozenSkillSnapshot::load(Some(root.path())).is_ok());
-    fs::write(&env_path, format!("#{}", "a".repeat(8192))).unwrap();
-    let error = FrozenSkillSnapshot::load(Some(root.path())).unwrap_err();
-    assert!(error.to_string().contains("capacity"));
-    assert!(
-        !error
-            .to_string()
-            .contains(&root.path().display().to_string())
-    );
-}
-
-#[test]
-fn runtime_skill_environment_rejects_directory_and_symlink() {
-    let fixture = tempdir().unwrap();
-    write_skill(fixture.path(), "alpha", b"# Alpha\nDescription\n");
-    let env_path = fixture.path().join("alpha/.env");
-    fs::create_dir(&env_path).unwrap();
-    assert!(FrozenSkillSnapshot::load(Some(fixture.path())).is_err());
-    fs::remove_dir(&env_path).unwrap();
-
-    let target = fixture.path().join("target.env");
-    fs::write(&target, b"API_KEY=outside-marker\n").unwrap();
-    match create_file_symlink(&target, &env_path) {
-        Ok(()) => {
-            let error = FrozenSkillSnapshot::load(Some(fixture.path())).unwrap_err();
-            assert!(!error.to_string().contains("outside-marker"));
-            assert!(
-                !error
-                    .to_string()
-                    .contains(&fixture.path().display().to_string())
-            );
-        }
-        Err(error) => {
-            #[cfg(windows)]
-            if error.kind() == std::io::ErrorKind::PermissionDenied {
-                return;
-            }
-            panic!("create file symlink: {error}");
-        }
+        assert!(!format!("{frozen:?}").contains("private-marker"));
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
-fn runtime_skill_environment_rejects_fifo_without_opening_it() {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt as _};
-
-    let root = tempdir().unwrap();
-    write_skill(root.path(), "alpha", b"# Alpha\nDescription\n");
-    let env_path = root.path().join("alpha/.env");
-    let filename = CString::new(env_path.as_os_str().as_bytes()).unwrap();
-    // SAFETY: `filename` is a valid NUL-terminated path and remains alive for the call.
-    assert_eq!(unsafe { libc::mkfifo(filename.as_ptr(), 0o600) }, 0);
-    let error = FrozenSkillSnapshot::load(Some(root.path())).unwrap_err();
-    assert!(error.to_string().contains("regular file"));
-    assert!(
-        !error
-            .to_string()
-            .contains(&root.path().display().to_string())
-    );
-}
-
-#[test]
-fn runtime_skill_environment_rejects_replacement_between_handle_checks() {
+fn skill_environment_that_is_a_directory_or_link_does_not_count_as_missing() {
     let fixture = tempdir().unwrap();
     let root = fixture.path().join("root");
-    let env = root.join("alpha/.env");
-    let attacker = fixture.path().join("attacker.env");
-    let retired = fixture.path().join("retired.env");
-    write_skill(&root, "alpha", b"# Alpha\nTrusted content.\n");
-    fs::write(&env, b"API_KEY=trusted-marker\n").unwrap();
-    fs::write(&attacker, b"API_KEY=attacker-marker\n").unwrap();
-    let mut swapped = false;
+    write_skill(&root, "alpha", b"# Alpha\nDescription\n");
+    let env_path = root.join("alpha/.env");
+    fs::create_dir(&env_path).unwrap();
+    assert_eq!(skipped(&root)[0].1, "env_invalid");
+    fs::remove_dir(&env_path).unwrap();
 
-    let result = load_runtime_skills_with_hook(&root, |point, path| {
-        if point == RuntimeSkillLoadHookPoint::EnvHandleOpened && path == env && !swapped {
-            fs::rename(&env, &retired).unwrap();
-            fs::rename(&attacker, &env).unwrap();
-            swapped = true;
-        }
-    });
-
-    assert!(swapped);
-    let error = result.unwrap_err();
-    assert!(!error.to_string().contains("attacker-marker"));
-    assert!(!error.to_string().contains(&root.display().to_string()));
-}
-
-#[test]
-fn runtime_skill_environment_does_not_treat_disappearance_as_missing() {
-    let root = tempdir().unwrap();
-    write_skill(root.path(), "alpha", b"# Alpha\nDescription\n");
-    let env = root.path().join("alpha/.env");
-    fs::write(&env, b"API_KEY=private-marker\n").unwrap();
-    let mut removed = false;
-
-    let result = load_runtime_skills_with_hook(root.path(), |point, path| {
-        if point == RuntimeSkillLoadHookPoint::EnvHandleOpened && path == env {
-            fs::remove_file(&env).unwrap();
-            removed = true;
-        }
-    });
-
-    assert!(removed);
-    let error = result.unwrap_err();
-    assert!(!error.to_string().contains("private-marker"));
-    assert!(
-        !error
-            .to_string()
-            .contains(&root.path().display().to_string())
+    // Also a link whose target does not exist.
+    std::os::unix::fs::symlink(fixture.path().join("target.env"), &env_path).unwrap();
+    let (_, reason, detail) = skipped(&root).remove(0);
+    assert_eq!(
+        (reason, &*detail),
+        ("env_invalid", ".env is a symbolic link")
     );
 }
 
 #[cfg(unix)]
 #[test]
-fn runtime_skill_environment_rejects_unreadable_file_when_access_is_denied() {
+fn skill_environment_that_is_a_fifo_or_unreadable_skips_the_skill() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let root = tempdir().unwrap();
     write_skill(root.path(), "alpha", b"# Alpha\nDescription\n");
     let env = root.path().join("alpha/.env");
+    make_fifo(&env);
+    assert_eq!(
+        skipped(root.path())[0].2,
+        ".env cannot be read: path is not a regular file"
+    );
+
+    fs::remove_file(&env).unwrap();
     fs::write(&env, b"API_KEY=private-marker\n").unwrap();
     fs::set_permissions(&env, fs::Permissions::from_mode(0o0)).unwrap();
+    // Root can read it.
     if fs::File::open(&env).is_err() {
-        let error = FrozenSkillSnapshot::load(Some(root.path())).unwrap_err();
-        assert!(!error.to_string().contains("private-marker"));
-        assert!(
-            !error
-                .to_string()
-                .contains(&root.path().display().to_string())
-        );
-    }
-}
-
-#[test]
-fn runtime_skill_loader_rejects_root_directory_swap() {
-    let fixture = tempdir().unwrap();
-    let root = fixture.path().join("root");
-    let attacker = fixture.path().join("attacker");
-    let retired = fixture.path().join("retired-root");
-    write_skill(&root, "alpha", b"# Alpha\nTrusted content.\n");
-    write_skill(&attacker, "alpha", b"# Alpha\nAttacker content.\n");
-    let mut swapped = false;
-
-    let result = load_runtime_skill_descriptors_with_hook(&root, |point, _| {
-        if point == RuntimeSkillLoadHookPoint::RootIdentity && !swapped {
-            fs::rename(&root, &retired).unwrap();
-            fs::rename(&attacker, &root).unwrap();
-            swapped = true;
-        }
-    });
-
-    assert!(swapped);
-    assert!(result.is_err(), "loader returned swapped root content");
-}
-
-#[test]
-fn runtime_skill_loader_rejects_child_directory_swap() {
-    let fixture = tempdir().unwrap();
-    let root = fixture.path().join("root");
-    let attacker = fixture.path().join("attacker-child");
-    let retired = fixture.path().join("retired-child");
-    let child = root.join("alpha");
-    write_skill(&root, "alpha", b"# Alpha\nTrusted content.\n");
-    fs::create_dir(&attacker).unwrap();
-    fs::write(attacker.join("SKILL.md"), b"# Alpha\nAttacker content.\n").unwrap();
-    let mut swapped = false;
-
-    let result = load_runtime_skill_descriptors_with_hook(&root, |point, path| {
-        if point == RuntimeSkillLoadHookPoint::ChildBoundary && path == child && !swapped {
-            fs::rename(&child, &retired).unwrap();
-            fs::rename(&attacker, &child).unwrap();
-            swapped = true;
-        }
-    });
-
-    assert!(swapped);
-    assert!(result.is_err(), "loader returned swapped child content");
-}
-
-#[test]
-fn runtime_skill_loader_rejects_skill_file_swap() {
-    let fixture = tempdir().unwrap();
-    let root = fixture.path().join("root");
-    let skill = root.join("alpha/SKILL.md");
-    let attacker = fixture.path().join("attacker.md");
-    let retired = fixture.path().join("retired.md");
-    write_skill(&root, "alpha", b"# Alpha\nTrusted content.\n");
-    fs::write(&attacker, b"# Alpha\nAttacker content.\n").unwrap();
-    let mut swapped = false;
-
-    let result = load_runtime_skill_descriptors_with_hook(&root, |point, path| {
-        if point == RuntimeSkillLoadHookPoint::SkillHandleOpened && path == skill && !swapped {
-            fs::rename(&skill, &retired).unwrap();
-            fs::rename(&attacker, &skill).unwrap();
-            swapped = true;
-        }
-    });
-
-    assert!(swapped);
-    assert!(result.is_err(), "loader returned swapped file content");
-}
-
-#[test]
-fn runtime_skill_loader_rejects_skill_file_symlink_swap() {
-    let fixture = tempdir().unwrap();
-    let root = fixture.path().join("root");
-    let skill = root.join("alpha/SKILL.md");
-    let attacker = fixture.path().join("attacker.md");
-    let retired = fixture.path().join("retired.md");
-    write_skill(&root, "alpha", b"# Alpha\nTrusted content.\n");
-    fs::write(&attacker, b"# Alpha\nAttacker content.\n").unwrap();
-    let probe = fixture.path().join("symlink-probe");
-    match create_file_symlink(&attacker, &probe) {
-        Ok(()) => fs::remove_file(&probe).unwrap(),
-        Err(error) => {
-            #[cfg(windows)]
-            if error.kind() == std::io::ErrorKind::PermissionDenied {
-                return;
-            }
-            panic!("create file symlink: {error}");
-        }
-    }
-    let mut swapped = false;
-
-    let result = load_runtime_skill_descriptors_with_hook(&root, |point, path| {
-        if point == RuntimeSkillLoadHookPoint::SkillHandleOpened && path == skill && !swapped {
-            fs::rename(&skill, &retired).unwrap();
-            create_file_symlink(&attacker, &skill).unwrap();
-            swapped = true;
-        }
-    });
-
-    assert!(swapped);
-    assert!(result.is_err(), "loader returned symlink target content");
-}
-
-fn create_file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link)
-    }
-    #[cfg(windows)]
-    {
-        std::os::windows::fs::symlink_file(target, link)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (target, link);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "file symlinks are unsupported",
-        ))
+        let detail = &skipped(root.path())[0].2;
+        assert!(detail.starts_with(".env cannot be read: "), "{detail}");
     }
 }

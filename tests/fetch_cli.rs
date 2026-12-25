@@ -1,7 +1,4 @@
-use agent_runtime::fetch_cli::{
-    BodySource, EXIT_AUTH, EXIT_NETWORK_PROTOCOL, EXIT_OUTPUT_IO, EXIT_STATUS, EXIT_USAGE,
-    FetchCli, FetchExit, MAX_REQUEST_BODY_BYTES,
-};
+use agent_runtime::fetch_cli::{BodySource, FetchCli, FetchExit, MAX_REQUEST_BODY_BYTES};
 use std::path::PathBuf;
 
 #[test]
@@ -86,7 +83,7 @@ fn header_values_preserve_equals_typed_and_upload_separators() {
 }
 
 #[test]
-fn rejects_unsafe_transport_body_and_timeout_arguments() {
+fn rejects_unsafe_transport_and_body_arguments() {
     let cases: &[&[&str]] = &[
         &["fetch", "CONNECT", "https://example.com"],
         &["fetch", "https://example.com", "--proxy", "http://p"],
@@ -97,8 +94,6 @@ fn rejects_unsafe_transport_body_and_timeout_arguments() {
         &["fetch", "https://example.com", "Content-Length:4"],
         &["fetch", "https://example.com", "field=value", "--raw", "@-"],
         &["fetch", "https://example.com", "@-", "@payload.bin"],
-        &["fetch", "https://example.com", "--timeout", "31s"],
-        &["fetch", "https://example.com", "--timeout", "0"],
         &["fetch", "https://example.com", "--unknown"],
     ];
     for argv in cases {
@@ -135,33 +130,16 @@ fn exit_codes_and_budget_are_stable_public_contract() {
     assert_eq!(FetchExit::Policy as i32, 65);
     assert_eq!(FetchExit::Unavailable as i32, 69);
     assert_eq!(FetchExit::Internal as i32, 70);
-    assert_eq!((EXIT_USAGE, EXIT_STATUS, EXIT_AUTH), (2, 22, 69));
-    assert_eq!((EXIT_NETWORK_PROTOCOL, EXIT_OUTPUT_IO), (69, 70));
     assert_eq!(MAX_REQUEST_BODY_BYTES, 8 * 1024 * 1024);
-}
-
-#[cfg(all(target_os = "linux", feature = "c7-test-support"))]
-#[test]
-fn c7_output_policy_and_internal_terminal_errors_map_exact_exit_codes() {
-    use agent_runtime::fetch_protocol::ErrorCode;
-
-    for (code, exit) in [
-        (ErrorCode::Policy, 65),
-        (ErrorCode::Internal, 70),
-        (ErrorCode::Timeout, 28),
-        (ErrorCode::Auth, 69),
-        (ErrorCode::Network, 69),
-        (ErrorCode::Protocol, 69),
-    ] {
-        assert_eq!(
-            agent_runtime::c7_test_support::exit_for_error_code(code),
-            exit
-        );
-    }
 }
 
 #[cfg(target_os = "linux")]
 fn linux_cli_fixture_lock() -> std::fs::File {
+    let workspace = tempfile::tempfile_in("/workspace");
+    assert!(
+        workspace.is_ok(),
+        "these tests need a writable /workspace, create it with: sudo install -d -o \"$USER\" /workspace"
+    );
     let executable = std::fs::File::open(env!("CARGO_BIN_EXE_fetch")).unwrap();
     executable.lock().unwrap();
     executable
@@ -169,21 +147,18 @@ fn linux_cli_fixture_lock() -> std::fs::File {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn workspace_inputs_are_rooted_at_literal_workspace_for_every_cwd() {
+fn relative_inputs_start_at_the_workspace_for_every_cwd() {
     use std::os::unix::fs::symlink;
 
     let _fixture_lock = linux_cli_fixture_lock();
     let workspace = std::path::Path::new("/workspace");
-    assert!(workspace.is_dir(), "test requires literal /workspace");
     let suffix = format!("fetch-c3-{}", std::process::id());
     let name = format!(".{suffix}.txt");
     let input = workspace.join(&name);
     let directory = workspace.join(format!(".{suffix}.dir"));
-    let file_link = workspace.join(format!(".{suffix}.link"));
     let parent_link = workspace.join(format!(".{suffix}.parent"));
     std::fs::write(&input, b"workspace input").unwrap();
     std::fs::create_dir(&directory).unwrap();
-    symlink(&input, &file_link).unwrap();
     symlink(&directory, &parent_link).unwrap();
     let run = |cwd: &std::path::Path, raw: &str| {
         std::process::Command::new(env!("CARGO_BIN_EXE_fetch"))
@@ -209,7 +184,6 @@ fn workspace_inputs_are_rooted_at_literal_workspace_for_every_cwd() {
         "@/skills/secret".to_string(),
         "@../escape".to_string(),
         "@/workspace-prefix/file".to_string(),
-        format!("@{}", file_link.display()),
         format!("@{}/missing", parent_link.display()),
         format!("@{}", directory.display()),
     ]
@@ -217,7 +191,6 @@ fn workspace_inputs_are_rooted_at_literal_workspace_for_every_cwd() {
         let status = run(workspace, &raw);
         (raw, status)
     });
-    std::fs::remove_file(&file_link).unwrap();
     std::fs::remove_file(&parent_link).unwrap();
     std::fs::remove_dir(&directory).unwrap();
     std::fs::remove_file(&input).unwrap();

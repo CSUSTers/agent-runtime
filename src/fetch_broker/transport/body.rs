@@ -1,76 +1,82 @@
-use crate::fetch_policy::{ApprovedTarget, ReviewedHeaders, ReviewedTarget};
+use super::http::UpstreamStream;
+use crate::{
+    audit::AuditBodyDigest,
+    fetch_policy::{ApprovedTarget, ReviewedTarget},
+};
 use bytes::Bytes;
 use futures_util::Stream;
 use http::{HeaderMap, Method, StatusCode};
+use sha2::{Digest as _, Sha256};
 use std::{
     fmt,
     net::IpAddr,
     pin::Pin,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
 };
 use tokio::sync::mpsc;
 
-pub(crate) const UPLOAD_QUEUE_CAPACITY: usize = 4;
+const UPLOAD_QUEUE_CAPACITY: usize = 4;
 pub type ResponseStream = Pin<Box<dyn Stream<Item = Result<Bytes, ConnectError>> + Send>>;
 
-#[derive(Default)]
-pub(crate) struct BodyQueueMetrics {
-    queued_frames: AtomicU64,
-    max_queued_frames: AtomicU64,
+/// The request body on its way to the upstream. It ends with an error if the sender goes away
+/// before `finish`, so that an interrupted upload never looks complete.
+pub struct BodyStream {
+    chunks: mpsc::Receiver<Bytes>,
+    finished: Arc<AtomicBool>,
+    length: Option<u64>,
+    sent: Arc<Mutex<BodyDigest>>,
 }
 
-impl BodyQueueMetrics {
-    pub(crate) fn queued_frames(&self) -> u64 {
-        self.queued_frames.load(Ordering::Relaxed)
+/// The part of a request body that the upstream connection has taken.
+#[derive(Default)]
+pub(crate) struct BodyDigest {
+    hasher: Sha256,
+    bytes: u64,
+}
+
+impl BodyDigest {
+    pub(crate) fn add(&mut self, chunk: &[u8]) {
+        self.bytes += chunk.len() as u64;
+        self.hasher.update(chunk);
     }
 
-    pub(crate) fn max_queued_frames(&self) -> u64 {
-        self.max_queued_frames.load(Ordering::Relaxed)
-    }
-
-    fn queued(&self) {
-        let queued = self.queued_frames.fetch_add(1, Ordering::Relaxed) + 1;
-        self.max_queued_frames.fetch_max(queued, Ordering::Relaxed);
-    }
-
-    fn dequeued(&self) {
-        let _ = self
-            .queued_frames
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
-                Some(queued.saturating_sub(1))
-            });
+    pub(crate) fn snapshot(&self) -> AuditBodyDigest {
+        AuditBodyDigest {
+            request_body_bytes: self.bytes,
+            request_body_sha256: crate::hex_string(&self.hasher.clone().finalize()),
+        }
     }
 }
 
 pub(crate) struct BodySender {
-    sender: mpsc::Sender<Bytes>,
-    metrics: Arc<BodyQueueMetrics>,
-}
-
-impl BodySender {
-    pub(crate) async fn send(&self, chunk: Bytes) -> Result<(), ()> {
-        let permit = self.sender.reserve().await.map_err(|_| ())?;
-        self.metrics.queued();
-        permit.send(chunk);
-        Ok(())
-    }
-}
-
-pub struct BodyStream {
-    receiver: mpsc::Receiver<Bytes>,
-    metrics: Arc<BodyQueueMetrics>,
+    chunks: mpsc::Sender<Bytes>,
+    finished: Arc<AtomicBool>,
 }
 
 impl BodyStream {
     pub fn empty() -> Self {
-        let metrics = Arc::new(BodyQueueMetrics::default());
-        let (sender, receiver) = mpsc::channel(1);
-        drop(sender);
-        Self { receiver, metrics }
+        let (sender, body) = body_channel(Some(0), Arc::default());
+        sender.finish();
+        body
+    }
+
+    /// `None` if the length is only known at the end of the body.
+    pub fn length(&self) -> Option<u64> {
+        self.length
+    }
+}
+
+impl BodySender {
+    pub(crate) async fn send(&self, chunk: Bytes) -> Result<(), mpsc::error::SendError<Bytes>> {
+        self.chunks.send(chunk).await
+    }
+
+    pub(crate) fn finish(self) {
+        self.finished.store(true, Ordering::Release);
     }
 }
 
@@ -78,36 +84,37 @@ impl Stream for BodyStream {
     type Item = Result<Bytes, ConnectError>;
 
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.receiver.poll_recv(context) {
-            Poll::Ready(Some(chunk)) => {
-                self.metrics.dequeued();
-                Poll::Ready(Some(Ok(chunk)))
+        self.chunks.poll_recv(context).map(|chunk| match chunk {
+            Some(chunk) => {
+                self.sent
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .add(&chunk);
+                Some(Ok(chunk))
             }
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
+            None if self.finished.load(Ordering::Acquire) => None,
+            None => Some(Err(ConnectError::Failed)),
+        })
     }
 }
 
-impl Drop for BodyStream {
-    fn drop(&mut self) {
-        let pending = self.receiver.len() as u64;
-        let _ = self.metrics.queued_frames.fetch_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |queued| Some(queued.saturating_sub(pending)),
-        );
-    }
-}
-
-pub(crate) fn body_channel(metrics: Arc<BodyQueueMetrics>) -> (BodySender, BodyStream) {
+pub(crate) fn body_channel(
+    length: Option<u64>,
+    sent: Arc<Mutex<BodyDigest>>,
+) -> (BodySender, BodyStream) {
     let (sender, receiver) = mpsc::channel(UPLOAD_QUEUE_CAPACITY);
+    let finished = Arc::new(AtomicBool::new(false));
     (
         BodySender {
-            sender,
-            metrics: Arc::clone(&metrics),
+            chunks: sender,
+            finished: Arc::clone(&finished),
         },
-        BodyStream { receiver, metrics },
+        BodyStream {
+            chunks: receiver,
+            finished,
+            length,
+            sent,
+        },
     )
 }
 
@@ -115,7 +122,7 @@ pub(crate) fn body_channel(metrics: Arc<BodyQueueMetrics>) -> (BodySender, BodyS
 pub struct ReviewedRequest {
     pub method: Method,
     pub target: ReviewedTarget,
-    pub headers: ReviewedHeaders,
+    pub headers: HeaderMap,
 }
 
 pub struct UpstreamResponse {
@@ -171,7 +178,7 @@ impl std::error::Error for ResolveError {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectError {
     Timeout,
-    PeerMismatch,
+    Tls,
     Failed,
 }
 
@@ -179,7 +186,7 @@ impl fmt::Display for ConnectError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Timeout => "upstream connection timed out",
-            Self::PeerMismatch => "upstream peer did not match the reviewed address",
+            Self::Tls => "upstream TLS handshake failed",
             Self::Failed => "upstream connection failed",
         })
     }
@@ -195,6 +202,14 @@ pub trait Resolver: Send + Sync {
 }
 
 pub trait PinnedConnector: Send + Sync {
+    /// Opens a connection for a tunnel. Every byte in it comes from the client or the server.
+    fn connect(
+        &self,
+        _target: ApprovedTarget,
+    ) -> impl std::future::Future<Output = Result<UpstreamStream, ConnectError>> + Send {
+        async { Err(ConnectError::Failed) }
+    }
+
     fn execute(
         &self,
         request: ReviewedRequest,

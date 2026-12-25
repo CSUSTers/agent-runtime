@@ -2,7 +2,7 @@ use super::types::{CommandIdentity, VerifiedClaims, duration_seconds, unix_secon
 use std::{
     collections::HashMap,
     fmt,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
@@ -16,11 +16,12 @@ pub enum QuotaErrorKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuotaError {
     kind: QuotaErrorKind,
+    limit: u16,
 }
 
 impl QuotaError {
-    fn new(kind: QuotaErrorKind) -> Self {
-        Self { kind }
+    fn new(kind: QuotaErrorKind, limit: u16) -> Self {
+        Self { kind, limit }
     }
 
     pub fn kind(&self) -> QuotaErrorKind {
@@ -30,24 +31,29 @@ impl QuotaError {
 
 impl fmt::Display for QuotaError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self.kind {
-            QuotaErrorKind::Expired => "fetch quota has expired",
-            QuotaErrorKind::ConcurrencyLimitReached => "fetch concurrency quota exceeded",
-            QuotaErrorKind::RequestLimitReached => "fetch request quota exceeded",
-        })
+        let limit = self.limit;
+        match self.kind {
+            QuotaErrorKind::Expired => formatter.write_str("the token of the command has expired"),
+            QuotaErrorKind::ConcurrencyLimitReached => write!(
+                formatter,
+                "the command already has {limit} fetch requests at the same time"
+            ),
+            QuotaErrorKind::RequestLimitReached => write!(
+                formatter,
+                "the command has used all of its {limit} fetch requests"
+            ),
+        }
     }
 }
 
 impl std::error::Error for QuotaError {}
 
+type Entries = HashMap<CommandIdentity, QuotaEntry>;
+
 #[derive(Clone)]
 pub struct QuotaRegistry {
     cleanup_window: Duration,
-    state: Arc<Mutex<QuotaState>>,
-}
-
-struct QuotaState {
-    entries: HashMap<CommandIdentity, QuotaEntry>,
+    entries: Arc<Mutex<Entries>>,
 }
 
 struct QuotaEntry {
@@ -60,9 +66,7 @@ impl QuotaRegistry {
     pub fn new(cleanup_window: Duration) -> Self {
         Self {
             cleanup_window,
-            state: Arc::new(Mutex::new(QuotaState {
-                entries: HashMap::new(),
-            })),
+            entries: Arc::default(),
         }
     }
 
@@ -75,15 +79,14 @@ impl QuotaRegistry {
         claims: &VerifiedClaims,
         now: SystemTime,
     ) -> Result<QuotaLease, QuotaError> {
-        let now = unix_seconds(now).map_err(|_| QuotaError::new(QuotaErrorKind::Expired))?;
+        let now = unix_seconds(now).map_err(|_| QuotaError::new(QuotaErrorKind::Expired, 0))?;
         if claims.claims.expires_at_unix <= now {
-            return Err(QuotaError::new(QuotaErrorKind::Expired));
+            return Err(QuotaError::new(QuotaErrorKind::Expired, 0));
         }
 
-        let mut state = self.state.lock().expect("quota registry mutex poisoned");
-        cleanup_entries(&mut state.entries, now, self.cleanup_window);
-        let entry = state
-            .entries
+        let mut entries = self.entries.lock().expect("quota registry mutex poisoned");
+        cleanup_entries(&mut entries, now, self.cleanup_window);
+        let entry = entries
             .entry(claims.identity.clone())
             .or_insert(QuotaEntry {
                 expires_at_unix: claims.claims.expires_at_unix,
@@ -92,38 +95,28 @@ impl QuotaRegistry {
             });
         entry.expires_at_unix = entry.expires_at_unix.max(claims.claims.expires_at_unix);
 
-        if entry.concurrency >= claims.effective_limits.max_concurrency {
-            return Err(QuotaError::new(QuotaErrorKind::ConcurrencyLimitReached));
+        let limits = &claims.effective_limits;
+        if entry.requests >= limits.max_requests {
+            return Err(QuotaError::new(
+                QuotaErrorKind::RequestLimitReached,
+                limits.max_requests,
+            ));
         }
-        if entry.requests >= claims.effective_limits.max_requests {
-            return Err(QuotaError::new(QuotaErrorKind::RequestLimitReached));
+        if entry.concurrency >= limits.max_concurrency {
+            return Err(QuotaError::new(
+                QuotaErrorKind::ConcurrencyLimitReached,
+                limits.max_concurrency,
+            ));
         }
         entry.concurrency = entry.concurrency.saturating_add(1);
         entry.requests = entry.requests.saturating_add(1);
 
         Ok(QuotaLease {
-            state: Arc::downgrade(&self.state),
+            entries: Arc::clone(&self.entries),
             identity: claims.identity.clone(),
             requests_used: entry.requests,
             concurrent_requests: entry.concurrency,
         })
-    }
-
-    pub fn cleanup_at(&self, now: SystemTime) -> usize {
-        let Ok(now) = unix_seconds(now) else {
-            return 0;
-        };
-        let mut state = self.state.lock().expect("quota registry mutex poisoned");
-        cleanup_entries(&mut state.entries, now, self.cleanup_window)
-    }
-
-    pub fn entry_count_at(&self, now: SystemTime) -> usize {
-        self.cleanup_at(now);
-        self.state
-            .lock()
-            .expect("quota registry mutex poisoned")
-            .entries
-            .len()
     }
 }
 
@@ -134,7 +127,7 @@ impl fmt::Debug for QuotaRegistry {
 }
 
 pub struct QuotaLease {
-    state: Weak<Mutex<QuotaState>>,
+    entries: Arc<Mutex<Entries>>,
     identity: CommandIdentity,
     requests_used: u16,
     concurrent_requests: u16,
@@ -152,11 +145,8 @@ impl QuotaLease {
 
 impl Drop for QuotaLease {
     fn drop(&mut self) {
-        let Some(state) = self.state.upgrade() else {
-            return;
-        };
-        let mut state = state.lock().expect("quota registry mutex poisoned");
-        if let Some(entry) = state.entries.get_mut(&self.identity) {
+        let mut entries = self.entries.lock().expect("quota registry mutex poisoned");
+        if let Some(entry) = entries.get_mut(&self.identity) {
             entry.concurrency = entry.concurrency.saturating_sub(1);
         }
     }
@@ -168,15 +158,33 @@ impl fmt::Debug for QuotaLease {
     }
 }
 
-fn cleanup_entries(
-    entries: &mut HashMap<CommandIdentity, QuotaEntry>,
-    now_unix: i64,
-    cleanup_window: Duration,
-) -> usize {
+fn cleanup_entries(entries: &mut Entries, now_unix: i64, cleanup_window: Duration) {
     let cleanup_seconds = duration_seconds(cleanup_window);
-    let initial_count = entries.len();
     entries.retain(|_, entry| {
         entry.concurrency > 0 || now_unix <= entry.expires_at_unix.saturating_add(cleanup_seconds)
     });
-    initial_count - entries.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_entry_is_kept_for_the_cleanup_window() {
+        let entry = |concurrency| QuotaEntry {
+            expires_at_unix: 1_060,
+            concurrency,
+            requests: 1,
+        };
+        let mut entries = HashMap::from([
+            (CommandIdentity::new("ns", "run", "idle"), entry(0)),
+            (CommandIdentity::new("ns", "run", "active"), entry(1)),
+        ]);
+
+        cleanup_entries(&mut entries, 1_070, Duration::from_secs(10));
+        assert_eq!(entries.len(), 2);
+        cleanup_entries(&mut entries, 1_071, Duration::from_secs(10));
+        assert_eq!(entries.len(), 1);
+        assert!(entries.contains_key(&CommandIdentity::new("ns", "run", "active")));
+    }
 }

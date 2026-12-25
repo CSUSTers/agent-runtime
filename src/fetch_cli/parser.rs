@@ -1,4 +1,5 @@
 use super::{BodySource, FetchCli, FetchError, expression::parse_expressions, usage};
+use crate::duration::parse_duration;
 use http::Method;
 use std::{path::PathBuf, time::Duration};
 
@@ -47,13 +48,15 @@ where
                 set_once(&mut raw, value[6..].to_string(), "--raw")?
             }
             value if value.starts_with('-') => {
-                return Err(usage(format!("unsupported option: {value}")));
+                return Err(usage(format!(
+                    "unsupported option: {value}, see fetch --help"
+                )));
             }
             value => positionals.push(value.to_string()),
         }
     }
     if positionals.is_empty() {
-        return Err(usage("missing URL"));
+        return Err(usage("missing URL, see fetch --help"));
     }
 
     let (explicit_method, url_index) =
@@ -111,25 +114,16 @@ fn valid_method_token(value: &str) -> bool {
 
 fn looks_like_expression(value: &str) -> bool {
     value.starts_with('@')
-        || value.contains(":=")
         || (!value.contains("://") && (value.contains('=') || value.contains('@')))
 }
 
 fn parse_timeout(raw: &str) -> Result<Duration, FetchError> {
-    let duration = if let Some(value) = raw.strip_suffix("ms") {
-        Duration::from_millis(value.parse().map_err(|_| usage("invalid timeout"))?)
-    } else {
-        Duration::from_secs(
-            raw.strip_suffix('s')
-                .unwrap_or(raw)
-                .parse()
-                .map_err(|_| usage("invalid timeout"))?,
-        )
-    };
-    if duration.is_zero() || duration > Duration::from_secs(30) {
-        Err(usage("timeout must be greater than zero and at most 30s"))
-    } else {
-        Ok(duration)
+    match parse_duration(raw) {
+        Some(timeout) if timeout >= Duration::from_millis(1) => Ok(timeout),
+        Some(_) => Err(usage("timeout must be at least 1ms")),
+        None => Err(usage(
+            "invalid timeout, write for example 500ms, 30s, 1m30s or 1h",
+        )),
     }
 }
 

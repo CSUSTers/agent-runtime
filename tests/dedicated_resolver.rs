@@ -7,7 +7,7 @@ use hickory_resolver::proto::{
     },
 };
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -18,14 +18,18 @@ use tokio::{
     time::timeout,
 };
 
-const DNS_TIMEOUT: Duration = Duration::from_secs(2);
-const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// The broker ends a lookup after this time, whatever the resolver does.
+const DNS_TIMEOUT: Duration = Duration::from_secs(3);
+/// For tests that do not depend on it.
+const LONG: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy)]
 enum Reply {
     Answers,
     Truncated,
     NxDomain,
+    /// Drops the queries for IPv6 addresses.
+    OnlyIpv4,
     Silent,
 }
 
@@ -122,8 +126,10 @@ fn dns_response(
     let mut response = Message::from_vec(request).unwrap();
     let query = response.queries[0].clone();
     queries.lock().unwrap().push((tcp, query.query_type()));
-    if matches!(reply, Reply::Silent) {
-        return None;
+    match reply {
+        Reply::Silent => return None,
+        Reply::OnlyIpv4 if query.query_type() == RecordType::AAAA => return None,
+        _ => {}
     }
     response.metadata.message_type = MessageType::Response;
     response.metadata.authoritative = true;
@@ -137,12 +143,10 @@ fn dns_response(
             RecordType::A => vec![
                 RData::A(A(Ipv4Addr::new(192, 0, 2, 9))),
                 RData::A(A(Ipv4Addr::new(192, 0, 2, 1))),
-                RData::A(A(Ipv4Addr::new(192, 0, 2, 9))),
             ],
             RecordType::AAAA => vec![
                 RData::AAAA(AAAA("2001:db8::9".parse().unwrap())),
                 RData::AAAA(AAAA("2001:db8::1".parse().unwrap())),
-                RData::AAAA(AAAA("2001:db8::9".parse().unwrap())),
             ],
             other => panic!("unexpected DNS query: {other:?}"),
         };
@@ -154,16 +158,16 @@ fn dns_response(
 }
 
 fn expected_addresses() -> Vec<IpAddr> {
-    ["192.0.2.1", "192.0.2.9", "2001:db8::1", "2001:db8::9"]
+    ["192.0.2.9", "192.0.2.1", "2001:db8::9", "2001:db8::1"]
         .map(|address| address.parse().unwrap())
         .to_vec()
 }
 
 #[tokio::test]
-async fn custom_port_resolves_both_families_sorted_and_deduplicated() {
+async fn custom_port_resolves_both_families_in_the_order_of_the_server() {
     let fixture = DnsFixture::start(Reply::Answers).await;
-    let resolver = fixture.resolver(DNS_TIMEOUT);
-    let answers = timeout(TEST_TIMEOUT, resolver.resolve_all("addresses.test."))
+    let resolver = fixture.resolver(LONG);
+    let answers = timeout(LONG, resolver.resolve_all("addresses.test."))
         .await
         .unwrap()
         .unwrap();
@@ -176,8 +180,8 @@ async fn custom_port_resolves_both_families_sorted_and_deduplicated() {
 #[tokio::test]
 async fn truncated_udp_retries_over_tcp_on_the_custom_port() {
     let fixture = DnsFixture::start(Reply::Truncated).await;
-    let resolver = fixture.resolver(DNS_TIMEOUT);
-    let answers = timeout(TEST_TIMEOUT, resolver.resolve_all("truncated.test."))
+    let resolver = fixture.resolver(LONG);
+    let answers = timeout(LONG, resolver.resolve_all("truncated.test."))
         .await
         .unwrap()
         .unwrap();
@@ -188,31 +192,26 @@ async fn truncated_udp_retries_over_tcp_on_the_custom_port() {
 }
 
 #[tokio::test]
-async fn literal_addresses_bypass_dns() {
+async fn names_with_underscores_and_hyphens_at_the_edge_resolve() {
     let fixture = DnsFixture::start(Reply::Answers).await;
-    let resolver = fixture.resolver(DNS_TIMEOUT);
-    for address in [
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(Ipv6Addr::LOCALHOST),
-    ] {
-        assert_eq!(
-            timeout(TEST_TIMEOUT, resolver.resolve_all(&address.to_string()))
-                .await
-                .unwrap()
-                .unwrap(),
-            vec![address],
-        );
+    let resolver = fixture.resolver(LONG);
+    for name in ["my_bucket.addresses.test", "_-a-.addresses.test."] {
+        let answers = timeout(LONG, resolver.resolve_all(name)).await.unwrap();
+        assert_eq!(answers.as_ref(), Ok(&expected_addresses()), "{name}");
     }
-    assert!(fixture.queries.lock().unwrap().is_empty());
+    for name in ["bad..test", &format!("{}.test", "a".repeat(64))] {
+        let answers = timeout(LONG, resolver.resolve_all(name)).await.unwrap();
+        assert_eq!(answers, Err(ResolveError::Failed), "{name}");
+    }
     fixture.stop().await;
 }
 
 #[tokio::test]
 async fn dns_failure_is_reported_without_fallback() {
     let fixture = DnsFixture::start(Reply::NxDomain).await;
-    let resolver = fixture.resolver(DNS_TIMEOUT);
+    let resolver = fixture.resolver(LONG);
     assert!(matches!(
-        timeout(TEST_TIMEOUT, resolver.resolve_all("missing.test."))
+        timeout(LONG, resolver.resolve_all("missing.test."))
             .await
             .unwrap(),
         Err(ResolveError::Failed),
@@ -224,13 +223,48 @@ async fn dns_failure_is_reported_without_fallback() {
 #[tokio::test]
 async fn unresponsive_dns_fails_within_the_deadline() {
     let fixture = DnsFixture::start(Reply::Silent).await;
-    let resolver = fixture.resolver(Duration::from_millis(100));
+    let resolver = fixture.resolver(Duration::from_secs(1));
     assert!(matches!(
-        timeout(TEST_TIMEOUT, resolver.resolve_all("silent.test."))
+        timeout(LONG, resolver.resolve_all("silent.test."))
             .await
             .unwrap(),
-        Err(ResolveError::Timeout | ResolveError::Failed),
+        Err(ResolveError::Timeout),
     ));
     fixture.assert_queries(false);
     fixture.stop().await;
+}
+
+#[tokio::test]
+async fn ipv4_addresses_arrive_in_time_although_ipv6_queries_are_dropped() {
+    let fixture = DnsFixture::start(Reply::OnlyIpv4).await;
+    let resolver = fixture.resolver(DNS_TIMEOUT);
+    let answers = timeout(DNS_TIMEOUT, resolver.resolve_all("addresses.test."))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answers, expected_addresses()[..2]);
+    fixture.assert_queries(false);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn servers_that_are_down_leave_enough_time_for_another_one() {
+    let fixtures = [
+        DnsFixture::start(Reply::Silent).await,
+        DnsFixture::start(Reply::Silent).await,
+        DnsFixture::start(Reply::Answers).await,
+    ];
+    let servers = fixtures.each_ref().map(|fixture| fixture.address);
+    // A new resolver asks any two of the servers first, often the ones that are down.
+    for _ in 0..6 {
+        let resolver = DedicatedResolver::new(&servers, DNS_TIMEOUT).unwrap();
+        let answers = timeout(DNS_TIMEOUT, resolver.resolve_all("addresses.test."))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answers, expected_addresses());
+    }
+    for fixture in fixtures {
+        fixture.stop().await;
+    }
 }

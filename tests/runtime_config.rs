@@ -3,6 +3,7 @@ use agent_runtime::{
     fetch_broker::BrokerConfig,
     fetch_protocol::FETCH_PROTOCOL_VERSION,
 };
+use serde_json::json;
 use std::{collections::HashMap, net::SocketAddr, path::PathBuf, time::Duration};
 
 fn absolute(name: &str) -> String {
@@ -40,20 +41,81 @@ fn runtime_config_has_exact_approved_defaults() {
     assert_eq!(config.workspace_root, PathBuf::from("workspaces"));
     assert_eq!(config.skills_root, Some(PathBuf::from("skills")));
     assert_eq!(config.workspace_max_bytes, 512 * 1024 * 1024);
-    assert_eq!(config.cgroup.limits.pids_max, 64);
-    assert_eq!(config.cgroup.limits.memory_max_bytes, 256 * 1024 * 1024);
-    assert_eq!(config.cgroup.limits.memory_swap_max_bytes, 0);
-    assert_eq!(config.cgroup.limits.cpu_quota_us, 100_000);
-    assert_eq!(config.cgroup.limits.cpu_period_us, 100_000);
-    assert_eq!(config.cgroup.limits.cpu_budget, Duration::from_secs(120));
-    assert_eq!(config.rlimits.nproc, 480);
-    assert_eq!(config.rlimits.nofile, 256);
-    assert_eq!(config.rlimits.fsize_bytes, 64 * 1024 * 1024);
-    assert_eq!(config.rlimits.core_bytes, 0);
-    assert_eq!(config.bash_sandbox, ConfiguredSandboxMode::Auto);
+    assert_eq!(config.command_limits.pids_max, 64);
+    assert_eq!(config.command_limits.memory_max_bytes, 256 * 1024 * 1024);
+    assert_eq!(config.command_limits.memory_swap_max_bytes, 0);
+    assert_eq!(config.command_limits.cpu_quota_us, 100_000);
+    assert_eq!(config.command_limits.cpu_period_us, 100_000);
+    assert_eq!(config.command_limits.cpu_budget, Duration::from_secs(120));
+    // Calculated from the parent cgroup, see tests/cgroup_parent.rs.
+    assert_eq!(config.command_nproc, None);
+    assert_eq!(config.max_concurrent_commands, None);
+    assert_eq!(config.max_commands_per_namespace, None);
+    assert_eq!(config.command_nofile, 256);
+    assert_eq!(config.command_fsize_bytes, 64 * 1024 * 1024);
+    assert_eq!(config.bash_sandbox, ConfiguredSandboxMode::Namespace);
     assert_eq!(config.bash_landlock, LandlockPolicy::Auto);
     assert_eq!(config.command_timeout, Duration::from_secs(120));
+    assert_eq!(config.command_queue_timeout, Duration::from_secs(30));
+    assert_eq!(config.bash_recovery_attempts, 6);
+    assert!((1..=1024).contains(&config.max_connections));
+    assert_eq!(config.header_timeout, Duration::from_secs(120));
+    assert!(!config.allow_root);
     assert!(matches!(config.fetch, RuntimeFetchConfig::Disabled));
+}
+
+#[test]
+fn capabilities_have_the_limits_and_leave_out_what_is_off() {
+    let mut values = runtime_env();
+    let mut capabilities = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "max_output_chars": 12_000,
+        "commands": {
+            "timeout_ms": 120_000,
+            "queue_ms": 30_000,
+            "memory_bytes": 268_435_456,
+            "processes": 64,
+        },
+        "exec": {
+            "timeout_ms": 3_600_000,
+            "idle_timeout_ms": 600_000,
+            "output_bytes": 1_048_576,
+            "retention_ms": 300_000,
+        },
+        "files": {
+            "max_json_body_bytes": 2_097_152,
+            "max_read_bytes": 268_435_456,
+            "max_write_bytes": 268_435_456,
+        },
+    });
+    let parse = |values: &_| parse_runtime(values).unwrap().capabilities();
+    assert_eq!(parse(&values), capabilities);
+
+    values.extend([
+        ("AGENT_RUNTIME_NAMESPACE_MAX_BYTES", "1000".to_string()),
+        ("AGENT_RUNTIME_MAX_COMMANDS_PER_NAMESPACE", "2".to_string()),
+        ("AGENT_RUNTIME_EXEC_IDLE_SECS", "0".to_string()),
+        ("AGENT_RUNTIME_FETCH_ENABLED", "true".to_string()),
+        ("AGENT_RUNTIME_FETCH_DEFAULT_POLICY", "github".to_string()),
+        ("AGENT_FETCH_SOCKET", absolute("fetch.sock")),
+        ("AGENT_FETCH_HMAC_KEY_FILE", absolute("hmac.key")),
+        ("AGENT_FETCH_POLICY_VERSION", "1".to_string()),
+    ]);
+    capabilities["files"]["namespace_max_bytes"] = json!(1000);
+    capabilities["commands"]["max_per_namespace"] = json!(2);
+    capabilities["fetch"] = json!({"default_policy": "github"});
+    let exec = capabilities["exec"].as_object_mut().unwrap();
+    exec.remove("idle_timeout_ms").unwrap();
+    assert_eq!(parse(&values), capabilities);
+
+    values.extend([
+        ("AGENT_RUNTIME_FETCH_ENABLED", "false".to_string()),
+        ("AGENT_RUNTIME_BASH_ENABLED", "false".to_string()),
+    ]);
+    for part in ["fetch", "exec", "commands"] {
+        capabilities.as_object_mut().unwrap().remove(part).unwrap();
+    }
+    assert_eq!(parse(&values), capabilities);
 }
 
 #[test]
@@ -93,7 +155,6 @@ fn invalid_sandbox_file_fails_even_with_environment_overrides() {
     }
     for invalid in [
         "{",
-        r#"["proot","off"]"#,
         r#"{"unknown":1}"#,
         r#"{"bash_sandbox":""}"#,
         r#"{"bash_landlock":"bad"}"#,
@@ -101,13 +162,6 @@ fn invalid_sandbox_file_fails_even_with_environment_overrides() {
         std::fs::write(&path, invalid).unwrap();
         assert!(parse_runtime(&values).is_err(), "{invalid}");
     }
-    let mut bytes = b"{}".to_vec();
-    bytes.resize(64 * 1024, b' ');
-    std::fs::write(&path, &bytes).unwrap();
-    parse_runtime(&values).unwrap();
-    bytes.push(b' ');
-    std::fs::write(&path, bytes).unwrap();
-    assert!(parse_runtime(&values).is_err());
 }
 
 #[test]
@@ -221,12 +275,11 @@ fn runtime_config_rejects_zero_overflow_and_malformed_numbers() {
     assert_eq!(
         parse_runtime(&swap)
             .unwrap()
-            .cgroup
-            .limits
+            .command_limits
             .memory_swap_max_bytes,
         0
     );
-    for invalid in ["", "-1", "1", "1s", "18446744073709551616"] {
+    for invalid in ["", "-1", "1s", "18446744073709551616"] {
         let mut values = runtime_env();
         values.insert(
             "AGENT_RUNTIME_COMMAND_MEMORY_SWAP_MAX_BYTES",
@@ -238,14 +291,6 @@ fn runtime_config_rejects_zero_overflow_and_malformed_numbers() {
                 .contains("AGENT_RUNTIME_COMMAND_MEMORY_SWAP_MAX_BYTES")
         );
     }
-
-    let mut cpu = runtime_env();
-    cpu.insert("AGENT_RUNTIME_COMMAND_CPU_PERIOD_US", "99999".to_string());
-    assert!(
-        parse_runtime(&cpu)
-            .unwrap_err()
-            .contains("AGENT_RUNTIME_COMMAND_CPU_QUOTA_US")
-    );
 }
 
 #[test]
@@ -253,7 +298,6 @@ fn runtime_config_rejects_invalid_addresses_paths_and_boolean() {
     for (name, invalid) in [
         ("AGENT_RUNTIME_ADDR", "not-an-address"),
         ("AGENT_RUNTIME_WORKSPACE_ROOT", ""),
-        ("AGENT_RUNTIME_TRACE_JSONL", ""),
         ("AGENT_RUNTIME_CGROUP_ROOT", "relative/cgroup"),
         ("AGENT_RUNTIME_CGROUP_AGGREGATE_ROOT", "relative/aggregate"),
     ] {
@@ -357,4 +401,37 @@ fn config_debug_output_redacts_runtime_authentication_secret() {
     let debug = format!("{config:?}");
     assert!(!debug.contains("runtime-secret"));
     assert!(debug.contains("[REDACTED]"));
+}
+
+#[cfg(unix)]
+#[test]
+fn roots_are_replaced_by_their_real_paths() {
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    std::fs::create_dir_all(base.join("release-1/skills")).unwrap();
+    std::os::unix::fs::symlink("release-1", base.join("current")).unwrap();
+    let mut values = runtime_env();
+    let path = |path: &str| base.join(path).display().to_string();
+    values.insert("AGENT_RUNTIME_WORKSPACE_ROOT", path("current/workspaces"));
+    values.insert(
+        "AGENT_RUNTIME_SKILLS_ROOT",
+        path("current/../current/skills"),
+    );
+
+    let mut config = parse_runtime(&values).unwrap();
+    config.resolve_roots().unwrap();
+    assert_eq!(config.workspace_root, base.join("release-1/workspaces"));
+    assert!(config.workspace_root.is_dir());
+    assert_eq!(config.skills_root, Some(base.join("release-1/skills")));
+
+    values.insert("AGENT_RUNTIME_SKILLS_ROOT", "missing".to_string());
+    let mut config = parse_runtime(&values).unwrap();
+    config.resolve_roots().unwrap();
+    let missing = std::env::current_dir().unwrap().join("missing");
+    assert_eq!(config.skills_root, Some(missing));
+
+    std::fs::write(base.join("file"), b"").unwrap();
+    values.insert("AGENT_RUNTIME_WORKSPACE_ROOT", path("file"));
+    let error = parse_runtime(&values).unwrap().resolve_roots().unwrap_err();
+    assert!(error.to_string().contains(&path("file")), "{error}");
 }

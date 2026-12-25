@@ -1,13 +1,13 @@
 use super::{
-    crypto::{SigningKey, constant_time_eq},
-    types::{AuthError, AuthErrorKind},
+    crypto::SigningKey,
+    types::{AuthError, EffectiveLimits},
 };
 use crate::fetch_protocol::{FetchProbe, FetchReady};
-use std::fmt;
 
 const PROBE_DOMAIN: &[u8] = b"agent-fetch-probe-v1\0";
 const READY_DOMAIN: &[u8] = b"agent-fetch-ready-v1\0";
 
+#[derive(Debug)]
 pub struct ProbeAuthenticator {
     signing_key: SigningKey,
 }
@@ -29,72 +29,65 @@ impl ProbeAuthenticator {
             protocol_version,
             policy_version: policy_version.to_string(),
             nonce,
-            mac: self.sign(PROBE_DOMAIN, protocol_version, policy_version, &nonce),
+            mac: self.signing_key.sign(&message(
+                PROBE_DOMAIN,
+                protocol_version,
+                policy_version,
+                &nonce,
+            )),
         }
     }
 
     pub fn verify_probe(&self, probe: &FetchProbe) -> Result<(), AuthError> {
-        let expected = self.sign(
+        let message = message(
             PROBE_DOMAIN,
             probe.protocol_version,
             &probe.policy_version,
             &probe.nonce,
         );
-        if constant_time_eq(&expected, &probe.mac) {
-            Ok(())
-        } else {
-            Err(AuthError::new(AuthErrorKind::InvalidSignature))
-        }
+        self.signing_key.verify(&message, &probe.mac)
     }
 
-    pub fn create_ready(&self, probe: &FetchProbe) -> FetchReady {
+    /// The limits are only information and not signed, so that a runtime that does not know them
+    /// still accepts the answer.
+    pub fn create_ready(&self, probe: &FetchProbe, limits: EffectiveLimits) -> FetchReady {
         FetchReady {
             protocol_version: probe.protocol_version,
             policy_version: probe.policy_version.clone(),
             nonce: probe.nonce,
-            mac: self.sign(
+            mac: self.signing_key.sign(&message(
                 READY_DOMAIN,
                 probe.protocol_version,
                 &probe.policy_version,
                 &probe.nonce,
-            ),
+            )),
+            limits: Some(limits),
         }
     }
 
     pub fn verify_ready(&self, ready: &FetchReady) -> Result<(), AuthError> {
-        let expected = self.sign(
+        let message = message(
             READY_DOMAIN,
             ready.protocol_version,
             &ready.policy_version,
             &ready.nonce,
         );
-        if constant_time_eq(&expected, &ready.mac) {
-            Ok(())
-        } else {
-            Err(AuthError::new(AuthErrorKind::InvalidSignature))
-        }
-    }
-
-    fn sign(
-        &self,
-        domain: &[u8],
-        protocol_version: u16,
-        policy_version: &str,
-        nonce: &[u8; 16],
-    ) -> [u8; 32] {
-        let policy = policy_version.as_bytes();
-        let mut message = Vec::with_capacity(domain.len() + 2 + 8 + policy.len() + nonce.len());
-        message.extend_from_slice(domain);
-        message.extend_from_slice(&protocol_version.to_be_bytes());
-        message.extend_from_slice(&(policy.len() as u64).to_be_bytes());
-        message.extend_from_slice(policy);
-        message.extend_from_slice(nonce);
-        self.signing_key.sign(&message)
+        self.signing_key.verify(&message, &ready.mac)
     }
 }
 
-impl fmt::Debug for ProbeAuthenticator {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("ProbeAuthenticator([REDACTED])")
-    }
+fn message(
+    domain: &[u8],
+    protocol_version: u16,
+    policy_version: &str,
+    nonce: &[u8; 16],
+) -> Vec<u8> {
+    let policy = policy_version.as_bytes();
+    let mut message = Vec::with_capacity(domain.len() + 2 + 8 + policy.len() + nonce.len());
+    message.extend_from_slice(domain);
+    message.extend_from_slice(&protocol_version.to_be_bytes());
+    message.extend_from_slice(&(policy.len() as u64).to_be_bytes());
+    message.extend_from_slice(policy);
+    message.extend_from_slice(nonce);
+    message
 }

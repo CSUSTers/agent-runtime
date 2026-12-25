@@ -1,118 +1,58 @@
-#[cfg(any(test, feature = "c7-test-support"))]
-use super::deferred::CleanupProbe;
-#[cfg(any(test, target_os = "linux", feature = "c7-test-support"))]
-use super::deferred::DeferredCleanupRegistry;
 use super::*;
 
-#[cfg(any(test, feature = "c7-test-support"))]
-mod test_support;
+#[cfg(test)]
+pub(super) mod test_support;
 
 #[derive(Clone)]
 pub struct CommandSupervisor {
     pub(super) inner: Arc<SupervisorInner>,
+    slots: Slots,
 }
 
 pub(super) struct SupervisorInner {
-    #[cfg_attr(all(not(test), not(target_os = "linux")), allow(dead_code))]
-    pub(super) backend: SupervisorBackend,
-    pub(super) sequence: AtomicU64,
+    pub(super) backend: Arc<SupervisorBackend>,
     pub(super) health: BashHealth,
-    #[cfg(any(test, target_os = "linux", feature = "c7-test-support"))]
-    pub(super) deferred: DeferredCleanupRegistry,
+    pub(super) leftovers: Leftovers,
 }
 
 pub(super) enum SupervisorBackend {
     #[cfg(target_os = "linux")]
-    Production {
-        cgroups: CgroupManager,
-        exec_helper: PathBuf,
-        rlimits: RlimitSpec,
-        #[cfg(feature = "c7-test-support")]
-        spawn_controls: SpawnControls,
-    },
-    #[cfg(any(test, feature = "c7-test-support"))]
-    Direct {
-        cpu_budget: Option<Duration>,
-        faults: DirectSupervisorFaults,
-    },
-    #[cfg(all(not(target_os = "linux"), not(test), not(feature = "c7-test-support")))]
-    #[allow(dead_code)]
-    Unsupported,
+    Production(ProductionBackend),
+    #[cfg(any(test, not(target_os = "linux")))]
+    Direct(DirectBackend),
 }
 
-#[cfg(any(test, feature = "c7-test-support"))]
-#[derive(Clone, Default)]
-pub(super) struct DirectSupervisorFaults {
-    pub(super) cgroup_create: bool,
-    pub(super) cpu_read: bool,
-    #[cfg(test)]
-    pub(super) exec_status: Option<DirectExecStatus>,
-    pub(super) trace: Option<Arc<Mutex<Vec<&'static str>>>>,
-    pub(super) cgroup_cleanup: bool,
-    pub(super) cleanup_probe: Option<Arc<CleanupProbe>>,
-    #[cfg(test)]
-    pub(super) helper_launch: Option<HelperLaunchFault>,
+#[cfg(target_os = "linux")]
+pub(super) struct ProductionBackend {
+    pub(super) cgroups: CgroupManager,
+    pub(super) exec_helper: PathBuf,
+    pub(super) rlimits: RlimitSpec,
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HelperLaunchFault {
-    BinarySpawn,
-    PreExec,
-    ConfigWrite,
-    ConfigWriterPanic,
+/// Runs the target without the exec helper and its sandbox. Only tests can create it; elsewhere than
+/// on Linux it takes the place of the production backend, so that everything around it compiles.
+#[cfg(any(test, not(target_os = "linux")))]
+pub(super) struct DirectBackend {
+    pub(super) cgroups: Option<CgroupManager>,
+    pub(super) cpu_budget: Duration,
+    pub(super) exec_status: DirectExecStatus,
 }
 
-#[cfg(test)]
-impl HelperLaunchFault {
-    pub(super) const ALL: [Self; 4] = [
-        Self::BinarySpawn,
-        Self::PreExec,
-        Self::ConfigWrite,
-        Self::ConfigWriterPanic,
-    ];
-}
-
-#[cfg(test)]
-#[derive(Clone)]
+/// What the supervisor reads from the startup status pipe.
+#[cfg(any(test, not(target_os = "linux")))]
 pub(super) enum DirectExecStatus {
-    Failure(ExecInitFailureStage),
     Payload(Vec<u8>),
+    /// The launcher is ready after this time. The target replaces it after the deadline.
+    Late(Duration),
     Pending,
     ReadError,
 }
 
-#[cfg(test)]
-pub(super) struct PendingExecStatus;
-
-#[cfg(test)]
-pub(super) struct ErrorExecStatus;
-
-#[cfg(test)]
-impl AsyncRead for PendingExecStatus {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _context: &mut std::task::Context<'_>,
-        _buffer: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::task::Poll::Pending
-    }
-}
-
-#[cfg(test)]
-impl AsyncRead for ErrorExecStatus {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _context: &mut std::task::Context<'_>,
-        _buffer: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::task::Poll::Ready(Err(io::Error::other("injected status read failure")))
-    }
-}
-
 pub struct CommandHandle {
-    pub(super) cancel: Option<watch::Sender<bool>>,
-    pub(super) result: Option<JoinHandle<Result<CommandOutput, SupervisorError>>>,
+    pub(super) cancel: watch::Sender<bool>,
+    pub(super) started: oneshot::Receiver<()>,
+    pub(super) stdin: Option<ChildStdin>,
+    pub(super) result: JoinHandle<Result<CommandOutput, SupervisorError>>,
 }
 
 impl CommandSupervisor {
@@ -134,6 +74,11 @@ impl CommandSupervisor {
         }
         #[cfg(target_os = "linux")]
         {
+            sandbox::check_close_range().map_err(|error| {
+                SupervisorError::Unavailable(format!(
+                    "the close_range system call does not work: {error}"
+                ))
+            })?;
             let metadata = std::fs::metadata(&exec_helper).map_err(|error| {
                 SupervisorError::Unavailable(format!(
                     "exec helper {} is unavailable: {error}",
@@ -147,72 +92,108 @@ impl CommandSupervisor {
                 )));
             }
             let cgroups = CgroupManager::validate(config.root, config.limits)?;
-            Ok(Self {
-                inner: Arc::new(SupervisorInner {
-                    backend: SupervisorBackend::Production {
-                        cgroups,
-                        exec_helper,
-                        rlimits,
-                        #[cfg(feature = "c7-test-support")]
-                        spawn_controls: SpawnControls::default(),
-                    },
-                    sequence: AtomicU64::new(0),
-                    health: BashHealth::ready(),
-                    deferred: DeferredCleanupRegistry::default(),
-                }),
-            })
+            Ok(Self::new(SupervisorInner {
+                backend: Arc::new(SupervisorBackend::Production(ProductionBackend {
+                    cgroups,
+                    exec_helper,
+                    rlimits,
+                })),
+                health: BashHealth::ready(),
+                leftovers: Leftovers::default(),
+            }))
         }
+    }
+
+    fn new(inner: SupervisorInner) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            slots: Slots::unlimited(),
+        }
+    }
+
+    /// Lets at most `max` holders of [`Self::command_slot`] run at the same time.
+    pub fn with_max_concurrent(mut self, max: usize, queue_timeout: Duration) -> Self {
+        self.slots.max = max;
+        self.slots.queue_timeout = queue_timeout;
+        self
+    }
+
+    /// Lets at most `max` of them belong to the same namespace.
+    pub fn with_max_per_namespace(mut self, max: usize) -> Self {
+        self.slots.max_per_namespace = max;
+        self
+    }
+
+    pub(crate) fn max_concurrent(&self) -> usize {
+        self.slots.max
+    }
+
+    /// Waits until another command may run. The caller keeps the slot until everything that the
+    /// command used has been cleaned up.
+    pub async fn command_slot(&self, namespace_key: &str) -> Result<CommandSlot, SupervisorError> {
+        self.slots.acquire(namespace_key).await
     }
 
     pub fn health(&self) -> BashHealth {
         self.inner.health.clone()
     }
 
-    pub async fn shutdown(&self) -> Result<(), SupervisorError> {
+    pub(crate) fn with_health(mut self, health: BashHealth) -> Self {
+        self.inner = Arc::new(SupervisorInner {
+            backend: Arc::clone(&self.inner.backend),
+            health,
+            leftovers: self.inner.leftovers.clone(),
+        });
+        self
+    }
+
+    /// Rejects new commands, cancels the running ones and waits until they are cleaned up.
+    pub async fn shutdown(&self) {
         self.inner.health.begin_shutdown();
-        self.inner.health.wait_for_drain().await
+        self.inner.health.wait_for_drain().await;
     }
 
+    /// Runs commands in the same way, but their failures do not affect the health of this one.
+    pub(crate) fn for_self_check(&self) -> Self {
+        Self::new(SupervisorInner {
+            backend: Arc::clone(&self.inner.backend),
+            health: BashHealth::unlogged(),
+            leftovers: self.inner.leftovers.clone(),
+        })
+    }
+
+    /// Makes sure that the directory is removed at some time, also if the caller is canceled.
+    pub(crate) fn own_directory(&self, directory: PathBuf) -> CommandResources {
+        CommandResources::new(self.inner.leftovers.clone(), Some(directory))
+    }
+
+    pub(crate) async fn wait_for_leftovers(&self) {
+        self.inner.leftovers.wait_until_added().await;
+    }
+
+    pub(crate) async fn clean_up_leftovers(&self) -> Result<(), String> {
+        self.inner.leftovers.clean_up().await
+    }
+
+    /// Whether processes of an earlier command may still run.
+    pub(crate) fn leftovers_may_run(&self) -> bool {
+        self.inner.leftovers.may_run()
+    }
+
+    /// Removes what is left of commands that nobody runs any more: cgroups of an earlier runtime
+    /// and what could not be removed when a command ended.
     pub async fn recover_stale(&self) -> Result<(), SupervisorError> {
-        #[cfg(any(test, target_os = "linux", feature = "c7-test-support"))]
-        {
-            match &self.inner.backend {
-                #[cfg(target_os = "linux")]
-                SupervisorBackend::Production { cgroups, .. } => {
-                    let cgroups = cgroups.clone();
-                    tokio::task::spawn_blocking(move || cgroups.recover_stale())
-                        .await
-                        .map_err(|error| {
-                            SupervisorError::Cleanup(format!(
-                                "stale cgroup recovery task failed: {error}"
-                            ))
-                        })?
-                        .map_err(SupervisorError::from)?;
-                }
-                #[cfg(any(test, feature = "c7-test-support"))]
-                SupervisorBackend::Direct { faults, .. } => {
-                    if let Some(probe) = &faults.cleanup_probe {
-                        probe.record_stale_recovery();
-                    }
-                }
-            }
-            return self
-                .inner
-                .deferred
-                .recover_all()
+        let cgroups = match &*self.inner.backend {
+            #[cfg(target_os = "linux")]
+            SupervisorBackend::Production(backend) => backend
+                .cgroups
+                .recover_stale()
                 .await
-                .map_err(SupervisorError::Cleanup);
-        }
-        #[cfg(all(not(target_os = "linux"), not(test), not(feature = "c7-test-support")))]
-        {
-            Err(SupervisorError::Unavailable(
-                "agent runtime production execution requires Linux".to_string(),
-            ))
-        }
-    }
-
-    #[cfg(any(test, feature = "c7-test-support"))]
-    pub(super) async fn deferred_cleanup_count_for_tests(&self) -> usize {
-        self.inner.deferred.len()
+                .map_err(|error| SupervisorError::Cleanup(error.to_string())),
+            #[cfg(any(test, not(target_os = "linux")))]
+            SupervisorBackend::Direct(_) => Ok(()),
+        };
+        let leftovers = self.inner.leftovers.clean_up().await;
+        cgroups.and(leftovers.map_err(SupervisorError::Cleanup))
     }
 }

@@ -1,0 +1,62 @@
+# Firewall rules of the host for the network of the fetch broker. The broker checks every address
+# itself; these rules still hold if it has a bug.
+#
+#   sudo nft -f deploy/agent-fetch-egress.nft
+#
+# Add the public addresses of this host and of internal services to deny4 and deny6. A private
+# network that a fetch policy opens with private_targets, and a DNS server in a private network,
+# must be removed from the sets or get an accept rule before the rejects.
+# The name of the bridge is the one in docker-compose.fetch.yml.
+
+# Loading the file again replaces the table.
+table inet agent_fetch
+delete table inet agent_fetch
+table inet agent_fetch {
+  set deny4 {
+    type ipv4_addr
+    flags interval
+    elements = {
+      0.0.0.0/8,
+      10.0.0.0/8,
+      100.64.0.0/10,
+      127.0.0.0/8,
+      168.63.129.16, # Azure, also its DNS server
+      169.254.0.0/16,
+      172.16.0.0/12,
+      192.0.0.0/24,
+      192.0.2.0/24,
+      192.168.0.0/16,
+      198.18.0.0/15,
+      198.51.100.0/24,
+      203.0.113.0/24,
+      224.0.0.0/4,
+      240.0.0.0/4
+    }
+  }
+
+  set deny6 {
+    type ipv6_addr
+    flags interval
+    elements = {
+      ::/128,
+      ::1/128,
+      ::ffff:0:0/96,
+      100::/64,
+      2001:db8::/32,
+      fc00::/7,
+      fe80::/10,
+      ff00::/8
+    }
+  }
+
+  chain input {
+    type filter hook input priority filter - 5; policy accept;
+    iifname "br-agent-fetch" reject
+  }
+
+  chain forward {
+    type filter hook forward priority filter - 5; policy accept;
+    iifname "br-agent-fetch" ip daddr @deny4 reject
+    iifname "br-agent-fetch" ip6 daddr @deny6 reject
+  }
+}

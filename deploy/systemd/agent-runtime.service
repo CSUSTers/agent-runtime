@@ -1,0 +1,49 @@
+# Installation: docs/deployment.md, "用 systemd 部署".
+[Unit]
+Description=Agent runtime
+Documentation=https://github.com/CSUSTers/agent-runtime
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=agent-runtime
+Group=agent-runtime
+ExecStart=/usr/local/bin/agent-runtime
+EnvironmentFile=/etc/agent-runtime/runtime.env
+Environment=AGENT_RUNTIME_ADDR=127.0.0.1:8080
+Environment=AGENT_RUNTIME_WORKSPACE_ROOT=/var/lib/agent-runtime/workspaces
+Environment=AGENT_RUNTIME_SKILLS_ROOT=/etc/agent-runtime/skills
+Environment=AGENT_RUNTIME_TRACE_JSONL=/var/log/agent-runtime/runtime-traces.jsonl
+Environment=AGENT_RUNTIME_CGROUP_MODE=delegated
+
+# The runtime divides the cgroup of the unit between itself and the commands. Do not add
+# DelegateSubgroup=.
+Delegate=yes
+# For the runtime and all commands together. The runtime needs all four limits.
+TasksMax=512
+CPUQuota=200%
+MemoryMax=1G
+MemorySwapMax=0
+LimitNOFILE=4096
+
+# Only the runtime gets the signal. It ends the commands and answers their callers.
+KillMode=mixed
+TimeoutStopSec=60
+# The runtime exits if bash does not recover.
+Restart=on-failure
+RestartSec=5
+
+StateDirectory=agent-runtime
+StateDirectoryMode=0700
+LogsDirectory=agent-runtime
+LogsDirectoryMode=0750
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+# Also makes /tmp writable, which the sandbox proot needs.
+PrivateTmp=yes
+# No options that hide a part of /proc, restrict namespaces or system calls, or change /sys/fs/cgroup.
+# The sandbox of the commands does not work with them.
+
+[Install]
+WantedBy=multi-user.target

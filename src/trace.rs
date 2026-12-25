@@ -1,213 +1,117 @@
-#[cfg(test)]
-use std::path::Path;
+use crate::jsonl_file::JsonlFile;
 use std::{
-    fs::{File, OpenOptions, create_dir_all},
-    io::{self, Write as _},
+    fs::create_dir_all,
+    io,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
-
-#[cfg(test)]
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tracing::warn;
 
 #[derive(Clone)]
 pub struct JsonlTraceSink {
-    inner: Arc<TraceSinkInner>,
+    /// `None` when no trace is written.
+    inner: Option<Arc<TraceSinkInner>>,
 }
 
 struct TraceSinkInner {
-    path: PathBuf,
-    file: Mutex<Option<CachedTraceFile>>,
+    state: Mutex<SinkState>,
+    write_failures: AtomicU64,
 }
 
-struct CachedTraceFile {
-    file: File,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-}
-
-impl CachedTraceFile {
-    fn open(path: &PathBuf) -> io::Result<Self> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            create_dir_all(parent)?;
-        }
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
-        #[cfg(unix)]
-        let (dev, ino) = {
-            use std::os::unix::fs::MetadataExt as _;
-            let meta = file.metadata()?;
-            (meta.dev(), meta.ino())
-        };
-        Ok(Self {
-            file,
-            #[cfg(unix)]
-            dev,
-            #[cfg(unix)]
-            ino,
-        })
-    }
-
-    fn matches_path(&self, path: &PathBuf) -> bool {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            match std::fs::metadata(path) {
-                Ok(meta) => meta.dev() == self.dev && meta.ino() == self.ino,
-                Err(_) => false,
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            true
-        }
-    }
+struct SinkState {
+    file: JsonlFile,
+    /// Records that were lost since the last successful write.
+    lost: u64,
 }
 
 impl JsonlTraceSink {
-    pub fn new(path: PathBuf) -> Self {
+    /// When the file would exceed `max_bytes`, it becomes `<path>.1`, and at most `max_files` old
+    /// files are kept. A `max_bytes` of 0 turns that off.
+    pub fn new(path: PathBuf, max_bytes: u64, max_files: u32) -> Self {
         Self {
-            inner: Arc::new(TraceSinkInner {
-                path,
-                file: Mutex::new(None),
-            }),
+            inner: Some(Arc::new(TraceSinkInner {
+                state: Mutex::new(SinkState {
+                    file: JsonlFile::new(path, max_bytes, max_files, |error| {
+                        warn!(%error, "trace file cannot be renamed; it grows beyond its limit");
+                    }),
+                    lost: 0,
+                }),
+                write_failures: AtomicU64::new(0),
+            })),
         }
     }
 
-    pub async fn append_record(&self, payload_with_newline: Vec<u8>) -> io::Result<()> {
-        if !has_exactly_one_terminal_newline(&payload_with_newline) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "trace record must contain exactly one terminal newline",
-            ));
-        }
+    pub fn disabled() -> Self {
+        Self { inner: None }
+    }
 
-        let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || {
-            let mut guard = inner
-                .file
-                .lock()
-                .map_err(|_| io::Error::other("trace sink lock poisoned"))?;
-            let needs_reopen = match guard.as_ref() {
-                Some(cached) => !cached.matches_path(&inner.path),
-                None => true,
-            };
-            if needs_reopen {
-                *guard = Some(CachedTraceFile::open(&inner.path)?);
-            }
-            let cached = guard.as_mut().expect("trace file initialized");
-            if let Err(error) = cached
-                .file
-                .write_all(&payload_with_newline)
-                .and_then(|()| cached.file.flush())
-            {
-                *guard = None;
-                return Err(error);
-            }
-            Ok(())
-        })
-        .await
-        .map_err(io::Error::other)?
+    /// How many records were lost because they could not be written.
+    pub fn write_failures(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map_or(0, |inner| inner.write_failures.load(Ordering::Relaxed))
+    }
+
+    /// Appends one record. The terminating newline is added here, so that concurrent records
+    /// never share a line. A failure is also logged and counted here.
+    pub async fn append_record(&self, mut record: Vec<u8>) -> io::Result<()> {
+        let Some(inner) = self.inner.clone() else {
+            return Ok(());
+        };
+        record.push(b'\n');
+        tokio::task::spawn_blocking(move || inner.append(&record))
+            .await
+            .map_err(io::Error::other)?
     }
 
     #[cfg(test)]
-    pub(crate) fn path(&self) -> &Path {
-        self.inner.path.as_path()
+    pub(crate) fn path(&self) -> PathBuf {
+        let state = self.inner.as_ref().unwrap().state.lock().unwrap();
+        state.file.path().to_path_buf()
     }
 }
 
-fn has_exactly_one_terminal_newline(payload: &[u8]) -> bool {
-    payload.len() >= 2 && payload[payload.len() - 1] == b'\n' && payload[payload.len() - 2] != b'\n'
-}
-
-#[cfg(test)]
-struct TraceWriteCheckpoint {
-    entered: std::sync::atomic::AtomicUsize,
-    release: tokio::sync::Semaphore,
-}
-
-#[cfg(test)]
-impl TraceWriteCheckpoint {
-    fn new() -> Self {
-        Self {
-            entered: std::sync::atomic::AtomicUsize::new(0),
-            release: tokio::sync::Semaphore::new(0),
+impl TraceSinkInner {
+    fn append(&self, record: &[u8]) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let result = write(&mut state.file, record);
+        match &result {
+            Ok(()) if state.lost > 0 => {
+                warn!(lost = state.lost, "trace records are written again");
+                state.lost = 0;
+            }
+            Ok(()) => {}
+            Err(error) => {
+                if state.lost == 0 {
+                    warn!(%error, "trace record cannot be written; further failures are not logged");
+                }
+                state.lost += 1;
+                self.write_failures.fetch_add(1, Ordering::Relaxed);
+            }
         }
-    }
-
-    async fn after_record(&self) {
-        self.entered
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.release
-            .acquire()
-            .await
-            .expect("trace write checkpoint must remain available")
-            .forget();
-    }
-
-    fn release_all(&self, count: usize) {
-        self.release.add_permits(count);
+        result
     }
 }
 
-#[cfg(test)]
-async fn append_runtime_trace_record_with_writer<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    payload_with_newline: &[u8],
-    checkpoint: Option<&TraceWriteCheckpoint>,
-) -> io::Result<()> {
-    writer.write_all(payload_with_newline).await?;
-    writer.flush().await?;
-    if let Some(checkpoint) = checkpoint {
-        checkpoint.after_record().await;
+fn write(file: &mut JsonlFile, record: &[u8]) -> io::Result<()> {
+    match file.append(record) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        result => return result.map(drop),
     }
-    Ok(())
+    if let Some(parent) = file.path().parent() {
+        create_dir_all(parent)?;
+    }
+    file.append(record).map(drop)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        pin::Pin,
-        sync::Mutex as StdMutex,
-        task::{Context, Poll},
-        time::Duration,
-    };
-    use tokio::{fs, time::timeout};
-
-    #[derive(Clone)]
-    struct BarrierTraceWriter {
-        bytes: Arc<StdMutex<Vec<u8>>>,
-    }
-
-    impl BarrierTraceWriter {
-        fn new(bytes: Arc<StdMutex<Vec<u8>>>) -> Self {
-            Self { bytes }
-        }
-    }
-
-    impl AsyncWrite for BarrierTraceWriter {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            self.bytes.lock().unwrap().extend_from_slice(buf);
-            Poll::Ready(Ok(buf.len()))
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
+    use std::path::Path;
+    use tokio::fs;
 
     fn assert_complete_trace_jsonl(bytes: &[u8], expected_count: usize) {
         let lines = bytes
@@ -226,48 +130,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trace_sink_forced_payload_newline_interleave_is_indivisible() {
-        let bytes = Arc::new(StdMutex::new(Vec::new()));
-        let checkpoint = Arc::new(TraceWriteCheckpoint::new());
-        let mut writes = Vec::new();
-        for id in 0..2 {
-            let bytes = bytes.clone();
-            let checkpoint = checkpoint.clone();
-            writes.push(tokio::spawn(async move {
-                let mut writer = BarrierTraceWriter::new(bytes);
-                let mut payload = serde_json::to_vec(&serde_json::json!({ "id": id })).unwrap();
-                payload.push(b'\n');
-                append_runtime_trace_record_with_writer(&mut writer, &payload, Some(&checkpoint))
-                    .await
-            }));
-        }
-        timeout(Duration::from_secs(1), async {
-            while checkpoint.entered.load(std::sync::atomic::Ordering::SeqCst) != 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("both complete records must reach the checkpoint");
-        checkpoint.release_all(2);
-        for write in writes {
-            write.await.unwrap().unwrap();
-        }
-
-        let bytes = bytes.lock().unwrap().clone();
-        assert_complete_trace_jsonl(&bytes, 2);
-    }
-
-    #[tokio::test]
     async fn trace_sink_concurrent_records_are_indivisible() {
         let temp = tempfile::tempdir().unwrap();
-        let sink = JsonlTraceSink::new(temp.path().join("traces/trace.jsonl"));
+        let sink = JsonlTraceSink::new(temp.path().join("traces/trace.jsonl"), 0, 5);
         let mut writes = Vec::new();
         for id in 0..128 {
             let sink = sink.clone();
             writes.push(tokio::spawn(async move {
-                let mut payload = serde_json::to_vec(&serde_json::json!({ "id": id })).unwrap();
-                payload.push(b'\n');
-                sink.append_record(payload).await
+                let record = serde_json::to_vec(&serde_json::json!({ "id": id })).unwrap();
+                sink.append_record(record).await
             }));
         }
         for write in writes {
@@ -278,13 +149,98 @@ mod tests {
         assert_complete_trace_jsonl(&bytes, 128);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn trace_sink_rejects_missing_or_repeated_terminal_newlines() {
+    async fn renamed_trace_file_is_replaced_by_a_new_one() {
         let temp = tempfile::tempdir().unwrap();
-        let sink = JsonlTraceSink::new(temp.path().join("trace.jsonl"));
-        for payload in [b"{}".as_slice(), b"{}\n\n".as_slice()] {
-            let error = sink.append_record(payload.to_vec()).await.unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let sink = JsonlTraceSink::new(temp.path().join("trace.jsonl"), 0, 5);
+        let rotated = temp.path().join("trace.jsonl.1");
+
+        sink.append_record(b"{\"id\":0}".to_vec()).await.unwrap();
+        fs::rename(sink.path(), &rotated).await.unwrap();
+        sink.append_record(b"{\"id\":1}".to_vec()).await.unwrap();
+
+        assert_eq!(fs::read(&rotated).await.unwrap(), b"{\"id\":0}\n");
+        assert_eq!(fs::read(sink.path()).await.unwrap(), b"{\"id\":1}\n");
+    }
+
+    fn count_lines(path: &Path) -> usize {
+        let text = std::fs::read_to_string(path).unwrap();
+        for line in text.lines() {
+            serde_json::from_str::<serde_json::Value>(line).unwrap();
         }
+        text.lines().count()
+    }
+
+    #[tokio::test]
+    async fn full_trace_file_is_rotated_and_only_the_newest_files_are_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let sink = JsonlTraceSink::new(temp.path().join("trace.jsonl"), 100, 2);
+        // Ten records of 10 bytes fit into one file.
+        let writes = (10..138).map(|id| {
+            let sink = sink.clone();
+            tokio::spawn(async move { sink.append_record(format!("{{\"n\":{id}}}").into()).await })
+        });
+        for write in writes.collect::<Vec<_>>() {
+            write.await.unwrap().unwrap();
+        }
+        let mut names = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, ["trace.jsonl", "trace.jsonl.1", "trace.jsonl.2"]);
+        for name in names {
+            let path = temp.path().join(name);
+            assert!(std::fs::metadata(&path).unwrap().len() <= 100);
+            assert!(count_lines(&path) > 0);
+        }
+        assert_eq!(sink.write_failures(), 0);
+    }
+
+    #[tokio::test]
+    async fn trace_file_that_cannot_be_rotated_yet_is_used_further() {
+        let temp = tempfile::tempdir().unwrap();
+        let sink = JsonlTraceSink::new(temp.path().join("trace.jsonl"), 100, 1);
+        // A file cannot replace a directory.
+        let old_path = temp.path().join("trace.jsonl.1");
+        std::fs::create_dir(&old_path).unwrap();
+        for _ in 0..50 {
+            sink.append_record(b"{\"id\":10}".to_vec()).await.unwrap();
+        }
+        assert_eq!(count_lines(&sink.path()), 50);
+        assert_eq!(sink.write_failures(), 0);
+
+        std::fs::remove_dir(&old_path).unwrap();
+        sink.append_record(b"{\"id\":10}".to_vec()).await.unwrap();
+        assert_eq!(count_lines(&old_path), 50);
+        assert_eq!(count_lines(&sink.path()), 1);
+    }
+
+    #[tokio::test]
+    async fn half_a_record_does_not_damage_the_next_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let sink = JsonlTraceSink::new(temp.path().join("trace.jsonl"), 0, 5);
+        std::fs::write(sink.path(), b"{\"id\":0}\n{\"id").unwrap();
+        sink.append_record(b"{\"id\":1}".to_vec()).await.unwrap();
+        assert_eq!(
+            std::fs::read(sink.path()).unwrap(),
+            b"{\"id\":0}\n{\"id\n{\"id\":1}\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn lost_records_are_counted() {
+        let temp = tempfile::tempdir().unwrap();
+        let sink = JsonlTraceSink::new(temp.path().join("trace.jsonl"), 0, 5);
+        std::fs::create_dir(sink.path()).unwrap();
+        for _ in 0..3 {
+            assert!(sink.append_record(b"{}".to_vec()).await.is_err());
+        }
+        assert_eq!(sink.write_failures(), 3);
+        std::fs::remove_dir(sink.path()).unwrap();
+        sink.append_record(b"{}".to_vec()).await.unwrap();
+        assert_eq!(sink.write_failures(), 3);
+        assert_eq!(count_lines(&sink.path()), 1);
     }
 }

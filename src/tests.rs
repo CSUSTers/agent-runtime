@@ -1,16 +1,72 @@
 include!("runtime_env_http_tests.rs");
+mod auth;
+#[cfg(unix)]
+mod background_exec;
+#[cfg(unix)]
+mod background_exec_reset;
+mod bash_health;
+mod bash_requests;
+#[cfg(unix)]
+mod bash_termination;
+#[cfg(unix)]
+mod command_size;
+#[cfg(target_os = "linux")]
+mod deletion;
+mod errors;
+#[cfg(unix)]
+mod exec_workspace;
+#[cfg(unix)]
+mod fetch_credentials;
+mod fetch_policy;
+mod file_management;
+mod file_replacement;
+mod file_transfer;
+mod grep;
+mod health_endpoints;
+#[cfg(target_os = "linux")]
+mod late_set_up;
+mod mcp;
+mod metrics;
+mod namespace_lease;
+mod openapi;
+#[cfg(target_os = "linux")]
+mod proot_sandbox;
+#[cfg(unix)]
+mod quota;
+#[cfg(target_os = "linux")]
+mod recovery;
+mod request_body;
+#[cfg(unix)]
+mod reset;
+#[path = "../tests/support/sandbox.rs"]
+pub(crate) mod sandbox_support;
+#[cfg(target_os = "linux")]
+mod skill_links;
+#[cfg(unix)]
+mod skills_visibility;
+mod text_ranges;
+mod tokens;
+mod tools;
+mod trace;
+#[cfg(unix)]
+mod workspaces;
 use super::*;
+#[cfg(unix)]
+use crate::bash::shell_exec_target;
 use crate::{
-    bash::{run_bash, shell_exec_target},
-    identity::{RuntimeIdentity, command_jail_root},
+    bash::start_bash,
+    error::ErrorCode,
+    fetch_protocol::SecretString,
+    identity::{Caller, RuntimeIdentity, command_jail_root},
     runtime_security::RuntimeFetchSecurity,
     scan::TRUNCATION_MARKER,
     workspace_fs::namespace_workspace,
 };
 use axum::{
     body::{Body, to_bytes},
-    http::{Request, header},
+    http::{Request, StatusCode, header},
 };
+use sandbox_support::proot_available;
 use serde_json::json;
 use std::path::Path;
 use tempfile::tempdir;
@@ -26,8 +82,87 @@ fn request_with_json(path: &str, body: serde_json::Value) -> Request<Body> {
         .unwrap()
 }
 
+async fn error_body(response: axum::response::Response) -> serde_json::Value {
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// The fields in `extra` are added to the namespace and the run id, or replace them.
+fn request_in_ns(path: &str, extra: serde_json::Value) -> Request<Body> {
+    let mut body = json!({"namespace": "ns", "run_id": "run"});
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    request_with_json(path, body)
+}
+
+async fn call(
+    app: &Router,
+    path: &str,
+    extra: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let request = request_in_ns(path, extra);
+    let response = app.clone().oneshot(request).await.unwrap();
+    (response.status(), error_body(response).await)
+}
+
+async fn get(app: &Router, path: &str) -> (StatusCode, serde_json::Value) {
+    let response = app.clone().oneshot(get_request(path)).await.unwrap();
+    (response.status(), error_body(response).await)
+}
+
+fn upload(namespace: &str, path: &str, body: Body) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/write_bytes")
+        .header("x-runtime-namespace", namespace)
+        .header("x-runtime-run-id", "run")
+        // As bytes, because a string must be ASCII here.
+        .header("x-runtime-path", path.as_bytes())
+        .body(body)
+        .unwrap()
+}
+
+/// Starts an upload and returns when its first chunk is on the disk. The upload ends when the
+/// sender is dropped.
+async fn stalled_upload(
+    app: &Router,
+    namespace: &str,
+    path: &str,
+    bytes: usize,
+) -> (
+    tokio::task::JoinHandle<StatusCode>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (reached, chunk_written) = tokio::sync::oneshot::channel();
+    let (finish, may_finish) = tokio::sync::oneshot::channel::<()>();
+    let first = futures_util::stream::iter([Ok::<_, std::io::Error>("u".repeat(bytes))]);
+    // The body is polled again only after the first chunk was written.
+    let rest = futures_util::stream::once(async move {
+        let _ = reached.send(());
+        let _ = may_finish.await;
+        Ok(String::new())
+    });
+    let body = Body::from_stream(futures_util::StreamExt::chain(first, rest));
+    let request = app.clone().oneshot(upload(namespace, path, body));
+    let task = tokio::spawn(async move { request.await.unwrap().status() });
+    chunk_written.await.unwrap();
+    (task, finish)
+}
+
+async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    timeout(Duration::from_secs(10), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
 fn command_jail_path_under_test(root: &Path, common: &CommonRequest, command_id: &str) -> PathBuf {
-    let identity = RuntimeIdentity::from_common(common).expect("test identity must be valid");
+    let identity =
+        RuntimeIdentity::from_common(common, Caller::Main).expect("test identity must be valid");
     command_jail_root(root, &identity, command_id)
 }
 
@@ -55,24 +190,41 @@ fn test_state() -> AppState {
     AppState {
         workspace_root: root,
         skills_root: Some(skills),
-        skill_snapshot: skills::FrozenSkillSnapshot::empty().unwrap(),
-        auth_token: None,
+        skill_snapshot: skills::FrozenSkillSnapshot::empty(),
+        auth: RuntimeAuth::Disabled,
         max_output_chars: 128,
+        max_json_body_bytes: 2 * 1024 * 1024,
         command_timeout: Duration::from_secs(5),
-        trace_sink: JsonlTraceSink::new(tempdir().unwrap().keep().join("trace.jsonl")),
+        trace_sink: JsonlTraceSink::new(tempdir().unwrap().keep().join("trace.jsonl"), 0, 5),
         bash_sandbox: ResolvedSandbox {
             effective: BashSandboxMode::None,
             ..Default::default()
         },
         command_supervisor: Some(command_supervisor),
+        late_bash: Default::default(),
         bash_health,
+        capabilities: Default::default(),
+        programs: Default::default(),
         fetch_proxy,
         require_fetch_for_readiness: false,
-        bash_readiness_error: String::new(),
         workspace_budget,
         namespace_gate: NamespaceGate::default(),
-        namespace_use_test_hooks: namespace_gate::NamespaceUseTestHooks::default(),
+        read_bytes_max_bytes: 256 * 1024 * 1024,
+        transfer_idle_timeout: Duration::from_secs(60),
+        shutdown: Default::default(),
+        trash: Default::default(),
+        admin_token: None,
+        last_use: Default::default(),
+        background_tasks: Default::default(),
+        execs: Default::default(),
+        metrics: Default::default(),
     }
+}
+
+fn protected_app() -> Router {
+    let mut state = test_state();
+    state.auth = RuntimeAuth::Token(SecretString::new("secret"));
+    app(state)
 }
 
 fn get_request(path: &str) -> Request<Body> {
@@ -85,9 +237,10 @@ fn get_request(path: &str) -> Request<Body> {
 
 fn common(namespace: &str, run_id: &str) -> CommonRequest {
     CommonRequest {
-        namespace: namespace.to_string(),
+        namespace: Some(namespace.to_string()),
         run_id: run_id.to_string(),
         cwd: "/workspace".to_string(),
+        unknown: Default::default(),
     }
 }
 
@@ -96,7 +249,7 @@ fn test_workspace(state: &AppState, namespace: &str) -> PathBuf {
 }
 
 fn valid_identity(common: &CommonRequest) -> RuntimeIdentity {
-    RuntimeIdentity::from_common(common).expect("test identity must be valid")
+    RuntimeIdentity::from_common(common, Caller::Main).expect("test identity must be valid")
 }
 
 async fn run_bash_for_test(
@@ -104,12 +257,15 @@ async fn run_bash_for_test(
     req: &BashRequest,
 ) -> Result<BashResponse, RuntimeError> {
     let identity = valid_identity(&req.common);
-    let use_lease = state
-        .namespace_gate
-        .acquire_use(identity.namespace_key())
-        .await
-        .unwrap();
-    run_bash(state, req, &identity, use_lease).await
+    let (_cancel, canceled) = tokio::sync::watch::channel(false);
+    let command = start_bash(state, req, &identity, canceled.clone()).await?;
+    command.finish(state, canceled).await
+}
+
+async fn run_command(state: &AppState, command: &str) -> BashResponse {
+    let request = json!({"namespace": "ns", "run_id": "run", "command": command});
+    let request = serde_json::from_value(request).unwrap();
+    run_bash_for_test(state, &request).await.unwrap()
 }
 
 #[cfg(target_os = "linux")]
@@ -171,16 +327,6 @@ fn create_dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn create_dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     std::os::windows::fs::symlink_dir(target, link)
-}
-
-#[cfg(unix)]
-fn create_file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(windows)]
-fn create_file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::windows::fs::symlink_file(target, link)
 }
 
 #[test]
@@ -251,7 +397,7 @@ async fn path_significant_namespaces_use_distinct_storage_directories() {
                 json!({
                     "namespace": namespace,
                     "run_id": "run",
-                    "path": "/workspace/note.txt",
+                    "path": "/workspace/notes/deep/note.txt",
                     "content": content,
                 }),
             ))
@@ -259,18 +405,38 @@ async fn path_significant_namespaces_use_distinct_storage_directories() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
     }
+    // Each one sees its own file only.
+    for (namespace, content) in [("a:b", "first"), ("a/b", "second")] {
+        let request = |extra: serde_json::Value| {
+            let mut body = json!({"namespace": namespace, "run_id": "run"});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            body
+        };
+        let read = request(json!({"path": "/workspace/notes/deep/note.txt"}));
+        let read = request_with_json("/v1/read", read);
+        let read = error_body(app.clone().oneshot(read).await.unwrap()).await;
+        assert_eq!(read["content"], content, "{namespace}");
+        let grep = request(json!({"path": "/workspace", "pattern": "first|second"}));
+        let grep = request_with_json("/v1/grep", grep);
+        let grep = error_body(app.clone().oneshot(grep).await.unwrap()).await;
+        let expected = format!("/workspace/notes/deep/note.txt:1:{content}\n");
+        assert_eq!(grep["output"], expected, "{namespace}");
+    }
 
     let directories = std::fs::read_dir(workspace_root)
         .unwrap()
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.path())
+        .filter(|path| !path.ends_with(".runtime-meta"))
         .collect::<Vec<_>>();
     assert_eq!(directories.len(), 2);
     assert!(
         directories
             .iter()
-            .all(|directory| directory.join("note.txt").is_file())
+            .all(|directory| directory.join("notes/deep/note.txt").is_file())
     );
 }
 
@@ -318,127 +484,6 @@ async fn read_bounds_workspace_and_skills_text_at_utf8_boundary() {
 }
 
 #[tokio::test]
-async fn write_read_and_grep_are_namespace_isolated() {
-    let state = test_state();
-    let app = app(state);
-
-    let write_resp = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/write",
-            json!({
-                "namespace": "bot:tg:-1",
-                "run_id": "run_test",
-                "path": "/workspace/notes/deep/a.txt",
-                "content": "alpha\nbeta\n",
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(write_resp.status(), StatusCode::OK);
-
-    let read_resp = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/read",
-            json!({
-                "namespace": "bot:tg:-1",
-                "run_id": "run_test",
-                "path": "/workspace/notes/deep/a.txt",
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(read_resp.status(), StatusCode::OK);
-    let body = to_bytes(read_resp.into_body(), usize::MAX).await.unwrap();
-    let parsed: TextResponse = serde_json::from_slice(&body).unwrap();
-    assert!(parsed.content.contains("alpha"));
-
-    let grep_resp = app
-        .oneshot(request_with_json(
-            "/v1/grep",
-            json!({
-                "namespace": "bot:tg:-1",
-                "run_id": "run_test",
-                "pattern": "beta",
-                "path": "/workspace",
-            }),
-        ))
-        .await
-        .unwrap();
-    let body = to_bytes(grep_resp.into_body(), usize::MAX).await.unwrap();
-    let parsed: TextResponse = serde_json::from_slice(&body).unwrap();
-    assert!(parsed.output.contains("/workspace/notes/deep/a.txt:2:beta"));
-    assert!(!parsed.output.contains("workspaces"));
-}
-
-#[tokio::test]
-async fn status_requires_auth_when_configured() {
-    let mut state = test_state();
-    state.auth_token = Some(SecretString::new("secret"));
-    let app = app(state);
-
-    let denied = app
-        .clone()
-        .oneshot(get_request("/v1/status"))
-        .await
-        .unwrap();
-    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-
-    let denied_with_query = app
-        .clone()
-        .oneshot(get_request("/v1/skills?refresh=true"))
-        .await
-        .unwrap();
-    assert_eq!(denied_with_query.status(), StatusCode::FORBIDDEN);
-
-    let allowed = app
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri("/v1/status")
-                .header("authorization", "Bearer secret")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(allowed.status(), StatusCode::OK);
-}
-
-#[tokio::test]
-async fn skills_snapshot_requires_existing_runtime_auth() {
-    let mut state = test_state();
-    state.auth_token = Some(SecretString::new("secret"));
-    let expected = state.skill_snapshot.json_bytes();
-    let app = app(state);
-
-    let denied = app
-        .clone()
-        .oneshot(get_request("/v1/skills"))
-        .await
-        .unwrap();
-    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-
-    let allowed = app
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri("/v1/skills")
-                .header("authorization", "Bearer secret")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(allowed.status(), StatusCode::OK);
-    assert_eq!(
-        to_bytes(allowed.into_body(), usize::MAX).await.unwrap(),
-        expected
-    );
-}
-
-#[tokio::test]
 async fn skills_snapshot_returns_complete_sorted_startup_body_within_bound() {
     let mut state = test_state();
     let skills_root = state.skills_root.as_ref().unwrap();
@@ -457,7 +502,6 @@ async fn skills_snapshot_returns_complete_sorted_startup_body_within_bound() {
     .await
     .unwrap();
     state.skill_snapshot = skills::FrozenSkillSnapshot::load(state.skills_root.as_deref()).unwrap();
-    let expected = state.skill_snapshot.json_bytes();
     let app = app(state);
 
     let first = app
@@ -471,9 +515,6 @@ async fn skills_snapshot_returns_complete_sorted_startup_body_within_bound() {
         "application/json"
     );
     let first_body = to_bytes(first.into_body(), usize::MAX).await.unwrap();
-    assert_eq!(first_body, expected);
-    assert!(first_body.len() <= skills::MAX_SKILLS_RESPONSE_BYTES);
-
     let snapshot: skills::SkillSnapshot = serde_json::from_slice(&first_body).unwrap();
     assert_eq!(
         snapshot
@@ -488,20 +529,8 @@ async fn skills_snapshot_returns_complete_sorted_startup_body_within_bound() {
         "# Alpha\nAlpha skill content.\n"
     );
     assert_eq!(snapshot.skills[1].content, "# Zeta\nZeta skill content.\n");
-    assert_eq!(
-        snapshot.skills[0].sha256,
-        hex_string(&Sha256::digest(snapshot.skills[0].content.as_bytes()))
-    );
-    assert_eq!(
-        snapshot.skills[1].sha256,
-        hex_string(&Sha256::digest(snapshot.skills[1].content.as_bytes()))
-    );
-    assert_eq!(
-        snapshot.snapshot_sha256,
-        skills::snapshot_sha256(snapshot.schema_version, &snapshot.skills)
-    );
 
-    let second = app.oneshot(get_request("/v1/skills")).await.unwrap();
+    let second = app.oneshot(get_request("/v1/skills?x=1")).await.unwrap();
     assert_eq!(second.status(), StatusCode::OK);
     assert_eq!(
         to_bytes(second.into_body(), usize::MAX).await.unwrap(),
@@ -578,27 +607,6 @@ async fn generic_skills_read_remains_live_after_snapshot_freeze() {
     assert_eq!(parsed.content, "# Alpha\nAfter startup.\n");
 }
 
-#[tokio::test]
-async fn skills_snapshot_rejects_query_refresh_and_filter_parameters() {
-    let state = test_state();
-    let app = app(state);
-
-    for path in [
-        "/v1/skills?refresh=true",
-        "/v1/skills?name=alpha",
-        "/v1/skills?filter=runtime-global",
-    ] {
-        let response = app.clone().oneshot(get_request(path)).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"],
-            "skills snapshot does not accept query parameters",
-            "{path}"
-        );
-    }
-}
-
 #[test]
 fn sandbox_resolution_respects_explicit_backends_and_required_landlock() {
     use ConfiguredSandboxMode::{Auto, Namespace, Proot};
@@ -607,11 +615,13 @@ fn sandbox_resolution_respects_explicit_backends_and_required_landlock() {
     let probe = |namespace_ok: bool, landlock_ok: bool, proot_ok: bool| SandboxProbeResult {
         namespace_ok,
         namespace_error: (!namespace_ok).then(|| "namespace denied".into()),
-        landlock_ok,
-        landlock_abi: 6,
+        probe_error: None,
+        landlock_abi: if landlock_ok { 6 } else { 0 },
         landlock_error: (!landlock_ok).then(|| "Landlock denied".into()),
+        loopback_error: None,
         proot_ok,
         proot_error: (!proot_ok).then(|| "proot missing".into()),
+        proot_kill_on_exit: false,
     };
     for configured in [Auto, Namespace] {
         for policy in [LandlockPolicy::Auto, Required, Off] {
@@ -636,22 +646,41 @@ fn sandbox_resolution_respects_explicit_backends_and_required_landlock() {
         assert!(resolve_sandbox(Namespace, policy, probe(false, false, true)).is_err());
         assert!(resolve_sandbox(Auto, policy, probe(false, false, false)).is_err());
         assert!(resolve_sandbox(Proot, policy, probe(true, true, false)).is_err());
-        for configured in [Auto, Proot] {
-            let sandbox =
-                resolve_sandbox(configured, policy, probe(configured == Proot, true, true))
-                    .unwrap();
+        for (configured, landlock_ok) in [(Auto, true), (Auto, false), (Proot, true)] {
+            let probe = probe(configured == Proot, landlock_ok, true);
+            let sandbox = resolve_sandbox(configured, policy, probe).unwrap();
             assert_eq!(sandbox.effective, BashSandboxMode::Proot);
             assert!(!sandbox.ptrace_blocked);
-            assert_eq!(sandbox.landlock_abi, 0);
+            let used = policy != Off;
+            assert_eq!(
+                sandbox.landlock_abi,
+                if used && landlock_ok { 6 } else { 0 }
+            );
+            assert_eq!(
+                sandbox.landlock_error.as_deref(),
+                (used && !landlock_ok).then_some("Landlock denied")
+            );
             assert_eq!(
                 sandbox.fallback_reason.as_deref(),
                 (configured == Auto).then_some("namespace denied")
             );
         }
     }
-    assert!(resolve_sandbox(Proot, Required, probe(true, true, true)).is_err());
+
+    // A probe that did not work is no reason to use the weaker sandbox.
+    let failed = || SandboxProbeResult {
+        probe_error: Some("open /missing".into()),
+        proot_ok: true,
+        ..Default::default()
+    };
+    for configured in [Auto, Namespace] {
+        let error = resolve_sandbox(configured, LandlockPolicy::Auto, failed()).unwrap_err();
+        assert_eq!(error, "open /missing");
+    }
+    assert!(resolve_sandbox(Proot, LandlockPolicy::Auto, failed()).is_ok());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn status_reports_independent_bash_and_fetch_readiness_without_secrets() {
     let mut state = test_state();
@@ -686,7 +715,11 @@ async fn status_reports_independent_bash_and_fetch_readiness_without_secrets() {
     assert_eq!(status["fetch_enabled"], true);
     assert_eq!(status["fetch_ready"], false);
     assert_eq!(status["policy_version"], "policy-v1");
-    assert_eq!(status["readiness_error"], "fetch broker unavailable");
+    let error = status["readiness_error"].as_str().unwrap();
+    assert!(
+        error.starts_with("fetch broker unavailable: cannot connect to "),
+        "{error}"
+    );
     let serialized = String::from_utf8(body.to_vec()).unwrap();
     assert!(!serialized.contains("runtime unit test key"));
     assert!(!serialized.contains("AGENT_FETCH_TOKEN"));
@@ -736,7 +769,7 @@ async fn write_and_edit_capacity_failures_preserve_existing_file() {
         ))
         .await
         .unwrap();
-    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
     assert_eq!(
         fs::read_to_string(test_workspace(&write_state, "budget").join("note.txt"))
             .await
@@ -757,7 +790,7 @@ async fn write_and_edit_capacity_failures_preserve_existing_file() {
         ))
         .await
         .unwrap();
-    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
     assert_eq!(
         fs::read_to_string(test_workspace(&write_state, "budget").join("note.txt"))
             .await
@@ -983,556 +1016,6 @@ async fn reset_removes_only_target_namespace() {
 }
 
 #[tokio::test]
-async fn namespace_use_leases_block_reset_without_deleting_workspace() {
-    use namespace_gate::{Operation, Phase};
-
-    for (operation, path, body) in [
-        (
-            Operation::Read,
-            "/v1/read",
-            json!({
-                "namespace": "gate",
-                "run_id": "read",
-                "path": "/workspace/source.txt",
-            }),
-        ),
-        (
-            Operation::Grep,
-            "/v1/grep",
-            json!({
-                "namespace": "gate",
-                "run_id": "grep",
-                "pattern": "needle",
-                "path": "/workspace",
-            }),
-        ),
-        (
-            Operation::Write,
-            "/v1/write",
-            json!({
-                "namespace": "gate",
-                "run_id": "write",
-                "path": "/workspace/written.txt",
-                "content": "written\n",
-            }),
-        ),
-        (
-            Operation::Edit,
-            "/v1/edit",
-            json!({
-                "namespace": "gate",
-                "run_id": "edit",
-                "path": "/workspace/source.txt",
-                "patch": "@@ -1,2 +1,2 @@\n needle\n-before\n+after\n",
-            }),
-        ),
-    ] {
-        let state = test_state();
-        let workspace = test_workspace(&state, "gate");
-        fs::create_dir_all(&workspace).await.unwrap();
-        fs::write(workspace.join("source.txt"), b"needle\nbefore\n")
-            .await
-            .unwrap();
-        fs::write(workspace.join("sentinel.txt"), b"do not delete")
-            .await
-            .unwrap();
-        let hooks = state.namespace_use_test_hooks.clone();
-        let mut hook = hooks.arm(operation, Phase::LeaseAcquired);
-        let app = app(state);
-        let operation_app = app.clone();
-        let operation_task = tokio::spawn(async move {
-            operation_app
-                .oneshot(request_with_json(path, body))
-                .await
-                .unwrap()
-        });
-
-        hook.wait_until_reached().await;
-        let busy_reset = app
-            .clone()
-            .oneshot(request_with_json(
-                "/v1/reset",
-                json!({ "namespace": "gate", "run_id": "reset" }),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(
-            (
-                busy_reset.status(),
-                workspace.join("sentinel.txt").is_file(),
-            ),
-            (StatusCode::CONFLICT, true),
-            "{operation:?}"
-        );
-
-        hook.release();
-        assert_eq!(operation_task.await.unwrap().status(), StatusCode::OK);
-        let reset = app
-            .oneshot(request_with_json(
-                "/v1/reset",
-                json!({ "namespace": "gate", "run_id": "reset" }),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(reset.status(), StatusCode::OK, "{operation:?}");
-        assert!(!workspace.exists(), "{operation:?}");
-    }
-}
-
-#[tokio::test]
-async fn cancelled_blocking_read_worker_keeps_namespace_busy_until_it_exits() {
-    let state = test_state();
-    let workspace = test_workspace(&state, "cancel-gate");
-    fs::create_dir_all(&workspace).await.unwrap();
-    fs::write(workspace.join("sentinel.txt"), b"do not delete")
-        .await
-        .unwrap();
-    let gate = state.namespace_gate.clone();
-    let namespace_key = crate::identity::namespace_storage_key("cancel-gate");
-    let use_lease = gate.acquire_use(&namespace_key).await.unwrap();
-    let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
-    let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
-    let (permit_exit_tx, permit_exit_rx) = std::sync::mpsc::sync_channel(1);
-    let (exited_tx, exited_rx) = tokio::sync::oneshot::channel();
-    let worker = scan::spawn_cancellable_blocking(move |cancel| {
-        let use_lease = use_lease;
-        started_tx.send(()).unwrap();
-        while !cancel.load(std::sync::atomic::Ordering::Acquire) {
-            std::thread::yield_now();
-        }
-        cancelled_tx.send(()).unwrap();
-        permit_exit_rx.recv().unwrap();
-        drop(use_lease);
-        exited_tx.send(()).unwrap();
-    });
-    tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
-        .await
-        .unwrap();
-    let app = app(state);
-
-    drop(worker);
-    cancelled_rx.await.unwrap();
-    let busy_reset = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/reset",
-            json!({ "namespace": "cancel-gate", "run_id": "reset" }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(busy_reset.status(), StatusCode::CONFLICT);
-    assert!(workspace.join("sentinel.txt").is_file());
-
-    permit_exit_tx.send(()).unwrap();
-    exited_rx.await.unwrap();
-    let reset = app
-        .oneshot(request_with_json(
-            "/v1/reset",
-            json!({ "namespace": "cancel-gate", "run_id": "reset" }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(reset.status(), StatusCode::OK);
-    assert!(!workspace.exists());
-}
-
-#[tokio::test]
-async fn cancelled_write_and_edit_workers_keep_namespace_busy_until_they_release_it() {
-    use namespace_gate::{Operation, Phase};
-
-    for (operation, path, body) in [
-        (
-            Operation::Write,
-            "/v1/write",
-            json!({
-                "namespace": "cancel-write",
-                "run_id": "write",
-                "path": "/workspace/note.txt",
-                "content": "written\n",
-            }),
-        ),
-        (
-            Operation::Edit,
-            "/v1/edit",
-            json!({
-                "namespace": "cancel-edit",
-                "run_id": "edit",
-                "path": "/workspace/note.txt",
-                "patch": "@@ -1 +1 @@\n-before\n+after\n",
-            }),
-        ),
-    ] {
-        let state = test_state();
-        let namespace = match operation {
-            Operation::Write => "cancel-write",
-            Operation::Edit => "cancel-edit",
-            _ => unreachable!(),
-        };
-        let workspace = test_workspace(&state, namespace);
-        fs::create_dir_all(&workspace).await.unwrap();
-        fs::write(workspace.join("note.txt"), b"before\n")
-            .await
-            .unwrap();
-        fs::write(workspace.join("sentinel.txt"), b"do not delete")
-            .await
-            .unwrap();
-        let hooks = state.namespace_use_test_hooks.clone();
-        let mut worker_started = hooks.arm(operation, Phase::BlockingWorkerStarted);
-        let mut worker_completed = hooks.arm(operation, Phase::WorkerCompleted);
-        let app = app(state);
-        let request_app = app.clone();
-        let request = tokio::spawn(async move {
-            request_app
-                .oneshot(request_with_json(path, body))
-                .await
-                .unwrap()
-        });
-
-        worker_started.wait_until_reached().await;
-        request.abort();
-        assert!(request.await.unwrap_err().is_cancelled());
-        let busy_reset = app
-            .clone()
-            .oneshot(request_with_json(
-                "/v1/reset",
-                json!({ "namespace": namespace, "run_id": "reset" }),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(
-            (
-                busy_reset.status(),
-                workspace.join("sentinel.txt").is_file(),
-            ),
-            (StatusCode::CONFLICT, true),
-            "{operation:?}"
-        );
-
-        worker_started.release();
-        worker_completed.wait_until_reached().await;
-        let reset = app
-            .clone()
-            .oneshot(request_with_json(
-                "/v1/reset",
-                json!({ "namespace": namespace, "run_id": "reset" }),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(reset.status(), StatusCode::OK, "{operation:?}");
-        assert!(!workspace.exists(), "{operation:?}");
-        worker_completed.release();
-    }
-}
-
-#[tokio::test]
-async fn cancelled_write_and_edit_reservations_keep_namespace_busy_until_they_release_it() {
-    use namespace_gate::{Operation, Phase};
-
-    for (operation, path, body) in [
-        (
-            Operation::Write,
-            "/v1/write",
-            json!({
-                "namespace": "cancel-reservation-write",
-                "run_id": "write",
-                "path": "/workspace/note.txt",
-                "content": "written\n",
-            }),
-        ),
-        (
-            Operation::Edit,
-            "/v1/edit",
-            json!({
-                "namespace": "cancel-reservation-edit",
-                "run_id": "edit",
-                "path": "/workspace/note.txt",
-                "patch": "@@ -1 +1 @@\n-before\n+after\n",
-            }),
-        ),
-    ] {
-        let state = test_state();
-        let namespace = match operation {
-            Operation::Write => "cancel-reservation-write",
-            Operation::Edit => "cancel-reservation-edit",
-            _ => unreachable!(),
-        };
-        let workspace = test_workspace(&state, namespace);
-        fs::create_dir_all(&workspace).await.unwrap();
-        fs::write(workspace.join("note.txt"), b"before\n")
-            .await
-            .unwrap();
-        fs::write(workspace.join("sentinel.txt"), b"do not delete")
-            .await
-            .unwrap();
-        let hooks = state.namespace_use_test_hooks.clone();
-        let mut reservation_started = hooks.arm(operation, Phase::ReservationWorkerStarted);
-        let mut reservation_completed = hooks.arm(operation, Phase::ReservationWorkerCompleted);
-        let app = app(state);
-        let request_app = app.clone();
-        let request = tokio::spawn(async move {
-            request_app
-                .oneshot(request_with_json(path, body))
-                .await
-                .unwrap()
-        });
-
-        reservation_started.wait_until_reached().await;
-        request.abort();
-        assert!(request.await.unwrap_err().is_cancelled());
-        let busy_reset = app
-            .clone()
-            .oneshot(request_with_json(
-                "/v1/reset",
-                json!({ "namespace": namespace, "run_id": "reset" }),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(
-            (
-                busy_reset.status(),
-                workspace.join("sentinel.txt").is_file(),
-            ),
-            (StatusCode::CONFLICT, true),
-            "{operation:?}"
-        );
-
-        reservation_started.release();
-        reservation_completed.wait_until_reached().await;
-        let reset = app
-            .clone()
-            .oneshot(request_with_json(
-                "/v1/reset",
-                json!({ "namespace": namespace, "run_id": "reset" }),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(reset.status(), StatusCode::OK, "{operation:?}");
-        assert!(!workspace.exists(), "{operation:?}");
-        reservation_completed.release();
-    }
-}
-
-#[tokio::test]
-async fn cancelled_bash_keeps_namespace_busy_through_supervisor_cleanup() {
-    use namespace_gate::{Operation, Phase};
-
-    let state = test_state();
-    let workspace = test_workspace(&state, "cancel-bash");
-    fs::create_dir_all(&workspace).await.unwrap();
-    fs::write(workspace.join("sentinel.txt"), b"do not delete")
-        .await
-        .unwrap();
-    let hooks = state.namespace_use_test_hooks.clone();
-    let mut command_started = hooks.arm(Operation::Bash, Phase::BashCommandStarted);
-    let mut cleanup_completed = hooks.arm(Operation::Bash, Phase::BashCleanupCompleted);
-    let mut lease_released = hooks.arm(Operation::Bash, Phase::BashLeaseReleased);
-    let command = if cfg!(windows) {
-        "for /L %i in (1,1,2147483647) do @rem"
-    } else {
-        "sleep 5"
-    };
-    let app = app(state);
-    let request_app = app.clone();
-    let request = tokio::spawn(async move {
-        request_app
-            .oneshot(request_with_json(
-                "/v1/bash",
-                json!({
-                    "namespace": "cancel-bash",
-                    "run_id": "bash",
-                    "command": command,
-                }),
-            ))
-            .await
-            .unwrap()
-    });
-
-    command_started.wait_until_reached().await;
-    request.abort();
-    assert!(request.await.unwrap_err().is_cancelled());
-    let busy_reset = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/reset",
-            json!({ "namespace": "cancel-bash", "run_id": "reset" }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(
-        (
-            busy_reset.status(),
-            workspace.join("sentinel.txt").is_file(),
-        ),
-        (StatusCode::CONFLICT, true)
-    );
-
-    command_started.release();
-    cleanup_completed.wait_until_reached().await;
-    let cleanup_reset = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/reset",
-            json!({ "namespace": "cancel-bash", "run_id": "reset" }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(cleanup_reset.status(), StatusCode::CONFLICT);
-    assert!(workspace.join("sentinel.txt").is_file());
-
-    cleanup_completed.release();
-    lease_released.wait_until_reached().await;
-    let reset = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/reset",
-            json!({ "namespace": "cancel-bash", "run_id": "reset" }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(reset.status(), StatusCode::OK);
-    assert!(!workspace.exists());
-    lease_released.release();
-}
-
-#[tokio::test]
-async fn bash_use_lease_outlives_command_wait_and_binding_drain() {
-    use namespace_gate::{Operation, Phase};
-
-    let state = test_state();
-    let workspace = test_workspace(&state, "bash-gate");
-    fs::create_dir_all(&workspace).await.unwrap();
-    fs::write(workspace.join("sentinel.txt"), b"do not delete")
-        .await
-        .unwrap();
-    let hooks = state.namespace_use_test_hooks.clone();
-    let mut acquired = hooks.arm(Operation::Bash, Phase::LeaseAcquired);
-    let mut waited = hooks.arm(Operation::Bash, Phase::BashWaitReturned);
-    let app = app(state);
-    let bash_app = app.clone();
-    let bash_task = tokio::spawn(async move {
-        bash_app
-            .oneshot(request_with_json(
-                "/v1/bash",
-                json!({
-                    "namespace": "bash-gate",
-                    "run_id": "bash",
-                    "command": "printf complete",
-                }),
-            ))
-            .await
-            .unwrap()
-    });
-
-    acquired.wait_until_reached().await;
-    let first_reset = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/reset",
-            json!({ "namespace": "bash-gate", "run_id": "reset" }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(first_reset.status(), StatusCode::CONFLICT);
-    assert!(workspace.join("sentinel.txt").is_file());
-
-    acquired.release();
-    waited.wait_until_reached().await;
-    let second_reset = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/reset",
-            json!({ "namespace": "bash-gate", "run_id": "reset" }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(second_reset.status(), StatusCode::CONFLICT);
-    assert!(workspace.join("sentinel.txt").is_file());
-
-    waited.release();
-    assert_eq!(bash_task.await.unwrap().status(), StatusCode::OK);
-    let reset = app
-        .oneshot(request_with_json(
-            "/v1/reset",
-            json!({ "namespace": "bash-gate", "run_id": "reset" }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(reset.status(), StatusCode::OK);
-    assert!(!workspace.exists());
-}
-
-#[tokio::test]
-async fn namespace_use_lease_does_not_block_reset_for_another_namespace() {
-    use namespace_gate::{Operation, Phase};
-
-    let state = test_state();
-    let active_workspace = test_workspace(&state, "active");
-    let other_workspace = test_workspace(&state, "other");
-    fs::create_dir_all(&active_workspace).await.unwrap();
-    fs::create_dir_all(&other_workspace).await.unwrap();
-    fs::write(active_workspace.join("source.txt"), b"active")
-        .await
-        .unwrap();
-    fs::write(active_workspace.join("sentinel.txt"), b"do not delete")
-        .await
-        .unwrap();
-    fs::write(other_workspace.join("sentinel.txt"), b"delete")
-        .await
-        .unwrap();
-    let hooks = state.namespace_use_test_hooks.clone();
-    let mut hook = hooks.arm(Operation::Read, Phase::LeaseAcquired);
-    let app = app(state);
-    let active_app = app.clone();
-    let read_task = tokio::spawn(async move {
-        active_app
-            .oneshot(request_with_json(
-                "/v1/read",
-                json!({
-                    "namespace": "active",
-                    "run_id": "read",
-                    "path": "/workspace/source.txt",
-                }),
-            ))
-            .await
-            .unwrap()
-    });
-
-    hook.wait_until_reached().await;
-    let other_reset = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/reset",
-            json!({ "namespace": "other", "run_id": "reset" }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(other_reset.status(), StatusCode::OK);
-    assert!(!other_workspace.exists());
-    let active_reset = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/reset",
-            json!({ "namespace": "active", "run_id": "reset" }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(active_reset.status(), StatusCode::CONFLICT);
-    assert!(active_workspace.join("sentinel.txt").is_file());
-
-    hook.release();
-    assert_eq!(read_task.await.unwrap().status(), StatusCode::OK);
-    let active_reset = app
-        .oneshot(request_with_json(
-            "/v1/reset",
-            json!({ "namespace": "active", "run_id": "reset" }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(active_reset.status(), StatusCode::OK);
-    assert!(!active_workspace.exists());
-}
-
-#[tokio::test]
 async fn path_traversal_is_rejected() {
     let state = test_state();
     let app = app(state);
@@ -1583,6 +1066,7 @@ async fn write_rejects_symlinked_missing_parent_escape() {
     assert!(!escaped_file.exists());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn write_and_edit_reject_final_symlink_escape() {
     let state = test_state();
@@ -1591,12 +1075,7 @@ async fn write_and_edit_reject_final_symlink_escape() {
     let sentinel = outside.join("sentinel.txt");
     fs::create_dir_all(&workspace).await.unwrap();
     fs::write(&sentinel, b"outside sentinel\n").await.unwrap();
-    if let Err(error) = create_file_symlink(&sentinel, &workspace.join("link.txt")) {
-        if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied {
-            return;
-        }
-        panic!("create file symlink: {error}");
-    }
+    std::os::unix::fs::symlink(&sentinel, workspace.join("link.txt")).unwrap();
     let app = app(state);
 
     let write_response = app
@@ -1637,6 +1116,7 @@ async fn write_and_edit_reject_final_symlink_escape() {
     assert_eq!(fs::read(&sentinel).await.unwrap(), b"outside sentinel\n");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn read_and_grep_reject_final_and_parent_symlink_escapes() {
     let state = test_state();
@@ -1645,18 +1125,8 @@ async fn read_and_grep_reject_final_and_parent_symlink_escapes() {
     let secret = outside.join("secret.txt");
     fs::create_dir_all(&workspace).await.unwrap();
     fs::write(&secret, b"outside-only-secret\n").await.unwrap();
-    if let Err(error) = create_file_symlink(&secret, &workspace.join("final-link.txt")) {
-        if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied {
-            return;
-        }
-        panic!("create file symlink: {error}");
-    }
-    if let Err(error) = create_dir_symlink(&outside, &workspace.join("parent-link")) {
-        if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied {
-            return;
-        }
-        panic!("create directory symlink: {error}");
-    }
+    std::os::unix::fs::symlink(&secret, workspace.join("final-link.txt")).unwrap();
+    std::os::unix::fs::symlink(&outside, workspace.join("parent-link")).unwrap();
     let app = app(state);
 
     for path in [
@@ -1922,9 +1392,6 @@ async fn namespace_target_uses_virtual_cwd_and_rejects_unmaskable_skills() {
     );
     let jail = cleanup.unwrap();
     exec::cleanup_directory(Some(&jail)).await.unwrap();
-    std::os::unix::fs::symlink(deep.join(".env"), skills.join("link")).unwrap();
-    assert!(target().await.is_err());
-    fs::remove_file(skills.join("link")).await.unwrap();
     fs::create_dir(deep.join("extra")).await.unwrap();
     assert!(target().await.is_err());
     fs::remove_dir(deep.join("extra")).await.unwrap();
@@ -1949,12 +1416,8 @@ async fn proot_target_does_not_bind_the_private_fetch_socket() {
     state.bash_sandbox.effective = BashSandboxMode::Proot;
     let socket = state.fetch_proxy.socket_path().unwrap().to_path_buf();
     let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let common = CommonRequest {
-        namespace: "socket-bind".to_string(),
-        run_id: "run-bind".to_string(),
-        cwd: "/workspace".to_string(),
-    };
-    let cwd = test_workspace(&state, &common.namespace);
+    let common = common("socket-bind", "run-bind");
+    let cwd = test_workspace(&state, "socket-bind");
     fs::create_dir_all(&cwd).await.unwrap();
 
     let identity = valid_identity(&common);
@@ -1982,20 +1445,19 @@ async fn spawned_shell_receives_approved_environment_without_host_secrets() {
     let mut state = test_state();
     state.max_output_chars = 16 * 1024;
     let req = BashRequest {
-        common: CommonRequest {
-            namespace: "environment".to_string(),
-            run_id: "run-environment".to_string(),
-            cwd: "/workspace".to_string(),
-        },
+        common: common("environment", "run-environment"),
         command: if cfg!(windows) {
             "set".to_string()
         } else {
             "env".to_string()
         },
         timeout: "2s".to_string(),
+        timeout_ms: None,
         bash_env_version: None,
         env: Default::default(),
         skill_env: Vec::new(),
+        fetch_policy: None,
+        fetch_credentials: None,
     };
 
     let response = run_bash_for_test(&state, &req).await.unwrap();
@@ -2039,7 +1501,10 @@ async fn unavailable_sandbox_disables_bash_and_reports_reason() {
         ..Default::default()
     };
     state.command_supervisor = None;
-    state.bash_health = BashHealth::unavailable("namespace denied");
+    state.bash_health = BashHealth::unavailable(
+        "bash unavailable: sandbox is unavailable",
+        "namespace denied",
+    );
     let app = app(state);
     let response = app
         .clone()
@@ -2052,7 +1517,10 @@ async fn unavailable_sandbox_disables_bash_and_reports_reason() {
     assert_eq!(status["bash_sandbox"], "unavailable");
     assert_eq!(status["bash_sandbox_configured"], "namespace");
     assert!(status.get("bash_sandbox_fallback_reason").is_none());
-    assert_eq!(status["readiness_error"], "namespace denied");
+    assert_eq!(
+        status["readiness_error"],
+        "bash unavailable: sandbox is unavailable: namespace denied"
+    );
     let response = app
         .oneshot(request_with_json(
             "/v1/bash",
@@ -2088,20 +1556,18 @@ async fn bash_fails_closed_when_cgroup_supervisor_is_unavailable() {
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-        json!({"error": "bash unavailable: cgroup v2 delegation is not ready"})
+        json!({
+            "error": "bash unavailable: cgroup v2 delegation is not ready",
+            "code": "bash_unavailable",
+            "retryable": true,
+        })
     );
 }
 
 #[tokio::test]
 async fn live_bash_health_fuse_updates_status_and_rejects_new_commands() {
     let state = test_state();
-    state
-        .command_supervisor
-        .as_ref()
-        .unwrap()
-        .shutdown()
-        .await
-        .unwrap();
+    state.command_supervisor.as_ref().unwrap().shutdown().await;
     let app = app(state);
 
     let status = app
@@ -2136,7 +1602,11 @@ async fn live_bash_health_fuse_updates_status_and_rejects_new_commands() {
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-        json!({"error": "bash unavailable: runtime is shutting down"})
+        json!({
+            "error": "bash unavailable: runtime is shutting down",
+            "code": "bash_unavailable",
+            "retryable": true,
+        })
     );
 }
 
@@ -2151,16 +1621,15 @@ async fn bash_concurrently_drains_and_truncates_large_streams() {
         "yes stdout | head -c 262144 & yes stderr | head -c 262144 >&2 & wait; exit 7"
     };
     let req = BashRequest {
-        common: CommonRequest {
-            namespace: "bot:tg:-1".to_string(),
-            run_id: "run_large_output".to_string(),
-            cwd: "/workspace".to_string(),
-        },
+        common: common("bot:tg:-1", "run_large_output"),
         command: command.to_string(),
         timeout: "8s".to_string(),
+        timeout_ms: None,
         bash_env_version: None,
         env: Default::default(),
         skill_env: Vec::new(),
+        fetch_policy: None,
+        fetch_credentials: None,
     };
 
     let response = timeout(Duration::from_secs(10), run_bash_for_test(&state, &req))
@@ -2171,14 +1640,13 @@ async fn bash_concurrently_drains_and_truncates_large_streams() {
     assert_eq!(response.exit_code, 7);
     assert!(response.truncated);
     for output in [&response.stdout, &response.stderr] {
-        assert!(output.contains("[truncated]"));
-        assert_eq!(output.matches("[truncated]").count(), 1);
-        assert!(output.len() <= state.max_output_chars + "\n[truncated]".len());
+        assert_eq!(output.matches("[truncated: ").count(), 1, "{output}");
+        assert!(output.len() <= state.max_output_chars);
     }
 }
 
 #[tokio::test]
-async fn bash_timeout_returns_existing_error_without_proot() {
+async fn bash_timeout_ends_a_command_without_proot() {
     let mut state = test_state();
     state.command_timeout = Duration::from_millis(50);
     let command = if cfg!(windows) {
@@ -2189,23 +1657,10 @@ async fn bash_timeout_returns_existing_error_without_proot() {
     } else {
         "sleep 2".to_string()
     };
-    let req = BashRequest {
-        common: CommonRequest {
-            namespace: "bot:tg:-1".to_string(),
-            run_id: "run_timeout".to_string(),
-            cwd: "/workspace".to_string(),
-        },
-        command,
-        timeout: String::new(),
-        bash_env_version: None,
-        env: Default::default(),
-        skill_env: Vec::new(),
-    };
 
-    let error = run_bash_for_test(&state, &req).await.unwrap_err();
+    let response = run_command(&state, &command).await;
 
-    assert_eq!(error.status, StatusCode::BAD_REQUEST);
-    assert_eq!(error.message, "command timed out");
+    assert_eq!(response.termination, "timeout");
 }
 
 #[cfg(target_os = "linux")]
@@ -2213,24 +1668,12 @@ async fn bash_timeout_returns_existing_error_without_proot() {
 async fn bash_timeout_cleans_up_background_process_group() {
     let mut state = test_state();
     state.command_timeout = Duration::from_millis(100);
-    let pid_file = test_workspace(&state, "bot:tg:-1").join("timeout-background.pid");
-    let req = BashRequest {
-        common: CommonRequest {
-            namespace: "bot:tg:-1".to_string(),
-            run_id: "run_timeout_background".to_string(),
-            cwd: "/workspace".to_string(),
-        },
-        command: "sleep 30 & echo $! > timeout-background.pid; wait".to_string(),
-        timeout: String::new(),
-        bash_env_version: None,
-        env: Default::default(),
-        skill_env: Vec::new(),
-    };
+    let pid_file = test_workspace(&state, "ns").join("timeout-background.pid");
+    let command = "sleep 30 & echo $! > timeout-background.pid; wait";
 
-    let error = run_bash_for_test(&state, &req).await.unwrap_err();
+    let response = run_command(&state, command).await;
 
-    assert_eq!(error.status, StatusCode::BAD_REQUEST);
-    assert_eq!(error.message, "command timed out");
+    assert_eq!(response.termination, "timeout");
     assert_background_process_exits(&pid_file).await;
 }
 
@@ -2238,21 +1681,10 @@ async fn bash_timeout_cleans_up_background_process_group() {
 #[tokio::test]
 async fn bash_normal_exit_cleans_up_redirected_background_process() {
     let state = test_state();
-    let pid_file = test_workspace(&state, "bot:tg:-1").join("normal-background.pid");
-    let req = BashRequest {
-        common: CommonRequest {
-            namespace: "bot:tg:-1".to_string(),
-            run_id: "run_normal_background".to_string(),
-            cwd: "/workspace".to_string(),
-        },
-        command: "sleep 30 >/dev/null 2>&1 & echo $! > normal-background.pid; exit 0".to_string(),
-        timeout: String::new(),
-        bash_env_version: None,
-        env: Default::default(),
-        skill_env: Vec::new(),
-    };
+    let pid_file = test_workspace(&state, "ns").join("normal-background.pid");
+    let command = "sleep 30 >/dev/null 2>&1 & echo $! > normal-background.pid; exit 0";
 
-    let response = run_bash_for_test(&state, &req).await.unwrap();
+    let response = run_command(&state, command).await;
 
     assert_eq!(response.exit_code, 0);
     assert_background_process_exits(&pid_file).await;
@@ -2264,17 +1696,16 @@ async fn bash_blocks_setsid_process_group_escape() {
     let state = test_state();
     let pid_file = test_workspace(&state, "bot:tg:-1").join("escaped-session.pid");
     let req = BashRequest {
-        common: CommonRequest {
-            namespace: "bot:tg:-1".to_string(),
-            run_id: "run_setsid_escape".to_string(),
-            cwd: "/workspace".to_string(),
-        },
+        common: common("bot:tg:-1", "run_setsid_escape"),
         command: "setsid --fork --wait sh -c 'echo $$ > escaped-session.pid; exec sleep 30'"
             .to_string(),
         timeout: String::new(),
+        timeout_ms: None,
         bash_env_version: None,
         env: Default::default(),
         skill_env: Vec::new(),
+        fetch_policy: None,
+        fetch_credentials: None,
     };
 
     let result = run_bash_for_test(&state, &req).await;
@@ -2322,15 +1753,14 @@ async fn bash_command_text_is_not_security_scanned() {
 
 #[tokio::test]
 async fn proot_bash_only_sees_current_namespace_workspace_when_available() {
-    if std::process::Command::new("proot")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if !proot_available() {
         return;
     }
     let mut state = test_state();
     state.bash_sandbox.effective = BashSandboxMode::Proot;
+    let own = test_workspace(&state, "bot:tg:-1");
+    fs::create_dir_all(&own).await.unwrap();
+    fs::write(own.join("own.txt"), b"own-marker").await.unwrap();
     let other = test_workspace(&state, "bot:tg:-2");
     fs::create_dir_all(&other).await.unwrap();
     fs::write(other.join("secret.txt"), b"secret")
@@ -2343,7 +1773,7 @@ async fn proot_bash_only_sees_current_namespace_workspace_when_available() {
             json!({
                 "namespace": "bot:tg:-1",
                 "run_id": "run_test",
-                "command": "find /workspace -name secret.txt -print -exec cat {} \\;",
+                "command": "cat /workspace/own.txt && find /workspace -name secret.txt -print -exec cat {} \\;",
                 "cwd": "/workspace",
             }),
         ))
@@ -2352,16 +1782,14 @@ async fn proot_bash_only_sees_current_namespace_workspace_when_available() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let parsed: BashResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed.exit_code, 0, "{}", parsed.stderr);
+    assert!(parsed.stdout.contains("own-marker"));
     assert!(!parsed.stdout.contains("secret"));
 }
 
 #[tokio::test]
 async fn proot_bash_timeout_cleans_jail() {
-    if std::process::Command::new("proot")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if !proot_available() {
         return;
     }
     let mut state = test_state();
@@ -2384,7 +1812,9 @@ async fn proot_bash_timeout_cleans_jail() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = error_body(resp).await;
+    assert_eq!(body["termination"], "timeout");
     assert!(std::fs::read_dir(jail_parent).unwrap().next().is_none());
 }
 
@@ -2430,86 +1860,16 @@ async fn read_bytes_streams_binary_file_with_content_length() {
 }
 
 #[tokio::test]
-async fn read_bytes_rejects_oversized_empty_directory_skills_and_traversal() {
+async fn read_bytes_rejects_skills() {
     let state = test_state();
-    let ws = test_workspace(&state, "bot:tg:-1");
-    fs::create_dir_all(ws.join("sub")).await.unwrap();
-    fs::write(ws.join("big.bin"), vec![0xABu8; 64])
-        .await
-        .unwrap();
-    fs::write(ws.join("empty.bin"), b"").await.unwrap();
-
+    let skill = state.skills_root.as_ref().unwrap().join("good");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "# Good\nGood skill.\n").unwrap();
     let app = app(state);
-
-    let oversized = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/read_bytes",
-            json!({
-                "namespace": "bot:tg:-1",
-                "run_id": "run_oversized",
-                "path": "/workspace/big.bin",
-                "max_bytes": 32,
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
-
-    let empty = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/read_bytes",
-            json!({
-                "namespace": "bot:tg:-1",
-                "run_id": "run_empty",
-                "path": "/workspace/empty.bin",
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
-
-    let dir = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/read_bytes",
-            json!({
-                "namespace": "bot:tg:-1",
-                "run_id": "run_dir",
-                "path": "/workspace/sub",
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(dir.status(), StatusCode::BAD_REQUEST);
-
-    let skills = app
-        .clone()
-        .oneshot(request_with_json(
-            "/v1/read_bytes",
-            json!({
-                "namespace": "bot:tg:-1",
-                "run_id": "run_skills",
-                "path": "/skills/media-asr/SKILL.md",
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(skills.status(), StatusCode::FORBIDDEN);
-
-    let traversal = app
-        .oneshot(request_with_json(
-            "/v1/read_bytes",
-            json!({
-                "namespace": "bot:tg:-1",
-                "run_id": "run_traversal",
-                "path": "/workspace/../etc/passwd",
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(traversal.status(), StatusCode::FORBIDDEN);
+    let request = json!({"path": "/skills/good/SKILL.md"});
+    let (status, body) = call(&app, "/v1/read_bytes", request).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "path_not_allowed");
 }
 
 #[cfg(unix)]
@@ -2540,7 +1900,7 @@ async fn read_bytes_rejects_symlink_escape() {
 
 #[tokio::test]
 async fn skills_dotenv_is_blocked_in_read_grep_and_masked_in_proot_without_creating_workspace() {
-    let mut state = test_state();
+    let state = test_state();
     let skills = state.skills_root.as_ref().unwrap().clone();
     fs::create_dir_all(skills.join("alpha/nested"))
         .await
@@ -2632,6 +1992,7 @@ async fn skills_dotenv_is_blocked_in_read_grep_and_masked_in_proot_without_creat
 
     #[cfg(unix)]
     {
+        let mut state = state;
         state.bash_sandbox.effective = BashSandboxMode::Proot;
         let common = common("skills-proot-ns", "run");
         let identity = valid_identity(&common);
@@ -2640,7 +2001,7 @@ async fn skills_dotenv_is_blocked_in_read_grep_and_masked_in_proot_without_creat
             &identity,
             "mask-check",
             "true",
-            &test_workspace(&state, &common.namespace),
+            &test_workspace(&state, "skills-proot-ns"),
             "/workspace",
         )
         .await
@@ -2656,19 +2017,6 @@ async fn skills_dotenv_is_blocked_in_read_grep_and_masked_in_proot_without_creat
             );
         }
         fs::remove_dir_all(cleanup.unwrap()).await.unwrap();
-        std::os::unix::fs::symlink(skills.join("alpha/.env"), skills.join("linked")).unwrap();
-        assert!(
-            shell_exec_target(
-                &state,
-                &identity,
-                "mask-check",
-                "true",
-                &ns_workspace,
-                "/workspace"
-            )
-            .await
-            .is_err()
-        );
     }
 }
 
@@ -2759,20 +2107,8 @@ async fn write_bytes_streams_binary_enforces_limits_and_cleans_up_on_error() {
     );
 
     // 0-byte file allowed
-    let empty_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/write_bytes")
-                .header("x-runtime-namespace", "wb-ns")
-                .header("x-runtime-run-id", "run-empty")
-                .header("x-runtime-path", "/workspace/.tg_media/empty.bin")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let empty = upload("wb-ns", "/workspace/.tg_media/empty.bin", Body::empty());
+    let empty_resp = app.clone().oneshot(empty).await.unwrap();
     assert_eq!(empty_resp.status(), StatusCode::OK);
     let empty_parsed: WriteBytesResponse =
         serde_json::from_slice(&to_bytes(empty_resp.into_body(), usize::MAX).await.unwrap())
@@ -2815,19 +2151,8 @@ async fn write_bytes_streams_binary_enforces_limits_and_cleans_up_on_error() {
     assert_eq!(tmp_count, 0);
 
     // Rejects /skills target
-    let skills_reject = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/write_bytes")
-                .header("x-runtime-namespace", "wb-ns")
-                .header("x-runtime-run-id", "run-skills")
-                .header("x-runtime-path", "/skills/escape.bin")
-                .body(Body::from("nope"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let skills = upload("wb-ns", "/skills/escape.bin", Body::from("nope"));
+    let skills_reject = app.oneshot(skills).await.unwrap();
     assert_eq!(skills_reject.status(), StatusCode::FORBIDDEN);
 }
 
