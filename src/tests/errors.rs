@@ -163,12 +163,19 @@ async fn second_writer_of_a_file_is_told_to_retry() {
     let (first, finish) = stalled_upload(&app, "ns", "a.txt", 10).await;
 
     let write = json!({"path": "a.txt", "content": "text"});
-    let (status, body) = call(&app, "/v1/write", write.clone()).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(body["code"], "destination_busy");
-    let (status, body) = call(&app, "/v1/reset", json!({})).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(body["code"], "namespace_active");
+    for (path, body, code, retry_after) in [
+        ("/v1/write", write.clone(), "destination_busy", Some("1")),
+        ("/v1/reset", json!({}), "namespace_active", None),
+    ] {
+        let request = request_in_ns(path, body);
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let header = response.headers().get(header::RETRY_AFTER);
+        assert_eq!(header.map(|value| value.to_str().unwrap()), retry_after);
+        let body = error_body(response).await;
+        assert_eq!(body["code"], code);
+        assert_eq!(body["retryable"], retry_after.is_some());
+    }
 
     drop(finish);
     assert_eq!(first.await.unwrap(), StatusCode::OK);
@@ -203,6 +210,7 @@ async fn unavailable_bash_tells_details_only_to_the_operator() {
         json!({
             "error": "bash unavailable: runtime cgroup topology is invalid",
             "code": "bash_unavailable",
+            "retryable": true,
         })
     );
     let response = app.oneshot(get_request("/v1/status")).await.unwrap();

@@ -5,13 +5,16 @@ use crate::{
     duration::parse_duration,
     error::ErrorCode,
     exec::{
-        BashHealth, CommandHandle, CommandOptions, CommandOutput, DotenvMaskKind, DotenvMaskSpec,
-        ExecSandboxSpec, ExecTarget, HostPaths, MAX_COMMAND_BYTES, ReadonlyPath, SupervisorError,
-        Termination, cleanup_directory, is_disk_full,
+        BashHealth, CommandHandle, CommandOptions, CommandOutput, CommandSlot, DotenvMaskKind,
+        DotenvMaskSpec, ExecSandboxSpec, ExecTarget, HostPaths, MAX_COMMAND_BYTES, ReadonlyPath,
+        SupervisorError, Termination, cleanup_directory, is_disk_full,
     },
-    fetch_policy::valid_policy_name,
-    identity::{RuntimeIdentity, command_jail_root},
-    metrics, runtime_env,
+    fetch_policy::{secret_header, valid_policy_name},
+    fetch_protocol::FetchCredentials,
+    identity::{Caller, RuntimeIdentity, command_jail_root},
+    metrics,
+    runtime_env::{self, SkillEnvLayer},
+    runtime_fetch_proxy::RuntimeFetchProxy,
     sandbox::ETC_PATHS,
     skills::hidden_paths,
     workspace_budget::RunningCommand,
@@ -26,10 +29,13 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use tokio::sync::{OwnedSemaphorePermit, watch};
+use tokio::sync::watch;
 
 /// PATH_MAX, which includes the terminating NUL.
 const MAX_CWD_BYTES: usize = 4096;
+/// Encoded as JSON, they have to fit into one frame of the protocol of the broker.
+const MAX_FETCH_CREDENTIALS_BYTES: usize = 8 * 1024;
+const MAX_FETCH_CREDENTIALS: usize = 16;
 
 /// Cancels a command when the request that waits for it is dropped, because its client has closed
 /// the connection.
@@ -78,7 +84,7 @@ pub(crate) struct RequestCommand {
     /// The one that really applies.
     pub(crate) fetch_policy: String,
     _running: RunningCommand,
-    _slot: OwnedSemaphorePermit,
+    _slot: CommandSlot,
 }
 
 impl RequestCommand {
@@ -131,6 +137,7 @@ impl RequestCommand {
             truncated: output.stdout_dropped_bytes > 0 || output.stderr_dropped_bytes > 0,
             stdout_dropped_bytes: output.stdout_dropped_bytes,
             stderr_dropped_bytes: output.stderr_dropped_bytes,
+            usage: output.usage,
             fetch_policy,
         })
     }
@@ -186,31 +193,8 @@ pub(crate) async fn start_command(
         .unwrap_or(options.timeout)
         .min(options.timeout);
     let timeout = options.timeout;
-    let mut fetch_proxy = state.fetch_proxy.clone();
-    if let Some(policy) = &req.fetch_policy {
-        if !valid_policy_name(policy) {
-            return Err(RuntimeError::new(
-                ErrorCode::InvalidArgument,
-                "fetch_policy must consist of at most 64 letters, digits, '-', '_' or '.'",
-            ));
-        }
-        fetch_proxy = fetch_proxy.with_policy(policy);
-    }
-    let mut internal_environment = state.fetch_proxy.shell_environment();
-    match state.sandbox().effective {
-        BashSandboxMode::Namespace => fetch_proxy = fetch_proxy.with_tunnels(),
-        BashSandboxMode::Proot => internal_environment.push(runtime_env::proot_variable()),
-        _ => {}
-    }
+    let (fetch_proxy, environment) = network_and_environment(state, req, runtime_identity)?;
     let fetch_policy = fetch_proxy.policy().to_string();
-    let environment = runtime_env::resolve_environment(
-        req.bash_env_version,
-        &req.env,
-        &req.skill_env,
-        &state.skill_snapshot,
-        internal_environment,
-    )
-    .map_err(RuntimeError::from)?;
     if !state.bash_health.is_ready() {
         return Err(bash_unavailable(&state.bash_health).with_source(state.bash_health.reason()));
     }
@@ -222,7 +206,7 @@ pub(crate) async fn start_command(
     })?;
 
     let slot = tokio::select! {
-        slot = supervisor.command_slot() => {
+        slot = supervisor.command_slot(runtime_identity.namespace_key(), options.background) => {
             slot.map_err(|error| supervisor_runtime_error(&state.bash_health, error))?
         }
         _ = canceled.wait_for(|canceled| *canceled) => {
@@ -290,6 +274,63 @@ pub(crate) async fn start_command(
     })
 }
 
+/// What a host program decides about a command, even if a model has written the command itself.
+pub(crate) fn network_and_environment(
+    state: &AppState,
+    req: &BashRequest,
+    runtime_identity: &RuntimeIdentity,
+) -> Result<(RuntimeFetchProxy, Vec<(String, String)>), RuntimeError> {
+    let caller = runtime_identity.caller();
+    let is_global = |layer: &SkillEnvLayer| matches!(layer, SkillEnvLayer::RuntimeGlobal { .. });
+    // These layers are secrets of the operator, and the command can print them.
+    if matches!(caller, Caller::Namespace(_)) && req.skill_env.iter().any(is_global) {
+        return Err(RuntimeError::new(
+            ErrorCode::Forbidden,
+            "a token for one namespace cannot use skill_env with the source runtime-global",
+        ));
+    }
+    let mut fetch_proxy = fetch_proxy(state, caller, req.fetch_policy.as_deref())?;
+    if let Some(credentials) = &req.fetch_credentials {
+        check_fetch_credentials(credentials)?;
+        fetch_proxy = fetch_proxy.with_credentials(credentials.clone());
+    }
+    let mut internal_environment = state.fetch_proxy.shell_environment();
+    match state.sandbox().effective {
+        BashSandboxMode::Namespace => fetch_proxy = fetch_proxy.with_tunnels(),
+        BashSandboxMode::Proot => internal_environment.push(runtime_env::proot_variable()),
+        _ => {}
+    }
+    let environment = runtime_env::resolve_environment(
+        req.bash_env_version,
+        &req.env,
+        &req.skill_env,
+        &state.skill_snapshot,
+        internal_environment,
+    )?;
+    Ok((fetch_proxy, environment))
+}
+
+/// The proxy with the policy of a command.
+pub(crate) fn fetch_proxy(
+    state: &AppState,
+    caller: &Caller,
+    requested_policy: Option<&str>,
+) -> Result<RuntimeFetchProxy, RuntimeError> {
+    check_policy_name(requested_policy)?;
+    let policy = caller.fetch_policy(requested_policy, state.fetch_proxy.policy())?;
+    Ok(state.fetch_proxy.clone().with_policy(policy))
+}
+
+pub(crate) fn check_policy_name(name: Option<&str>) -> Result<(), RuntimeError> {
+    if name.is_none_or(valid_policy_name) {
+        return Ok(());
+    }
+    Err(RuntimeError::new(
+        ErrorCode::InvalidArgument,
+        "fetch_policy must consist of at most 64 letters, digits, '-', '_' or '.'",
+    ))
+}
+
 /// Nobody receives this answer.
 fn caller_gone() -> RuntimeError {
     RuntimeError::internal("the caller closed the connection", "")
@@ -310,6 +351,36 @@ fn requested_timeout(req: &BashRequest) -> Result<Option<Duration>, RuntimeError
             invalid("timeout must be positive and look like 30 (seconds), 500ms, 1.5s, 2m or 1h30m")
         }
     }
+}
+
+fn check_fetch_credentials(credentials: &FetchCredentials) -> Result<(), RuntimeError> {
+    let invalid = |message| Err(RuntimeError::new(ErrorCode::InvalidArgument, message));
+    let bytes = credentials
+        .iter()
+        .map(|(name, value)| name.len() + value.expose_secret().len())
+        .sum::<usize>();
+    if credentials.len() > MAX_FETCH_CREDENTIALS || bytes > MAX_FETCH_CREDENTIALS_BYTES {
+        return invalid(format!(
+            "fetch_credentials can have at most {MAX_FETCH_CREDENTIALS} values, and at most \
+             {MAX_FETCH_CREDENTIALS_BYTES} bytes including the names"
+        ));
+    }
+    for (name, value) in credentials {
+        if !valid_policy_name(name) {
+            // The name is not repeated, it could be a value that was pasted by mistake.
+            return invalid(
+                "names in fetch_credentials must consist of at most 64 letters, digits, '-', '_' \
+                 or '.'"
+                    .to_string(),
+            );
+        }
+        if secret_header(value.expose_secret().as_bytes()).is_none() {
+            return invalid(format!(
+                "the value of {name} in fetch_credentials is not a header value"
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn prepare_bash_cwd(
@@ -364,7 +435,7 @@ fn supervisor_runtime_error(health: &BashHealth, error: SupervisorError) -> Runt
         SupervisorError::Unavailable(_) => {
             return bash_unavailable(health).with_source(error);
         }
-        SupervisorError::TooManyCommands => ErrorCode::TooManyCommands,
+        SupervisorError::TooManyCommands(_) => ErrorCode::TooManyCommands,
         SupervisorError::Busy(_) => {
             return RuntimeError::new(
                 ErrorCode::ResourcesExhausted,

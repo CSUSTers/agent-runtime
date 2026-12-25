@@ -1,6 +1,6 @@
 use crate::{
     fetch_policy::{NO_FETCH_POLICY, PUBLIC_POLICY},
-    fetch_protocol::ErrorCode,
+    fetch_protocol::{ErrorCode, FetchCredentials},
     runtime_security::RuntimeFetchSecurity,
     workspace_budget::WorkspaceBudget,
 };
@@ -108,6 +108,7 @@ fn output_error(error: io::Error) -> RuntimeFetchProxyError {
 pub struct RuntimeFetchProxy {
     inner: Arc<ProxyInner>,
     policy: Arc<str>,
+    credentials: FetchCredentials,
     tunnels: bool,
 }
 
@@ -146,6 +147,7 @@ impl RuntimeFetchProxy {
                 logged_probe: Mutex::new(None),
             }),
             policy: PUBLIC_POLICY.into(),
+            credentials: FetchCredentials::new(),
             tunnels: false,
         }
     }
@@ -153,6 +155,12 @@ impl RuntimeFetchProxy {
     /// The policy for the next commands. The broker rejects names that it does not know.
     pub fn with_policy(mut self, policy: &str) -> Self {
         self.policy = policy.into();
+        self
+    }
+
+    /// For the next commands. The broker ignores names that their policy does not use.
+    pub fn with_credentials(mut self, credentials: FetchCredentials) -> Self {
+        self.credentials = credentials;
         self
     }
 

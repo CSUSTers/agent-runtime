@@ -2,9 +2,10 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use axum::Router;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -44,6 +45,7 @@ pub mod serve;
 pub mod skills;
 #[cfg(test)]
 mod tests;
+mod tools;
 pub mod trace;
 pub mod workspace_budget;
 mod workspace_fs;
@@ -83,6 +85,10 @@ pub struct AppState {
     /// Takes the place of these two when bash could only be set up after the start.
     pub late_bash: Arc<OnceLock<(ResolvedSandbox, CommandSupervisor)>>,
     pub bash_health: BashHealth,
+    /// See [`config::RuntimeConfig::capabilities`].
+    pub capabilities: serde_json::Value,
+    /// What commands find in their `PATH`. Known after bash has worked once.
+    pub programs: Arc<OnceLock<Vec<&'static str>>>,
     pub fetch_proxy: RuntimeFetchProxy,
     pub require_fetch_for_readiness: bool,
     pub workspace_budget: WorkspaceBudget,
@@ -224,10 +230,15 @@ pub fn resolve_sandbox(
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct CommonRequest {
-    pub namespace: String,
+    /// Only optional with a token for one namespace.
+    #[serde(default)]
+    pub namespace: Option<String>,
     pub run_id: String,
     #[serde(default = "default_cwd")]
     pub cwd: String,
+    /// Everything else in the body. Such a request is refused.
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, IgnoredAny>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -356,6 +367,9 @@ pub struct BashRequest {
     /// Which sites the command can reach with `fetch`. `none` means no site at all.
     #[serde(default)]
     pub fetch_policy: Option<String>,
+    /// The broker adds them to requests of `fetch`. The command never sees them.
+    #[serde(default)]
+    pub fetch_credentials: Option<fetch_protocol::FetchCredentials>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -484,6 +498,8 @@ pub struct BashResponse {
     pub truncated: bool,
     pub stdout_dropped_bytes: u64,
     pub stderr_dropped_bytes: u64,
+    #[serde(flatten)]
+    pub usage: cgroup::CommandUsage,
     /// The policy that really applied, `none` if fetch is disabled.
     #[serde(default)]
     pub fetch_policy: String,
@@ -491,9 +507,6 @@ pub struct BashResponse {
 
 #[derive(Debug, Serialize)]
 pub struct StatusResponse {
-    /// 1: `/v1/list`, `/v1/stat`, `/v1/delete`, `/v1/move`, and reading and editing by line and
-    /// text.
-    pub file_api_version: u32,
     pub runtime_env: bool,
     pub bash_env_version: u32,
     pub ok: bool,
@@ -525,8 +538,6 @@ pub struct StatusResponse {
     pub fetch_ready: bool,
     /// Limits of the broker that are lower than those of the runtime.
     pub fetch_warning: String,
-    /// Older runtimes ignore `fetch_policy` in `/v1/bash` and lack this field.
-    pub fetch_policy_supported: bool,
     pub fetch_default_policy: String,
     pub supervisor_dumpable: bool,
     pub policy_version: String,

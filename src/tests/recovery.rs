@@ -41,6 +41,27 @@ async fn bash_recovers_when_the_self_check_passes() {
 }
 
 #[tokio::test]
+async fn capabilities_are_complete_after_bash_has_worked_once() {
+    let mut state = test_state();
+    state.max_output_chars = 1;
+    let supervisor = CommandSupervisor::test_direct().with_max_concurrent(3, SHORT);
+    state.command_supervisor = Some(supervisor);
+    let mut broken = state.clone();
+    break_sandbox(&mut broken);
+    let app = app(state.clone());
+
+    check_at_startup(&broken).await;
+    let (_, before) = get(&app, "/v1/capabilities").await;
+    assert_eq!(before, json!(null));
+
+    check_at_startup(&state).await;
+    let (_, after) = get(&app, "/v1/capabilities").await;
+    assert_eq!(after["commands"]["max_concurrent"], 3);
+    let programs = after["programs"].as_array().unwrap();
+    assert!(programs.contains(&json!("bash")), "{after}");
+}
+
+#[tokio::test]
 async fn persistent_failure_ends_the_maintenance_with_the_first_reason() {
     let mut state = test_state();
     break_sandbox(&mut state);

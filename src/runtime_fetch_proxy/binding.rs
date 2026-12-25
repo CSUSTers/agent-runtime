@@ -6,6 +6,7 @@ use crate::exec::ExecSandboxSpec;
 use crate::{
     fetch_limits::{DEFAULT_CONCURRENCY, DEFAULT_REQUESTS},
     fetch_policy::NO_FETCH_POLICY,
+    fetch_protocol::FetchCredentials,
     identity::namespace_storage_key,
     runtime_security::IssuedFetchCommand,
     workspace_budget::WorkspaceBudget,
@@ -29,6 +30,7 @@ pub(super) struct CommandContext {
     pub(super) namespace_key: String,
     pub(super) workspace_budget: WorkspaceBudget,
     pub(super) issued: Option<IssuedFetchCommand>,
+    pub(super) credentials: FetchCredentials,
     pub(super) broker_socket: Option<PathBuf>,
     pub(super) tunnels: bool,
     pub(super) session_permits: tokio::sync::Semaphore,
@@ -90,6 +92,7 @@ impl RuntimeFetchProxy {
                 namespace_key: namespace_storage_key(namespace),
                 workspace_budget: self.inner.workspace_budget.clone(),
                 issued,
+                credentials: self.credentials.clone(),
                 broker_socket,
                 tunnels: self.tunnels,
                 session_permits: tokio::sync::Semaphore::new(max_concurrency),

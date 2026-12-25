@@ -5,15 +5,21 @@ pub(crate) const MIN_SIGNING_KEY_BYTES: usize = 32;
 
 /// Signs with HMAC-SHA256.
 #[derive(Clone, Debug)]
-pub(super) struct SigningKey(hmac::Key);
+pub(crate) struct SigningKey(hmac::Key);
 
 impl SigningKey {
-    pub(super) fn new(key: impl AsRef<[u8]>) -> Result<Self, AuthError> {
+    pub(crate) fn new(key: impl AsRef<[u8]>) -> Result<Self, AuthError> {
         let key = key.as_ref();
         if key.len() < MIN_SIGNING_KEY_BYTES {
             return Err(AuthError::new(AuthErrorKind::InvalidSigningKey));
         }
         Ok(Self(hmac::Key::new(hmac::HMAC_SHA256, key)))
+    }
+
+    /// Another key for the purpose that `label` names. What one of them signs is worth nothing for
+    /// the other.
+    pub(crate) fn derive(&self, label: &[u8]) -> Self {
+        Self(hmac::Key::new(hmac::HMAC_SHA256, &self.sign(label)))
     }
 
     pub(super) fn sign(&self, message: &[u8]) -> [u8; 32] {

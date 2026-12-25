@@ -22,6 +22,7 @@ pub(super) fn routes() -> Vec<Route> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ListRequest {
     #[serde(default)]
     namespace: Option<String>,
@@ -44,6 +45,7 @@ struct ListResponse {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WorkspaceRequest {
     #[serde(default)]
     namespace: Option<String>,

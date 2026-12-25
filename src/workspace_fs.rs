@@ -260,7 +260,7 @@ fn reject_inexact(common: &CommonRequest, field: &str, path: &str) -> Result<(),
     Ok(())
 }
 
-fn resolve_exact(
+pub(crate) fn resolve_exact(
     state: &AppState,
     common: &CommonRequest,
     field: &str,

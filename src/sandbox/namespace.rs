@@ -7,7 +7,10 @@ use crate::{
     workspace_fs::JAILS_DIRECTORY,
 };
 use anyhow::{Context, ensure};
-use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
+use rustix::{
+    fs::{Mode, OFlags, mkdirat, open, openat},
+    net,
+};
 use std::{
     env,
     ffi::{CStr, CString},
@@ -18,7 +21,6 @@ use std::{
         unix::{
             ffi::OsStrExt,
             fs::{MetadataExt, PermissionsExt, symlink},
-            net::UnixDatagram,
         },
     },
     path::{Component, Path, PathBuf},
@@ -146,17 +148,35 @@ fn monitor_pid_one(pid: libc::pid_t, parent_close: &[i32]) -> ! {
 }
 
 /// Lets the processes of a command reach each other through 127.0.0.1 and ::1.
+///
+/// The ioctl SIOCSIFFLAGS would be shorter. But WSL before 3.1 watches it in its network mode
+/// `mirrored`, and breaks down completely if another process binds a port at the same moment.
 pub(crate) fn enable_loopback() -> io::Result<()> {
-    // This ioctl works with every kind of socket.
-    let socket = UnixDatagram::unbound()?;
-    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
-    request.ifr_name[0] = b'l' as libc::c_char;
-    request.ifr_name[1] = b'o' as libc::c_char;
-    request.ifr_ifru.ifru_flags = libc::IFF_UP as libc::c_short;
-    if unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCSIFFLAGS as _, &request) } != 0 {
-        return Err(io::Error::last_os_error());
+    let up = (libc::IFF_UP as u32).to_ne_bytes();
+    let mut request = Vec::from(32_u32.to_ne_bytes());
+    request.extend(libc::RTM_NEWLINK.to_ne_bytes());
+    request.extend(((libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16).to_ne_bytes());
+    // Sequence number and sender, then family and type of the interface
+    request.extend([0; 12]);
+    // The loopback interface is always the first one of a network namespace.
+    request.extend(1_i32.to_ne_bytes());
+    // The flags, and which of them change
+    request.extend([up, up].concat());
+
+    let socket = net::socket_with(
+        net::AddressFamily::NETLINK,
+        net::SocketType::RAW,
+        net::SocketFlags::CLOEXEC,
+        None,
+    )?;
+    net::send(&socket, &request, net::SendFlags::empty())?;
+    // A header of 16 bytes, then 0 or the negative number of the error
+    let mut answer = [0; 20];
+    net::recv(&socket, &mut answer, net::RecvFlags::empty())?;
+    match i32::from_ne_bytes([answer[16], answer[17], answer[18], answer[19]]) {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(-error)),
     }
-    Ok(())
 }
 
 fn mount(source: Option<&Path>, dst: &Path, flags: libc::c_ulong) -> io::Result<()> {

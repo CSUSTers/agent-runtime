@@ -5,27 +5,33 @@ async fn env_wire_rejections_are_safe_and_precede_launch() {
     let workspace = test_workspace(&state, "ns");
     let router = app(state);
     for (mut request, message) in [
-        (json!({"env":{"API_KEY":"synthetic-secret"}}), "runtime_env_version"),
+        (json!({"bash_env_version":2,"env":{"API_KEY":"synthetic-secret"}}), "runtime_env_version"),
         (json!({"bash_env_version":2}), "runtime_env_version"),
         (json!({"bash_env_version":1,"env":{"PATH":"synthetic-secret"}}), "runtime_env_reserved: PATH"),
         (json!({"bash_env_version":1,"env":{"synthetic-secret":"x"}}), "runtime_env_name"),
         (json!({"bash_env_version":1,"env":{"API_KEY":false}}), "runtime_env_request"),
         (json!({"bash_env_version":1,"skill_env":[{"source":"runtime-global","name":"missing","skill_sha256":"wrong"}]}), "runtime_env_skill"),
-        (json!({"bash_env_version":1,"skill_env":[{"source":"runtime-global","name":"missing","skill_sha256":"wrong","env":{"API_KEY":"synthetic-secret"}}]}), "runtime_env_request"),
         (json!({"bash_env_version":1,"skill_env":[{"source":"bot-local","name":"/absolute/path","env":{}}]}), "runtime_env_skill"),
-        (json!({"bash_env_version":1,"skill_env":[{"source":"inline","name":"s","env":{},"synthetic-secret":1}]}), "runtime_env_request"),
     ] {
         request["command"] = json!("echo must-not-run");
         let (status, body) = call(&router, "/v1/bash", request).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body, json!({"error":message,"code":message.split(':').next()}));
+        assert_eq!(body, json!({"error":message,"code":message.split(':').next(),"retryable":false}));
         assert!(!body.to_string().contains("synthetic-secret"));
+    }
+    for (field, message) in [("env", "unknown field `env`"), ("synthetic-secret", "request body has an unknown field")] {
+        let mut layer = json!({"source":"runtime-global","name":"missing","skill_sha256":"wrong"});
+        layer[field] = json!("synthetic-secret");
+        let request = json!({"command":"echo must-not-run","skill_env":[layer]});
+        let (status, body) = call(&router, "/v1/bash", request).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body, json!({"error":message,"code":"invalid_body","retryable":false}));
     }
     let response = router.clone().oneshot(Request::builder().method("POST").uri("/v1/bash")
         .header("content-type", "application/json")
         .body(Body::from(r#"{"namespace":"ns","run_id":"run","command":"echo no","bash_env_version":1,"env":{"API_KEY":"one","API_KEY":"synthetic-secret"}}"#)).unwrap()).await.unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(error_body(response).await, json!({"error":"runtime_env_request","code":"runtime_env_request"}));
+    assert_eq!(error_body(response).await, json!({"error":"runtime_env_request","code":"runtime_env_request","retryable":false}));
     for layer in [
         r#"{"source":"bot-local","source":"runtime-global","name":"s","env":{}}"#,
         r#"{"source":"bot-local","name":"s","name":"other","env":{}}"#,
@@ -37,7 +43,7 @@ async fn env_wire_rejections_are_safe_and_precede_launch() {
             .header("content-type", "application/json")
             .body(Body::from(body)).unwrap()).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(error_body(response).await, json!({"error":"runtime_env_request","code":"runtime_env_request"}));
+        assert_eq!(error_body(response).await, json!({"error":"runtime_env_request","code":"runtime_env_request","retryable":false}));
     }
     assert!(!workspace.exists());
 }
@@ -63,7 +69,6 @@ async fn env_http_capability_real_child_precedence_and_request_isolation() {
     let command = if cfg!(windows) { "set" } else { "env" };
     let (status, body) = call(&router, "/v1/bash", json!({
         "command":command,
-        "bash_env_version":1,
         "env":{"PRIORITY":"base", "NODE_ENV":"production", "HTTPS_PROXY":"http://proxy.invalid", "LITERAL_MARKER":"${HOME} $(echo not-executed) `id` \\n #literal"},
         "skill_env":[
             {"source":"inline", "name":"local", "env":{"PRIORITY":"local", "LOCAL_MARKER":"local-synthetic"}},

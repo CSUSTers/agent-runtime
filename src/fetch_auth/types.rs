@@ -185,7 +185,7 @@ impl fmt::Display for AuthError {
 
 impl std::error::Error for AuthError {}
 
-pub(super) fn unix_seconds(time: SystemTime) -> Result<i64, AuthError> {
+pub(crate) fn unix_seconds(time: SystemTime) -> Result<i64, AuthError> {
     let seconds = time
         .duration_since(UNIX_EPOCH)
         .map_err(|_| AuthError::new(AuthErrorKind::ClockBeforeUnixEpoch))?

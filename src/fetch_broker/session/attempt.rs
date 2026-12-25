@@ -113,8 +113,16 @@ where
     C: PinnedConnector,
 {
     let approved = approve(state, &request.target, rules, audit_progress).await?;
+    let credentials = rules
+        .credentials_for(&request.method, &request.target)
+        .map_err(|name| {
+            Failure::MissingCredential(format!(
+                "the fetch policy of this command needs the credential {name} for this site, but \
+                 the host program has not sent it in fetch_credentials"
+            ))
+        })?;
     let mut request = request.clone();
-    for (name, value) in rules.credentials_for(&request.method, &request.target) {
+    for (name, value) in credentials {
         audit_progress.record_added_header(name);
         request.headers.insert(name.clone(), value.clone());
     }

@@ -2,7 +2,7 @@
 
 ## 信任模型
 
-一个 runtime 只服务一个可信的宿主程序。拿到 token，就能读写所有工作区、执行命令。完整的说明见[信任模型](api.md#信任模型)。
+一个 runtime 只服务一个可信的宿主程序。拿到 `AGENT_RUNTIME_TOKEN`，就能读写所有工作区、执行命令。只应该访问一个工作区的程序，用宿主程序签发的 [namespace token](api.md#namespace-token)。用户电脑上通过 [MCP](api.md#mcp) 使用工具的程序也是这样，因为用户能读取它的配置。完整的说明见[信任模型](api.md#信任模型)。
 
 不可信的是命令本身：它们可能由模型生成，也可能受到外部内容的影响。沙箱的目标是，一条命令只能影响自己的工作区和自己的资源配额。
 
@@ -33,18 +33,22 @@ runtime 不会自己换成 proot。namespace 不可用时，bash 不可用，`/v
 | 秘密 | 谁能看到 |
 | --- | --- |
 | `AGENT_RUNTIME_TOKEN`、`AGENT_RUNTIME_ADMIN_TOKEN` | runtime 进程。命令看不到 runtime 的环境变量 |
-| skill 的 `.env` | runtime 进程。只有请求里用到这个 skill 时，变量才交给那条命令，之后命令就能读取和输出它们 |
+| namespace token | 拿到它的程序，到期之前都能使用。runtime 不保存它，只检查签名 |
+| skill 的 `.env` | runtime 进程。只有请求里用到这个 skill 时，变量才交给那条命令，之后命令就能读取和输出它们。用 namespace token 的请求不能用到它们 |
 | fetch 的密钥 | runtime 和 broker，命令看不到 |
-| fetch 策略里的凭据 | 只有 broker。命令能用它访问指定的站点，但是看不到值，除非网站把请求头原样返回，见[策略](fetch.md#策略) |
+| fetch 策略里用 `value_file` 的凭据 | 只有 broker。命令能用它访问指定的站点，但是看不到值，除非网站把请求头原样返回，见[策略](fetch.md#策略) |
+| 请求里的 `fetch_credentials` | 宿主程序、runtime 和 broker，runtime 只保留到命令结束。命令和上一行一样看不到值，见[每个用户自己的凭据](fetch.md#每个用户自己的凭据) |
 
 - 不要把秘密放进 skills 目录的其他文件、`AGENT_RUNTIME_SANDBOX_READONLY_PATHS` 或者镜像：所有命令都能读取。
 - skills 目录里只放 skill。
-- 日志、trace、审计和错误里没有 token、变量的值和请求正文。
+- 日志、trace、审计和错误里没有 token、凭据、变量的值和请求正文。
 
 ## 接受的风险
 
 - **数据可以发送到外网。** 默认的 `public` 策略允许访问所有公网地址，命令可以把工作区的内容发送出去。需要限制时，用带 `allow_hosts` 的[策略](fetch.md#策略)，或者把默认策略设成 `none`。允许的站点仍然可以接收数据。
 - **命令可以写满工作区所在的文件系统。** 配额不管命令写的文件，所以要给工作区一个大小固定的文件系统，见[存储](deployment.md#存储)。
-- **命令之间争用资源。** 同时运行的命令共用总上限。后台命令会长时间占用名额。
-- **同一个 namespace 的请求互相可见。** 它们共用一个工作区。
-- **端口没有加密。** 只对宿主程序开放，跨主机时在前面加 TLS。
+- **命令之间争用资源。** 同时运行的命令共用总上限。没有设置 `AGENT_RUNTIME_MAX_COMMANDS_PER_NAMESPACE` 时，一个 namespace 可以用完所有名额，其他 namespace 的命令只能排队，见[容量规划](deployment.md#容量规划)。
+- **同一个 namespace 的请求互相可见。** 它们共用工作区和后台命令，所以签发了 namespace token 之后，不要在这个 namespace 里运行带有秘密或者策略更宽的命令，见 [namespace token](api.md#namespace-token)。
+- **namespace token 不能单独作废。** 所以有效期要短，见 [namespace token](api.md#namespace-token)。
+- **工具的结果会影响模型。** 命令下载的内容和工作区里的文件可能含有写给模型的指令。通过 [MCP](api.md#mcp) 连接的程序往往还有别的工具，例如在用户的电脑上执行命令，runtime 的沙箱管不到它们。
+- **端口没有加密。** 只对宿主程序和拿到 namespace token 的程序开放，跨主机时在前面加 TLS。

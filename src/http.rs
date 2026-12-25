@@ -1,5 +1,8 @@
 use crate::{
-    AppState, CommonRequest, RuntimeError, error::ErrorCode, identity::RuntimeIdentity,
+    AppState, CommonRequest, RuntimeError,
+    cgroup::CommandUsage,
+    error::ErrorCode,
+    identity::{Caller, RuntimeIdentity},
     namespace_gate::NamespaceLease,
 };
 use axum::{
@@ -13,13 +16,17 @@ use std::{
 use tracing::{info, warn};
 
 mod auth;
-mod bash;
-mod exec;
-mod files;
-mod json;
+pub(crate) mod bash;
+mod capabilities;
+pub(crate) mod exec;
+pub(crate) mod files;
+pub(crate) mod json;
+mod mcp;
 mod metrics;
 mod skills;
 mod status;
+mod tokens;
+mod tools;
 mod workspace;
 mod workspaces;
 
@@ -40,6 +47,8 @@ pub(crate) struct TraceRecord {
     /// How a command ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) termination: Option<String>,
+    #[serde(flatten)]
+    pub(crate) usage: CommandUsage,
     /// The records of a background command have the same value. The audit of fetch uses it, too.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) command_id_hash: Option<String>,
@@ -47,18 +56,24 @@ pub(crate) struct TraceRecord {
     timestamp_ms: u128,
 }
 
-/// The endpoints that need the token.
-pub(crate) fn protected_routes() -> Vec<Route> {
+/// The endpoints for the main token and for tokens for one namespace.
+pub(crate) fn namespace_routes() -> Vec<Route> {
     [
         files::routes(),
         bash::routes(),
         exec::routes(),
+        tools::routes(),
+        mcp::routes(),
         workspace::routes(),
         skills::routes(),
-        status::routes(),
-        metrics::routes(),
+        capabilities::routes(),
     ]
     .concat()
+}
+
+/// The endpoints only for the main token.
+pub(crate) fn main_token_routes() -> Vec<Route> {
+    [status::routes(), metrics::routes(), tokens::routes()].concat()
 }
 
 /// The endpoints that need the admin token.
@@ -74,34 +89,36 @@ pub(crate) fn public_routes() -> Vec<Route> {
 
 pub(crate) fn app(state: AppState) -> Router {
     let state = Arc::new(state);
-    let mut router = Router::new();
-    for (path, handler) in protected_routes() {
-        router = router.route(path, handler);
-    }
-    // `route_layer` only covers the routes added so far, and leaves unknown paths at 404.
-    router = router
-        .method_not_allowed_fallback(method_not_allowed)
-        .route_layer(from_fn_with_state(state.clone(), auth::require_token));
+    // `route_layer` only covers the routes of its group, and leaves unknown paths at 404.
+    let mut router = group(public_routes())
+        .merge(
+            group(namespace_routes())
+                .route_layer(from_fn_with_state(state.clone(), auth::require_token)),
+        )
+        .merge(
+            group(main_token_routes())
+                .route_layer(from_fn_with_state(state.clone(), auth::require_main_token)),
+        );
     if state.admin_token.is_some() {
-        let mut admin = Router::new();
-        for (path, handler) in admin_routes() {
-            admin = admin.route(path, handler);
-        }
         router = router.merge(
-            admin
-                .method_not_allowed_fallback(method_not_allowed)
+            group(admin_routes())
                 .route_layer(from_fn_with_state(state.clone(), auth::require_admin_token)),
         );
     }
-    for (path, handler) in public_routes() {
-        router = router.route(path, handler);
-    }
     router
-        .method_not_allowed_fallback(method_not_allowed)
         .fallback(route_not_found)
         .layer(DefaultBodyLimit::max(state.max_json_body_bytes))
         .layer(from_fn_with_state(state.clone(), metrics::measure))
         .with_state(state)
+}
+
+fn group(routes: Vec<Route>) -> Router<Arc<AppState>> {
+    routes
+        .into_iter()
+        .fold(Router::new(), |router, (path, handler)| {
+            router.route(path, handler)
+        })
+        .method_not_allowed_fallback(method_not_allowed)
 }
 
 async fn route_not_found() -> RuntimeError {
@@ -120,6 +137,7 @@ async fn method_not_allowed() -> RuntimeError {
 async fn run_leased<T, F>(
     state: &AppState,
     common: &CommonRequest,
+    caller: Caller,
     op: &str,
     truncated: fn(&T) -> bool,
     operation: impl FnOnce(RuntimeIdentity, NamespaceLease) -> F,
@@ -127,7 +145,7 @@ async fn run_leased<T, F>(
 where
     F: Future<Output = Result<T, RuntimeError>>,
 {
-    let identity = RuntimeIdentity::from_common(common)?;
+    let identity = RuntimeIdentity::from_common(common, caller)?;
     let use_lease = state
         .namespace_gate
         .acquire_use(identity.namespace_key())
@@ -138,21 +156,21 @@ where
     state.last_use.record(state, &identity, &use_lease).await;
     let error = result.as_ref().err();
     let is_truncated = result.as_ref().is_ok_and(truncated);
-    let record = trace_record(common, op, start, error, is_truncated);
+    let record = trace_record(&identity, op, start, error, is_truncated);
     append_trace(state, record, error).await;
     result
 }
 
 pub(crate) fn trace_record(
-    common: &CommonRequest,
+    identity: &RuntimeIdentity,
     op: &str,
     start: Instant,
     err: Option<&RuntimeError>,
     truncated: bool,
 ) -> TraceRecord {
     TraceRecord {
-        run_id_hash: crate::hash(&common.run_id),
-        namespace_hash: crate::hash(&common.namespace),
+        run_id_hash: crate::hash(identity.run_id()),
+        namespace_hash: identity.namespace_key().to_string(),
         truncated,
         ..TraceRecord::new(op, start, err)
     }
@@ -192,6 +210,7 @@ impl TraceRecord {
             code: err.map(|e| e.code.as_str()).unwrap_or_default(),
             exit_code: None,
             termination: None,
+            usage: CommandUsage::default(),
             command_id_hash: None,
             truncated: false,
             timestamp_ms: SystemTime::now()

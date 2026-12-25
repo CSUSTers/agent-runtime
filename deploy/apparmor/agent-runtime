@@ -18,6 +18,8 @@ profile agent-runtime flags=(attach_disconnected,mediate_deleted) {
   network inet dgram,
   network inet6 stream,
   network inet6 dgram,
+  # Switches the loopback interface of a command on.
+  network netlink raw,
   network unix,
   signal (receive),
   signal (send) peer=agent-runtime,

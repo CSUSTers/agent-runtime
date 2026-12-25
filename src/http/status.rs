@@ -3,8 +3,6 @@ use crate::{AppState, StatusResponse, runtime_env};
 use axum::{Json, extract::State, http::StatusCode, routing::get};
 use std::{sync::Arc, time::UNIX_EPOCH};
 
-const FILE_API_VERSION: u32 = 1;
-
 pub(super) fn routes() -> Vec<Route> {
     vec![("/v1/status", get(status_handler))]
 }
@@ -71,7 +69,6 @@ async fn status_handler(State(state): State<Arc<AppState>>) -> Json<StatusRespon
     let bash_enabled = !state.bash_health.is_disabled();
     let bash_failure = state.bash_health.failure().filter(|_| bash_enabled);
     Json(StatusResponse {
-        file_api_version: FILE_API_VERSION,
         runtime_env: true,
         bash_env_version: runtime_env::BASH_ENV_VERSION,
         ok: readiness_errors.is_empty(),
@@ -100,7 +97,6 @@ async fn status_handler(State(state): State<Arc<AppState>>) -> Json<StatusRespon
         fetch_enabled: state.fetch_proxy.is_enabled(),
         fetch_ready: fetch.is_ok(),
         fetch_warning: fetch.unwrap_or_default(),
-        fetch_policy_supported: true,
         fetch_default_policy: state.fetch_proxy.policy().to_string(),
         supervisor_dumpable: supervisor_dumpable(),
         policy_version: state.fetch_proxy.policy_version().to_string(),

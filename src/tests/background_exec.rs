@@ -270,7 +270,7 @@ async fn idle_time_begins_when_the_command_runs() {
     let idle_timeout = Duration::from_millis(300);
     let mut state = test_state();
     let supervisor = CommandSupervisor::test_direct().with_max_concurrent(1, LIMIT);
-    let slot = supervisor.command_slot().await.unwrap();
+    let slot = supervisor.command_slot("other", false).await.unwrap();
     state.bash_health = supervisor.health();
     state.command_supervisor = Some(supervisor);
     state.execs = BackgroundExecs::new(ExecLimits {
@@ -304,19 +304,41 @@ async fn number_of_running_execs_is_limited() {
     let third = client.call("/v1/exec", json!({"command": "true"})).await;
     assert_error(&third, 429, "too_many_execs");
     let other = client.of_namespace("other");
-    other.start("sleep 1000").await;
-    // The commands of all namespaces and of /v1/bash count together.
+    // The last of the three slots is only for /v1/bash.
     let fourth = other.call("/v1/exec", json!({"command": "true"})).await;
     assert_error(&fourth, 429, "too_many_commands");
-    let bash = other.call("/v1/bash", json!({"command": "true"})).await;
-    assert_error(&bash, 429, "too_many_commands");
+    let bash = json!({"command": "echo short"});
+    assert_eq!(other.ok("/v1/bash", bash).await["stdout"], "short\n");
 
     client.ok("/v1/exec/stop", json!({"exec_id": first})).await;
     let replacement = client.start("echo works").await;
     assert_eq!(client.finish(&replacement).await.0, "works\n");
     // An exec that could not start does not count and is not listed.
-    assert_eq!(other.ids().await.len(), 1);
+    assert!(other.ids().await.is_empty());
     assert_eq!(client.ids().await.len(), 3);
+}
+
+#[tokio::test]
+async fn commands_of_one_namespace_are_limited_together() {
+    let mut state = test_state();
+    let supervisor = CommandSupervisor::test_direct()
+        .with_max_concurrent(4, Duration::from_millis(20))
+        .with_max_per_namespace(1);
+    state.bash_health = supervisor.health();
+    state.command_supervisor = Some(supervisor);
+    let client = Client::with_state(state);
+    let other = client.of_namespace("other");
+    let first = client.start("sleep 1000").await;
+
+    for path in ["/v1/bash", "/v1/exec"] {
+        let second = client.call(path, json!({"command": "true"})).await;
+        assert_error(&second, 429, "too_many_commands");
+        let error = second.1["error"].as_str().unwrap();
+        assert!(error.contains("this namespace"), "{error}");
+        other.ok(path, json!({"command": "true"})).await;
+    }
+    client.ok("/v1/exec/stop", json!({"exec_id": first})).await;
+    client.ok("/v1/bash", json!({"command": "true"})).await;
 }
 
 #[tokio::test]
@@ -524,6 +546,8 @@ async fn trace_has_a_record_for_the_start_and_one_for_the_end() {
     assert_eq!(end["op"], "exec_end");
     assert_eq!(end["termination"], "exited");
     assert_eq!(end["exit_code"], 7);
+    // Only a cgroup counts these.
+    assert!(end.get("cpu_ms").is_none() && end.get("memory_peak_bytes").is_none());
     assert_eq!(start["command_id_hash"], crate::hash(&id));
     assert_eq!(end["command_id_hash"], start["command_id_hash"]);
     assert_eq!(end["run_id_hash"], crate::hash("run"));

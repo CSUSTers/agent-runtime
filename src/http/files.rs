@@ -4,6 +4,7 @@ use crate::{
     ListResponse, MoveRequest, MoveResponse, ReadBytesRequest, ReadRequest, RuntimeError,
     StatRequest, StatResponse, TextResponse, WriteBytesResponse, WriteRequest,
     error::ErrorCode,
+    identity::Caller,
     workspace_fs::{
         WRITE_BYTES_DEFAULT_MAX_BYTES, WRITE_BYTES_HARD_MAX_BYTES, delete_path, edit_file,
         grep_files, list_files, move_path, open_workspace_file_stream, read_file, stat_file,
@@ -11,10 +12,10 @@ use crate::{
     },
 };
 use axum::{
-    Json,
+    Extension, Json,
     body::Body,
     extract::{RawQuery, State},
-    http::{HeaderMap, header},
+    http::{HeaderMap, HeaderName, header},
     response::Response,
     routing::post,
 };
@@ -38,11 +39,13 @@ pub(super) fn routes() -> Vec<Route> {
 
 async fn read_bytes_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     JsonBody(req): JsonBody<ReadBytesRequest>,
 ) -> Result<Response, RuntimeError> {
     run_leased(
         &state,
         &req.common,
+        caller,
         "read_bytes",
         |_| false,
         |identity, lease| open_workspace_file_stream(&state, &req, identity, lease),
@@ -52,17 +55,23 @@ async fn read_bytes_handler(
 
 async fn write_bytes_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     RawQuery(query): RawQuery,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Json<WriteBytesResponse>, RuntimeError> {
-    let parameters = Parameters::new(&headers, query.as_deref().unwrap_or_default());
+    let query = query.as_deref().unwrap_or_default();
+    let parameters = Parameters::new(&headers, query, &PARAMETERS)?;
     let common = CommonRequest {
-        namespace: parameters.required("namespace")?,
+        namespace: match caller {
+            Caller::Main => Some(parameters.required("namespace")?),
+            Caller::Namespace(_) => parameters.optional("namespace")?,
+        },
         run_id: parameters.required("run_id")?,
         cwd: parameters
             .optional("cwd")?
             .unwrap_or_else(crate::default_cwd),
+        unknown: Default::default(),
     };
     let path = parameters.required("path")?;
     let max_bytes = parse_max_bytes(parameters.optional("max_bytes")?)?;
@@ -84,6 +93,7 @@ async fn write_bytes_handler(
     run_leased(
         &state,
         &common,
+        caller,
         "write_bytes",
         |_| false,
         |identity, lease| {
@@ -103,20 +113,45 @@ async fn write_bytes_handler(
     .map(Json)
 }
 
-/// The parameters of a request whose body is a file. `run_id` is either the header
+/// The parameters of a request whose body has no place for them. `run_id` is either the header
 /// `x-runtime-run-id` or the query parameter `run_id`. The query is for clients that cannot send
 /// UTF-8 in headers.
-struct Parameters<'a> {
+pub(super) struct Parameters<'a> {
     headers: &'a HeaderMap,
     query: Vec<(Cow<'a, str>, Cow<'a, str>)>,
 }
 
+const PARAMETERS: [&str; 6] = [
+    "namespace",
+    "run_id",
+    "path",
+    "cwd",
+    "max_bytes",
+    "expected_sha256",
+];
+
 impl<'a> Parameters<'a> {
-    fn new(headers: &'a HeaderMap, query: &'a str) -> Self {
-        Self {
+    /// Header fields with an unknown name are refused. Unknown query parameters are ignored, because
+    /// proxies and other tools add some.
+    pub(super) fn new(
+        headers: &'a HeaderMap,
+        query: &'a str,
+        known: &[&str],
+    ) -> Result<Self, RuntimeError> {
+        let unknown = headers.keys().map(HeaderName::as_str).find(|header| {
+            header.starts_with("x-runtime-")
+                && !known.iter().any(|name| header_name(name) == *header)
+        });
+        if let Some(name) = unknown {
+            return Err(RuntimeError::new(
+                ErrorCode::InvalidArgument,
+                format!("unknown header {name}"),
+            ));
+        }
+        Ok(Self {
             headers,
             query: form_urlencoded::parse(query.as_bytes()).collect(),
-        }
+        })
     }
 
     fn required(&self, name: &str) -> Result<String, RuntimeError> {
@@ -132,11 +167,11 @@ impl<'a> Parameters<'a> {
     }
 
     /// A blank value counts as missing.
-    fn optional(&self, name: &str) -> Result<Option<String>, RuntimeError> {
+    pub(super) fn optional(&self, name: &str) -> Result<Option<String>, RuntimeError> {
         Ok(self.get(name)?.filter(|value| !value.trim().is_empty()))
     }
 
-    fn get(&self, name: &str) -> Result<Option<String>, RuntimeError> {
+    pub(super) fn get(&self, name: &str) -> Result<Option<String>, RuntimeError> {
         let header = header_name(name);
         let invalid = |problem: String| RuntimeError::new(ErrorCode::InvalidArgument, problem);
         let mut query = self.query.iter().filter(|(key, _)| key == name);
@@ -183,13 +218,15 @@ fn parse_max_bytes(raw: Option<String>) -> Result<u64, RuntimeError> {
     }
 }
 
-async fn read_handler(
+pub(crate) async fn read_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     JsonBody(req): JsonBody<ReadRequest>,
 ) -> Result<Json<TextResponse>, RuntimeError> {
     run_leased(
         &state,
         &req.common,
+        caller,
         "read",
         |response: &TextResponse| response.truncated,
         |identity, lease| read_file(&state, &req, identity, lease),
@@ -198,13 +235,15 @@ async fn read_handler(
     .map(Json)
 }
 
-async fn grep_handler(
+pub(crate) async fn grep_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     JsonBody(req): JsonBody<GrepRequest>,
 ) -> Result<Json<TextResponse>, RuntimeError> {
     run_leased(
         &state,
         &req.common,
+        caller,
         "grep",
         |response: &TextResponse| response.truncated,
         |identity, lease| grep_files(&state, &req, identity, lease),
@@ -213,14 +252,16 @@ async fn grep_handler(
     .map(Json)
 }
 
-async fn write_handler(
+pub(crate) async fn write_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     JsonBody(req): JsonBody<WriteRequest>,
 ) -> Result<Json<TextResponse>, RuntimeError> {
     let common = req.common.clone();
     run_leased(
         &state,
         &common,
+        caller,
         "write",
         |_| false,
         |identity, lease| write_file(&state, req, identity, lease),
@@ -229,14 +270,16 @@ async fn write_handler(
     .map(Json)
 }
 
-async fn edit_handler(
+pub(crate) async fn edit_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     JsonBody(req): JsonBody<EditRequest>,
 ) -> Result<Json<TextResponse>, RuntimeError> {
     let common = req.common.clone();
     run_leased(
         &state,
         &common,
+        caller,
         "edit",
         |_| false,
         |identity, lease| edit_file(&state, req, identity, lease),
@@ -245,13 +288,15 @@ async fn edit_handler(
     .map(Json)
 }
 
-async fn list_handler(
+pub(crate) async fn list_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     JsonBody(req): JsonBody<ListRequest>,
 ) -> Result<Json<ListResponse>, RuntimeError> {
     run_leased(
         &state,
         &req.common,
+        caller,
         "list",
         |response: &ListResponse| response.truncated,
         |identity, lease| list_files(&state, &req, identity, lease),
@@ -262,11 +307,13 @@ async fn list_handler(
 
 async fn stat_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     JsonBody(req): JsonBody<StatRequest>,
 ) -> Result<Json<StatResponse>, RuntimeError> {
     run_leased(
         &state,
         &req.common,
+        caller,
         "stat",
         |_| false,
         |identity, lease| stat_file(&state, &req, identity, lease),
@@ -277,11 +324,13 @@ async fn stat_handler(
 
 async fn delete_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     JsonBody(req): JsonBody<DeleteRequest>,
 ) -> Result<Json<DeleteResponse>, RuntimeError> {
     run_leased(
         &state,
         &req.common,
+        caller,
         "delete",
         |_| false,
         |identity, lease| delete_path(&state, &req, identity, lease),
@@ -292,11 +341,13 @@ async fn delete_handler(
 
 async fn move_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     JsonBody(req): JsonBody<MoveRequest>,
 ) -> Result<Json<MoveResponse>, RuntimeError> {
     run_leased(
         &state,
         &req.common,
+        caller,
         "move",
         |_| false,
         |identity, lease| move_path(&state, &req, identity, lease),

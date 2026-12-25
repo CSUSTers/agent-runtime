@@ -54,7 +54,7 @@ where
             handshake::authenticate(&mut reader, &mut writer, peer, &state),
         ) => result,
     };
-    let claims = match pre_auth {
+    let authenticated = match pre_auth {
         Ok(result) => result?,
         Err(_) => {
             state
@@ -64,7 +64,7 @@ where
             return Ok(());
         }
     };
-    let Some(claims) = claims else {
+    let Some((claims, credentials)) = authenticated else {
         return Ok(());
     };
     // Held until the end, also while the last frame waits for the client.
@@ -94,7 +94,7 @@ where
     let audit_progress = AuditProgress::new();
     let digest = Arc::new(Mutex::new(BodyDigest::default()));
     let admitted = match &session {
-        Ok(_) => review_request(&state, &claims, head).and_then(|request| {
+        Ok(_) => review_request(&state, &claims, &credentials, head).and_then(|request| {
             lease = Some(state.quotas.acquire(&claims).map_err(quota_failure)?);
             Ok(request)
         }),

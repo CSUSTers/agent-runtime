@@ -191,6 +191,7 @@ async fn silent_peer_is_closed_at_one_absolute_handshake_deadline() {
     let encoded_auth = encoded_client_frame(ClientFrame::Auth(AuthMetadata {
         protocol_version: FETCH_PROTOCOL_VERSION,
         token: valid_token(),
+        credentials: Default::default(),
     }))
     .await;
     client.write_all(&encoded_auth[..1]).await.unwrap();
@@ -473,6 +474,7 @@ async fn broker_accepts_only_runtime_peer_uid_gid_and_valid_internal_token() {
         &ClientFrame::Auth(AuthMetadata {
             protocol_version: FETCH_PROTOCOL_VERSION,
             token: SecretString::new("not-runtime-issued"),
+            credentials: Default::default(),
         }),
     )
     .await
@@ -508,6 +510,7 @@ async fn invalid_token_is_rejected_before_body_or_egress() {
         &ClientFrame::Auth(AuthMetadata {
             protocol_version: FETCH_PROTOCOL_VERSION,
             token: SecretString::new("not-a-token"),
+            credentials: Default::default(),
         }),
     )
     .await
@@ -647,6 +650,7 @@ async fn signed_request_body_cap_stops_egress_after_continue() {
         &ClientFrame::Auth(AuthMetadata {
             protocol_version: FETCH_PROTOCOL_VERSION,
             token: valid_token_with_limits(4, 32 * 1024 * 1024),
+            credentials: Default::default(),
         }),
     )
     .await
@@ -822,6 +826,7 @@ async fn exhausted_token_quota_is_rejected_before_body_or_egress() {
         &ClientFrame::Auth(AuthMetadata {
             protocol_version: FETCH_PROTOCOL_VERSION,
             token: valid_token_with_claims(2, 1, 8 * 1024 * 1024, 32 * 1024 * 1024),
+            credentials: Default::default(),
         }),
     )
     .await
@@ -1265,6 +1270,7 @@ async fn a_failed_audit_record_fails_only_its_own_request() {
         &ClientFrame::Auth(AuthMetadata {
             protocol_version: FETCH_PROTOCOL_VERSION,
             token: valid_token(),
+            credentials: Default::default(),
         }),
     )
     .await
@@ -1761,6 +1767,7 @@ async fn authenticate_client(client: &mut DuplexStream, token: SecretString) {
         &ClientFrame::Auth(AuthMetadata {
             protocol_version: FETCH_PROTOCOL_VERSION,
             token,
+            credentials: Default::default(),
         }),
     )
     .await

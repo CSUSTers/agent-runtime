@@ -1,13 +1,13 @@
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::{fs, net::Ipv4Addr};
 
-/// The address of this machine in a private network. The broker never connects to the loopback
+/// An address of this machine in a private network. The broker never connects to the loopback
 /// network, so only this one can be used for a local server.
 pub fn private_address() -> Option<Ipv4Addr> {
-    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
-    // Sends nothing.
-    socket.connect("192.0.2.1:9").ok()?;
-    match socket.local_addr().unwrap().ip() {
-        IpAddr::V4(address) if address.is_private() => Some(address),
-        _ => None,
-    }
+    let routes = fs::read_to_string("/proc/net/fib_trie").unwrap();
+    let lines: Vec<&str> = routes.lines().collect();
+    lines
+        .windows(2)
+        .filter(|pair| pair[1].trim() == "/32 host LOCAL")
+        .filter_map(|pair| pair[0].trim().strip_prefix("|-- ")?.parse().ok())
+        .find(Ipv4Addr::is_private)
 }

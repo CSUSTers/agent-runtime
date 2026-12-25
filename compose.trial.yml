@@ -1,0 +1,36 @@
+# To try the runtime without a clone of the repository, see README.md. Not for real use: this file has
+# no seccomp and AppArmor rules for the container, and if the host does not allow user namespaces, it
+# falls back to a weaker sandbox. docker-compose.yml is the one for real use.
+name: agent-runtime-trial
+
+services:
+  agent-runtime:
+    image: ${TRIAL_IMAGE:-ghcr.io/csusters/agent-runtime:latest-master}
+    init: true
+    environment:
+      AGENT_RUNTIME_TOKEN: ${AGENT_RUNTIME_TOKEN:?choose a token}
+      AGENT_RUNTIME_WORKSPACE_MAX_BYTES: 1073741824
+      AGENT_RUNTIME_CGROUP_MODE: delegated
+      AGENT_RUNTIME_BASH_SANDBOX: auto
+    pids_limit: 512
+    cpus: 2
+    mem_limit: 1g
+    memswap_limit: 1g
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - writable-cgroups=true
+      - systempaths=unconfined
+      - seccomp=unconfined
+      - apparmor=unconfined
+    healthcheck:
+      start_period: 30s
+      start_interval: 1s
+    ports:
+      - 127.0.0.1:${TRIAL_PORT:-8080}:8080
+    volumes:
+      - workspaces:/runtime/workspaces
+
+volumes:
+  workspaces:

@@ -98,6 +98,7 @@ async fn every_protocol_frame_round_trips_without_body_coalescing() {
         ClientFrame::Auth(AuthMetadata {
             protocol_version: 1,
             token: SecretString::new("top-secret"),
+            credentials: [("code-host".to_string(), SecretString::new("Bearer abc"))].into(),
         }),
         ClientFrame::BodyChunk(Bytes::from_static(b"abc")),
         ClientFrame::BodyEnd,
@@ -217,7 +218,19 @@ fn secrets_are_redacted_from_debug() {
     assert!(!format!("{token:?}").contains("never-print-this"));
     let frame = ClientFrame::Auth(AuthMetadata {
         protocol_version: 1,
+        credentials: [("code-host".to_string(), token.clone())].into(),
         token,
     });
     assert!(!format!("{frame:?}").contains("never-print-this"));
+}
+
+#[test]
+fn a_command_without_credentials_does_not_mention_them() {
+    let auth = AuthMetadata {
+        protocol_version: 1,
+        token: SecretString::new("token"),
+        credentials: Default::default(),
+    };
+    let encoded = serde_json::to_string(&auth).unwrap();
+    assert_eq!(encoded, r#"{"protocol_version":1,"token":"token"}"#);
 }

@@ -34,6 +34,16 @@ impl DirectExecStatus {
             Self::Payload(payload) => {
                 stream::iter([Ok(bytes::Bytes::from(payload.clone()))]).boxed()
             }
+            Self::Late(ready_after) => {
+                let end = EXEC_STARTUP_TIMEOUT + Duration::from_millis(100);
+                let ready = status::EXEC_STATUS_READY.to_vec();
+                stream::iter([(*ready_after, ready), (end - *ready_after, Vec::new())])
+                    .then(|(delay, bytes)| async move {
+                        tokio::time::sleep(delay).await;
+                        Ok(bytes::Bytes::from(bytes))
+                    })
+                    .boxed()
+            }
             Self::Pending => stream::pending().boxed(),
             Self::ReadError => stream::iter([Err(io::Error::other("injected"))]).boxed(),
         };

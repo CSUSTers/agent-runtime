@@ -170,6 +170,8 @@ pub(super) enum Failure {
     Quota(String),
     Audit,
     Policy(&'static str),
+    /// Like `Policy`, with a text that names the credential.
+    MissingCredential(String),
     Timeout(&'static str),
     Network(&'static str),
     Protocol,
@@ -181,7 +183,7 @@ impl Failure {
         match self {
             Self::Auth(_) | Self::Audit => ErrorCode::Auth,
             Self::Quota(_) => ErrorCode::Quota,
-            Self::Policy(_) => ErrorCode::Policy,
+            Self::Policy(_) | Self::MissingCredential(_) => ErrorCode::Policy,
             Self::Timeout(_) => ErrorCode::Timeout,
             Self::Network(_) | Self::Canceled(_) => ErrorCode::Network,
             Self::Protocol => ErrorCode::Protocol,
@@ -194,6 +196,9 @@ impl Failure {
             Self::Quota(reason) => format!("broker quota rejected the request: {reason}"),
             Self::Audit => "broker cannot write its audit log".to_string(),
             Self::Policy(reason) => format!("broker policy rejected the request: {reason}"),
+            Self::MissingCredential(reason) => {
+                format!("broker policy rejected the request: {reason}")
+            }
             Self::Timeout(DEADLINE) => "fetch timed out".to_string(),
             Self::Timeout(reason) => format!("fetch timed out: {reason}"),
             Self::Network(reason) => format!("broker upstream request failed: {reason}"),
@@ -209,7 +214,7 @@ impl Failure {
             | Self::Policy(reason)
             | Self::Timeout(reason)
             | Self::Network(reason) => Some(reason.to_string()),
-            Self::Quota(reason) => Some(reason.clone()),
+            Self::Quota(reason) | Self::MissingCredential(reason) => Some(reason.clone()),
         }
     }
 
@@ -218,7 +223,7 @@ impl Failure {
             Self::Auth(_) => Some(AuditRejectionReason::Authentication),
             Self::Quota(_) => Some(AuditRejectionReason::Quota),
             Self::Audit => Some(AuditRejectionReason::AuditUnavailable),
-            Self::Policy(_) => Some(AuditRejectionReason::Policy),
+            Self::Policy(_) | Self::MissingCredential(_) => Some(AuditRejectionReason::Policy),
             Self::Timeout(_) => Some(AuditRejectionReason::Timeout),
             Self::Network(_) => Some(AuditRejectionReason::Upstream),
             Self::Protocol => Some(AuditRejectionReason::Protocol),

@@ -5,7 +5,9 @@ use crate::{
     fetch_limits,
     fetch_policy::{PUBLIC_POLICY, valid_policy_name},
     fetch_protocol::{FETCH_PROTOCOL_VERSION, SecretString},
+    workspace_fs::WRITE_BYTES_HARD_MAX_BYTES,
 };
+use serde_json::json;
 use std::{
     cell::RefCell, collections::BTreeSet, fmt, io, net::SocketAddr, path::PathBuf, time::Duration,
 };
@@ -186,6 +188,7 @@ pub struct RuntimeConfig {
     pub command_timeout: Duration,
     /// By default as many as the parent cgroup has room for.
     pub max_concurrent_commands: Option<u64>,
+    pub max_commands_per_namespace: Option<u64>,
     /// How long a command waits for others to end before it is rejected.
     pub command_queue_timeout: Duration,
     pub exec_limits: ExecLimits,
@@ -417,6 +420,11 @@ impl RuntimeConfig {
                 "AGENT_RUNTIME_MAX_CONCURRENT_COMMANDS",
                 MAX_CONCURRENT_COMMANDS_LIMIT,
             )?,
+            max_commands_per_namespace: optional_number(
+                &get,
+                "AGENT_RUNTIME_MAX_COMMANDS_PER_NAMESPACE",
+                MAX_CONCURRENT_COMMANDS_LIMIT,
+            )?,
             command_queue_timeout: Duration::from_secs(bounded_nonnegative_number(
                 &get,
                 "AGENT_RUNTIME_COMMAND_QUEUE_SECS",
@@ -521,6 +529,46 @@ impl RuntimeConfig {
             private.extend([socket_path.as_path(), hmac_key_file.as_path()]);
         }
         readonly_paths::resolve(&mut self.sandbox_readonly_paths, &private)
+    }
+
+    /// The answer of `/v1/capabilities`, without what is only known when bash works.
+    pub fn capabilities(&self) -> serde_json::Value {
+        let mut capabilities = json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "max_output_chars": self.max_output_chars,
+            "files": {
+                "max_json_body_bytes": self.max_json_body_bytes,
+                "max_read_bytes": self.read_bytes_max_bytes,
+                "max_write_bytes": WRITE_BYTES_HARD_MAX_BYTES,
+            },
+        });
+        if self.namespace_max_bytes < self.workspace_max_bytes {
+            capabilities["files"]["namespace_max_bytes"] = json!(self.namespace_max_bytes);
+        }
+        if self.cgroup.is_some() {
+            capabilities["commands"] = json!({
+                "timeout_ms": self.command_timeout.as_millis(),
+                "queue_ms": self.command_queue_timeout.as_millis(),
+                "memory_bytes": self.command_limits.memory_max_bytes,
+                "processes": self.command_limits.pids_max,
+            });
+            if let Some(max) = self.max_commands_per_namespace {
+                capabilities["commands"]["max_per_namespace"] = json!(max);
+            }
+            capabilities["exec"] = json!({
+                "timeout_ms": self.exec_limits.timeout.as_millis(),
+                "max_per_namespace": self.exec_limits.max_per_namespace,
+                "output_bytes": self.exec_limits.output_bytes,
+                "retention_ms": self.exec_limits.retention.as_millis(),
+            });
+            if let Some(idle_timeout) = self.exec_limits.idle_timeout {
+                capabilities["exec"]["idle_timeout_ms"] = json!(idle_timeout.as_millis());
+            }
+        }
+        if let RuntimeFetchConfig::Enabled { default_policy, .. } = &self.fetch {
+            capabilities["fetch"] = json!({ "default_policy": default_policy });
+        }
+        capabilities
     }
 
     pub fn rlimits(&self, parent: &ParentLimits) -> RlimitSpec {

@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{fetch_policy::PUBLIC_POLICY, fetch_protocol::SecretString};
 use data_encoding::BASE64URL_NOPAD;
+use serde::{Serialize, de::DeserializeOwned};
 use std::time::SystemTime;
 
 /// An older broker ignores a policy that it does not know and allows everything. It rejects the
@@ -15,6 +16,33 @@ pub(crate) const PUBLIC_TOKEN_VERSION: u16 = 1;
 pub(crate) const POLICY_TOKEN_VERSION: u16 = 2;
 /// `{"alg":"HS256","typ":"JWT"}`
 const HEADER: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+
+impl SigningKey {
+    /// Returns a JSON web token.
+    pub(crate) fn issue_token(&self, claims: &impl Serialize) -> SecretString {
+        let claims = serde_json::to_vec(claims).expect("claims are plain data");
+        let signed = format!("{HEADER}.{}", BASE64URL_NOPAD.encode(&claims));
+        let signature = BASE64URL_NOPAD.encode(&self.sign(signed.as_bytes()));
+        SecretString::new(format!("{signed}.{signature}"))
+    }
+
+    /// Returns the claims. The caller has to check whether they have expired.
+    pub(crate) fn verify_token<T: DeserializeOwned>(&self, token: &str) -> Result<T, AuthError> {
+        let malformed = || AuthError::new(AuthErrorKind::MalformedToken);
+        let (signed, signature) = token.rsplit_once('.').ok_or_else(malformed)?;
+        let signature = BASE64URL_NOPAD
+            .decode(signature.as_bytes())
+            .map_err(|_| AuthError::new(AuthErrorKind::InvalidSignature))?;
+        self.verify(signed.as_bytes(), &signature)?;
+
+        let claims = signed
+            .strip_prefix(HEADER)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .and_then(|claims| BASE64URL_NOPAD.decode(claims.as_bytes()).ok())
+            .ok_or_else(malformed)?;
+        serde_json::from_slice(&claims).map_err(|_| malformed())
+    }
+}
 
 #[derive(Debug)]
 pub struct TokenIssuer {
@@ -29,10 +57,7 @@ impl TokenIssuer {
     }
 
     pub fn issue(&self, claims: &FetchClaims) -> SecretString {
-        let claims = serde_json::to_vec(claims).expect("claims are plain data");
-        let signed = format!("{HEADER}.{}", BASE64URL_NOPAD.encode(&claims));
-        let signature = BASE64URL_NOPAD.encode(&self.signing_key.sign(signed.as_bytes()));
-        SecretString::new(format!("{signed}.{signature}"))
+        self.signing_key.issue_token(claims)
     }
 }
 
@@ -55,23 +80,7 @@ impl TokenVerifier {
         token: &SecretString,
         now: SystemTime,
     ) -> Result<VerifiedClaims, AuthError> {
-        let malformed = || AuthError::new(AuthErrorKind::MalformedToken);
-        let (signed, signature) = token
-            .expose_secret()
-            .rsplit_once('.')
-            .ok_or_else(malformed)?;
-        let signature = BASE64URL_NOPAD
-            .decode(signature.as_bytes())
-            .map_err(|_| AuthError::new(AuthErrorKind::InvalidSignature))?;
-        self.signing_key.verify(signed.as_bytes(), &signature)?;
-
-        let claims = signed
-            .strip_prefix(HEADER)
-            .and_then(|rest| rest.strip_prefix('.'))
-            .and_then(|claims| BASE64URL_NOPAD.decode(claims.as_bytes()).ok())
-            .ok_or_else(malformed)?;
-        let claims: FetchClaims = serde_json::from_slice(&claims).map_err(|_| malformed())?;
-
+        let claims = self.signing_key.verify_token(token.expose_secret())?;
         self.validate_claims(claims, now)
     }
 

@@ -48,13 +48,15 @@ where
                 set_once(&mut raw, value[6..].to_string(), "--raw")?
             }
             value if value.starts_with('-') => {
-                return Err(usage(format!("unsupported option: {value}")));
+                return Err(usage(format!(
+                    "unsupported option: {value}, see fetch --help"
+                )));
             }
             value => positionals.push(value.to_string()),
         }
     }
     if positionals.is_empty() {
-        return Err(usage("missing URL"));
+        return Err(usage("missing URL, see fetch --help"));
     }
 
     let (explicit_method, url_index) =

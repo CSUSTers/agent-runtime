@@ -11,14 +11,14 @@ pub use header::{DEFAULT_USER_AGENT, HeaderPolicy};
 pub(crate) use redirect::is_followed;
 pub use redirect::{RedirectDecision, RedirectPolicy};
 pub use rules::{Policies, PolicyRules};
-pub(crate) use rules::{RuntimeUser, default_policies, load_policies};
+pub(crate) use rules::{RuntimeUser, default_policies, load_policies, secret_header};
 pub use target::{ApprovedTarget, ReviewedTarget, TargetHost, TargetPolicy};
 
 use http::{HeaderName, HeaderValue};
 use ipnet::IpNet;
 use std::{error::Error, fmt};
 
-/// Applies when neither the request nor the configuration names a policy.
+/// Applies when neither the request, its token nor the configuration names a policy.
 pub const PUBLIC_POLICY: &str = "public";
 /// No access to the network at all. The runtime enforces it, the broker never sees it.
 pub const NO_FETCH_POLICY: &str = "none";

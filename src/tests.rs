@@ -15,6 +15,8 @@ mod deletion;
 mod errors;
 #[cfg(unix)]
 mod exec_workspace;
+#[cfg(unix)]
+mod fetch_credentials;
 mod fetch_policy;
 mod file_management;
 mod file_replacement;
@@ -23,6 +25,7 @@ mod grep;
 mod health_endpoints;
 #[cfg(target_os = "linux")]
 mod late_set_up;
+mod mcp;
 mod metrics;
 mod namespace_lease;
 mod openapi;
@@ -42,6 +45,8 @@ mod skill_links;
 #[cfg(unix)]
 mod skills_visibility;
 mod text_ranges;
+mod tokens;
+mod tools;
 mod trace;
 #[cfg(unix)]
 mod workspaces;
@@ -52,7 +57,7 @@ use crate::{
     bash::start_bash,
     error::ErrorCode,
     fetch_protocol::SecretString,
-    identity::{RuntimeIdentity, command_jail_root},
+    identity::{Caller, RuntimeIdentity, command_jail_root},
     runtime_security::RuntimeFetchSecurity,
     scan::TRUNCATION_MARKER,
     workspace_fs::namespace_workspace,
@@ -156,7 +161,8 @@ async fn wait_until(what: &str, condition: impl Fn() -> bool) {
 }
 
 fn command_jail_path_under_test(root: &Path, common: &CommonRequest, command_id: &str) -> PathBuf {
-    let identity = RuntimeIdentity::from_common(common).expect("test identity must be valid");
+    let identity =
+        RuntimeIdentity::from_common(common, Caller::Main).expect("test identity must be valid");
     command_jail_root(root, &identity, command_id)
 }
 
@@ -197,6 +203,8 @@ fn test_state() -> AppState {
         command_supervisor: Some(command_supervisor),
         late_bash: Default::default(),
         bash_health,
+        capabilities: Default::default(),
+        programs: Default::default(),
         fetch_proxy,
         require_fetch_for_readiness: false,
         workspace_budget,
@@ -229,9 +237,10 @@ fn get_request(path: &str) -> Request<Body> {
 
 fn common(namespace: &str, run_id: &str) -> CommonRequest {
     CommonRequest {
-        namespace: namespace.to_string(),
+        namespace: Some(namespace.to_string()),
         run_id: run_id.to_string(),
         cwd: "/workspace".to_string(),
+        unknown: Default::default(),
     }
 }
 
@@ -240,7 +249,7 @@ fn test_workspace(state: &AppState, namespace: &str) -> PathBuf {
 }
 
 fn valid_identity(common: &CommonRequest) -> RuntimeIdentity {
-    RuntimeIdentity::from_common(common).expect("test identity must be valid")
+    RuntimeIdentity::from_common(common, Caller::Main).expect("test identity must be valid")
 }
 
 async fn run_bash_for_test(
@@ -1537,12 +1546,8 @@ async fn proot_target_does_not_bind_the_private_fetch_socket() {
     state.bash_sandbox.effective = BashSandboxMode::Proot;
     let socket = state.fetch_proxy.socket_path().unwrap().to_path_buf();
     let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let common = CommonRequest {
-        namespace: "socket-bind".to_string(),
-        run_id: "run-bind".to_string(),
-        cwd: "/workspace".to_string(),
-    };
-    let cwd = test_workspace(&state, &common.namespace);
+    let common = common("socket-bind", "run-bind");
+    let cwd = test_workspace(&state, "socket-bind");
     fs::create_dir_all(&cwd).await.unwrap();
 
     let identity = valid_identity(&common);
@@ -1570,11 +1575,7 @@ async fn spawned_shell_receives_approved_environment_without_host_secrets() {
     let mut state = test_state();
     state.max_output_chars = 16 * 1024;
     let req = BashRequest {
-        common: CommonRequest {
-            namespace: "environment".to_string(),
-            run_id: "run-environment".to_string(),
-            cwd: "/workspace".to_string(),
-        },
+        common: common("environment", "run-environment"),
         command: if cfg!(windows) {
             "set".to_string()
         } else {
@@ -1586,6 +1587,7 @@ async fn spawned_shell_receives_approved_environment_without_host_secrets() {
         env: Default::default(),
         skill_env: Vec::new(),
         fetch_policy: None,
+        fetch_credentials: None,
     };
 
     let response = run_bash_for_test(&state, &req).await.unwrap();
@@ -1687,6 +1689,7 @@ async fn bash_fails_closed_when_cgroup_supervisor_is_unavailable() {
         json!({
             "error": "bash unavailable: cgroup v2 delegation is not ready",
             "code": "bash_unavailable",
+            "retryable": true,
         })
     );
 }
@@ -1732,6 +1735,7 @@ async fn live_bash_health_fuse_updates_status_and_rejects_new_commands() {
         json!({
             "error": "bash unavailable: runtime is shutting down",
             "code": "bash_unavailable",
+            "retryable": true,
         })
     );
 }
@@ -1747,11 +1751,7 @@ async fn bash_concurrently_drains_and_truncates_large_streams() {
         "yes stdout | head -c 262144 & yes stderr | head -c 262144 >&2 & wait; exit 7"
     };
     let req = BashRequest {
-        common: CommonRequest {
-            namespace: "bot:tg:-1".to_string(),
-            run_id: "run_large_output".to_string(),
-            cwd: "/workspace".to_string(),
-        },
+        common: common("bot:tg:-1", "run_large_output"),
         command: command.to_string(),
         timeout: "8s".to_string(),
         timeout_ms: None,
@@ -1759,6 +1759,7 @@ async fn bash_concurrently_drains_and_truncates_large_streams() {
         env: Default::default(),
         skill_env: Vec::new(),
         fetch_policy: None,
+        fetch_credentials: None,
     };
 
     let response = timeout(Duration::from_secs(10), run_bash_for_test(&state, &req))
@@ -1825,11 +1826,7 @@ async fn bash_blocks_setsid_process_group_escape() {
     let state = test_state();
     let pid_file = test_workspace(&state, "bot:tg:-1").join("escaped-session.pid");
     let req = BashRequest {
-        common: CommonRequest {
-            namespace: "bot:tg:-1".to_string(),
-            run_id: "run_setsid_escape".to_string(),
-            cwd: "/workspace".to_string(),
-        },
+        common: common("bot:tg:-1", "run_setsid_escape"),
         command: "setsid --fork --wait sh -c 'echo $$ > escaped-session.pid; exec sleep 30'"
             .to_string(),
         timeout: String::new(),
@@ -1838,6 +1835,7 @@ async fn bash_blocks_setsid_process_group_escape() {
         env: Default::default(),
         skill_env: Vec::new(),
         fetch_policy: None,
+        fetch_credentials: None,
     };
 
     let result = run_bash_for_test(&state, &req).await;
@@ -2205,7 +2203,7 @@ async fn skills_dotenv_is_blocked_in_read_grep_and_masked_in_proot_without_creat
             &identity,
             "mask-check",
             "true",
-            &test_workspace(&state, &common.namespace),
+            &test_workspace(&state, "skills-proot-ns"),
             "/workspace",
         )
         .await

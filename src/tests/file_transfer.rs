@@ -134,6 +134,24 @@ async fn upload_parameters_can_have_any_language() {
     }
 }
 
+#[tokio::test]
+async fn unknown_upload_header_is_refused_but_not_an_unknown_query_parameter() {
+    let state = test_state();
+    let workspace = test_workspace(&state, "ns");
+    let app = app(state);
+    let uri = "/v1/write_bytes?namespace=ns&run_id=run&path=a.txt&utm_source=x&trace=1";
+    // The name of the parameter is spelled like in the query.
+    for name in ["x-runtime-foo", "x-runtime-max_bytes"] {
+        let (status, body) = upload_with(&app, uri, &[(name, b"my-secret")]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "invalid_argument");
+        assert_eq!(body["error"], format!("unknown header {name}"));
+        assert!(!workspace.exists());
+    }
+    let (status, body) = upload_with(&app, uri, &[("x-request-id", b"1")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
 /// Sends one chunk and then nothing.
 fn stalled_body() -> Body {
     let first = futures_util::stream::iter([Ok::<_, std::io::Error>("first")]);

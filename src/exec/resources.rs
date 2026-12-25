@@ -1,4 +1,4 @@
-use super::{BashHealth, CommandCgroup, supervision};
+use super::{BashHealth, CommandCgroup, CommandUsage, supervision};
 use crate::runtime_fetch_proxy::CommandLifecycleLease;
 use std::{
     collections::VecDeque,
@@ -34,9 +34,10 @@ impl CommandResources {
         }
     }
 
-    /// Ends the command and removes everything. An error means that a process of the command may
-    /// still run; bash is unavailable then. Other failures are only logged and tried again later.
-    pub(super) async fn finish(&mut self, health: &BashHealth) -> Result<(), String> {
+    /// Ends the command, removes everything and returns what the command has used. An error means
+    /// that a process of the command may still run; bash is unavailable then. Other failures are
+    /// only logged and tried again later.
+    pub(super) async fn finish(&mut self, health: &BashHealth) -> Result<CommandUsage, String> {
         if let Some(lifecycle) = &self.lifecycle {
             lifecycle.request_revoke();
         }
@@ -47,7 +48,9 @@ impl CommandResources {
         self.drain_fetch_sessions().await;
         killed?;
 
-        let name = self.cgroup.as_ref().map(|cgroup| cgroup.name().to_string());
+        let cgroup = self.cgroup.as_ref();
+        let usage = cgroup.map(CommandCgroup::usage).unwrap_or_default();
+        let name = cgroup.map(|cgroup| cgroup.name().to_string());
         if let Err(error) = self.remove().await {
             tracing::warn!(%error, "command cleanup is incomplete and will be tried again");
         }
@@ -56,7 +59,7 @@ impl CommandResources {
         {
             tracing::info!(command_cgroup = %name, "command_cgroup_cleanup_complete");
         }
-        Ok(())
+        Ok(usage)
     }
 
     async fn kill(&mut self) -> Result<(), String> {

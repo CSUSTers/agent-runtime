@@ -102,6 +102,35 @@ fn characters_are_never_split() {
 }
 
 #[test]
+fn what_is_cut_off_comes_with_the_next_read() {
+    let output = LiveOutput::new(1000);
+    let parts = [(Stdout, "a汉é"), (Stderr, "error 😀"), (Stdout, "end")];
+    for (stream, text) in parts {
+        output.push(stream, text.as_bytes());
+    }
+    // A character has at most 4 bytes.
+    for limit in 4..30 {
+        let mut cursor = OutputCursor::default();
+        let mut texts = [String::new(), String::new()];
+        let mut has_more = true;
+        while has_more {
+            let mut read = output.read(cursor, true, true).unwrap();
+            has_more = read.truncate(limit);
+            let mut len = 0;
+            for (stream, chunk) in chunks(&read) {
+                len += chunk.len();
+                // The chunks keep their order, so the first one is complete before the second.
+                texts[stream as usize].push_str(&chunk);
+                assert!(stream == Stdout || texts[0].starts_with("a汉é"), "{limit}");
+            }
+            assert!((1..=limit).contains(&len), "{limit}: {len}");
+            cursor = read.next;
+        }
+        assert_eq!(texts, ["a汉éend", "error 😀"], "{limit}");
+    }
+}
+
+#[test]
 fn first_bytes_of_a_character_wait_for_the_others_only_in_text() {
     let output = LiveOutput::new(1000);
     let start = OutputCursor::default();

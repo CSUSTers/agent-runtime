@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Starts both compose files as docs/deployment.md and docs/fetch.md describe, uses the runtime like
-# a client, and removes everything again. Needs Docker, curl, jq and access to https://example.com.
+# Starts the compose files as README.md, docs/deployment.md and docs/fetch.md describe, uses the
+# runtime like a client, and removes everything again. Needs Docker, curl, jq, Python, Node.js 22.18
+# or newer and access to https://example.com.
 #
 #   scripts/test-compose.sh [project name]
 #
-# It creates only containers, networks and volumes of its own project. The environment can contain
-# DEPLOY_APPARMOR_PROFILE. If DEPLOY_RUNTIME_IMAGE and DEPLOY_BROKER_IMAGE name existing images, it
-# uses them and builds nothing.
+# It creates only containers, networks and volumes of its own projects. The environment can contain
+# DEPLOY_APPARMOR_PROFILE, and DEPLOY_EXTRA_PACKAGES=python3 to check that commands can use a package
+# that was added to the image. If DEPLOY_RUNTIME_IMAGE and DEPLOY_BROKER_IMAGE name existing images,
+# it uses them and builds nothing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -19,20 +21,29 @@ export DEPLOY_FETCH_DIR=$directory/fetch
 # The name of an interface has at most 15 characters, and a process number up to 7.
 export DEPLOY_FETCH_BRIDGE=br-ar-$$
 token=$(openssl rand -hex 32)
+export AGENT_RUNTIME_TOKEN=$token
 
 compose() { docker compose -p "$project" -f docker-compose.yml -f docker-compose.fetch.yml "$@"; }
+trial() {
+  TRIAL_IMAGE=${DEPLOY_RUNTIME_IMAGE:-agent-runtime} TRIAL_PORT=0 \
+    docker compose -p "$project-trial" -f compose.trial.yml "$@"
+}
 
-if [ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$project")" ]; then
-  echo "the project $project exists already" >&2
-  exit 1
-fi
+for name in "$project" "$project-trial"; do
+  if [ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$name")" ]; then
+    echo "the project $name exists already" >&2
+    exit 1
+  fi
+done
 
 finish() {
   status=$?
   if [ "$status" != 0 ]; then
     compose logs --no-color --tail 50 || true
+    trial logs --no-color --tail 50 || true
   fi
   compose down --volumes || true
+  trial down --volumes || true
   rm -f -- "$directory/runtime.env" "$directory/broker.env" "$directory/fetch/hmac.key"
   rmdir -- "$directory/fetch" "$directory"
   exit "$status"
@@ -78,6 +89,9 @@ start() {
 
 start
 expect 'a command runs in the workspace' '.exit_code == 0 and .stdout == "/workspace\n"' "$(run pwd)"
+if [ "${DEPLOY_EXTRA_PACKAGES:-}" = python3 ]; then
+  expect 'a command uses an extra package' '.stdout == "42\n"' "$(run 'python3 -c "print(6 * 7)"')"
+fi
 expect 'a file is written' '.ok' \
   "$(api /v1/write '{"namespace": "test", "run_id": "1", "path": "a.txt", "content": "hello"}')"
 expect 'commands and file endpoints see the same file' '.stdout == "hello"' "$(run 'cat a.txt')"
@@ -89,7 +103,17 @@ audit=$(docker run --rm --user 0:0 -v "${project}_fetch-audit:/audit:ro" "$DEPLO
 expect 'the audit file contains both requests' '[.[] | select(.event == "completion")] | length == 2' \
   "$(jq -s . <<< "$audit")"
 
+for example in 'python3 examples/python/agent.py' 'node examples/typescript/agent.ts'; do
+  expect "$example finishes its task" '. == "The sum is 42."' \
+    "$(AGENT_RUNTIME_URL="http://$address" $example | tail -n 1 | jq -R .)"
+done
+
 compose restart agent-runtime
 start
 expect 'the workspace survives a restart' '.stdout == "hello"' "$(run 'cat a.txt')"
+
+trial up -d --wait --wait-timeout 120
+address=$(trial port agent-runtime 8080)
+expect 'the trial start runs a command' '.text == "/workspace\n"' \
+  "$(api /v1/tools/call '{"namespace": "test", "run_id": "1", "name": "bash", "arguments": {"command": "pwd"}}')"
 echo 'all checks passed'

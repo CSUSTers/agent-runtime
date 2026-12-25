@@ -6,8 +6,9 @@
 use agent_runtime::{
     config::FetchClaimLimits,
     fetch_protocol::{
-        BrokerFrame, BrokerHello, ClientFrame, FETCH_PROTOCOL_VERSION, FetchRequestHead,
-        FetchResponseEnd, FetchResponseHead, read_client_frame, write_broker_frame,
+        BrokerFrame, BrokerHello, ClientFrame, FETCH_PROTOCOL_VERSION, FetchCredentials,
+        FetchRequestHead, FetchResponseEnd, FetchResponseHead, read_client_frame,
+        write_broker_frame,
     },
     runtime_fetch_proxy::{CommandControlPacket, CommandLaunch, RuntimeFetchProxy},
     runtime_security::RuntimeFetchSecurity,
@@ -43,6 +44,12 @@ impl Command {
 
     pub fn with_policy(policy: &str) -> Self {
         Self::create(2, 20, 8 * 1024 * 1024, |proxy| proxy.with_policy(policy))
+    }
+
+    pub fn with_credentials(policy: &str, credentials: FetchCredentials) -> Self {
+        Self::create(2, 20, 8 * 1024 * 1024, |proxy| {
+            proxy.with_policy(policy).with_credentials(credentials)
+        })
     }
 
     /// Like a command in the namespace sandbox.

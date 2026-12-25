@@ -129,7 +129,6 @@ pub(super) struct StartupStatus {
     pub(super) timeout: Duration,
 }
 
-/// Reads until the end, because only that shows that the target has replaced the launcher.
 pub async fn await_exec_status<R>(
     reader: &mut R,
     deadline: Duration,
@@ -137,31 +136,29 @@ pub async fn await_exec_status<R>(
 where
     R: AsyncRead + Unpin,
 {
-    tokio::time::timeout(deadline, read_to_eof(reader))
-        .await
-        .map_err(|_| ExecStartupChannelError::Timeout)?
+    read_exec_status(reader, &mut Vec::new(), deadline).await
 }
 
-async fn read_to_eof<R>(reader: &mut R) -> Result<ExecStartupOutcome, ExecStartupChannelError>
+/// Reads until the end, because only that shows that the target has replaced the launcher. After a
+/// timeout this can be called again: `payload` has what was read until then.
+pub(super) async fn read_exec_status<R>(
+    reader: &mut R,
+    payload: &mut Vec<u8>,
+    deadline: Duration,
+) -> Result<ExecStartupOutcome, ExecStartupChannelError>
 where
     R: AsyncRead + Unpin,
 {
-    let mut payload = [0_u8; EXEC_STATUS_READ_BYTES];
-    let mut length = 0_usize;
-    loop {
-        if length == payload.len() {
-            return Err(ExecStartupChannelError::Malformed);
-        }
-        let count = reader
-            .read(&mut payload[length..])
-            .await
-            .map_err(ExecStartupChannelError::ReadFailed)?;
-        if count == 0 {
-            break;
-        }
-        length += count;
-    }
-    decode_payload(&payload[..length])
+    let mut reader = reader.take(EXEC_STATUS_READ_BYTES as u64);
+    let read_to_eof = async {
+        while reader.read_buf(payload).await? > 0 {}
+        Ok(())
+    };
+    tokio::time::timeout(deadline, read_to_eof)
+        .await
+        .map_err(|_| ExecStartupChannelError::Timeout)?
+        .map_err(ExecStartupChannelError::ReadFailed)?;
+    decode_payload(payload)
 }
 
 fn decode_payload(payload: &[u8]) -> Result<ExecStartupOutcome, ExecStartupChannelError> {

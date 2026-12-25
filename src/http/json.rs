@@ -1,7 +1,7 @@
 use crate::{AppState, RuntimeError, error::ErrorCode};
 use axum::{
     BoxError, Json,
-    body::Body,
+    body::{Body, Bytes},
     extract::{FromRequest, Request, rejection::JsonRejection},
     http::StatusCode,
 };
@@ -11,29 +11,63 @@ use std::{error::Error, iter, sync::Arc, time::Duration};
 use tokio::time::{error::Elapsed, timeout};
 use tracing::info;
 
-/// Fields that hold environment variables. Every problem in them is `runtime_env_request`.
+/// Fields that hold environment variables. Every problem in them except for an unknown field is
+/// `runtime_env_request`.
 const ENVIRONMENT_FIELDS: [&str; 3] = ["bash_env_version", "env", "skill_env"];
+
+/// No request has that many. Each of them can need a hundred times more memory than its text.
+const MAX_VALUES: usize = 10_000;
 
 type DataError = serde_path_to_error::Error<serde_json::Error>;
 
 /// A JSON request body. Unlike `axum::Json`, a rejected body is reported like any other error,
 /// and the message never repeats a value of the body: it can be a secret.
-pub(super) struct JsonBody<T>(pub(super) T);
+pub(crate) struct JsonBody<T>(pub(crate) T);
 
 impl<T: DeserializeOwned> FromRequest<Arc<AppState>> for JsonBody<T> {
     type Rejection = RuntimeError;
 
     async fn from_request(request: Request, state: &Arc<AppState>) -> Result<Self, RuntimeError> {
         let path = request.uri().path().to_string();
-        let idle_timeout = state.transfer_idle_timeout;
-        let request = request.map(|body| with_idle_timeout(body, idle_timeout));
-        let error = match Json::from_request(request, state).await {
-            Ok(Json(value)) => return Ok(Self(value)),
-            Err(rejection) => rejection_error(&rejection, state),
-        };
-        info!(%path, code = error.code.as_str(), error = %error.message, "request body rejected");
-        Err(error)
+        let result = read(request, state).await;
+        result.map(Self).inspect_err(|error| {
+            info!(%path, code = error.code.as_str(), error = %error.message, "request body rejected");
+        })
     }
+}
+
+async fn read<T: DeserializeOwned>(
+    request: Request,
+    state: &Arc<AppState>,
+) -> Result<T, RuntimeError> {
+    let refused = |rejection: JsonRejection| rejection_error(&rejection, state);
+    let (parts, body) = request.into_parts();
+    let body = with_idle_timeout(body, state.transfer_idle_timeout);
+    let body = Bytes::from_request(Request::from_parts(parts.clone(), body), state).await;
+    let body = body.map_err(|rejection| refused(rejection.into()))?;
+    check_values(&body)?;
+    let request = Request::from_parts(parts, body.into());
+    let Json(value) = Json::from_request(request, state).await.map_err(refused)?;
+    Ok(value)
+}
+
+/// Refuses a JSON text with very many values before they are read.
+pub(crate) fn check_values(text: &[u8]) -> Result<(), RuntimeError> {
+    let (mut values, mut in_string, mut is_escaped) = (0, false, false);
+    for byte in text {
+        match byte {
+            _ if is_escaped => is_escaped = false,
+            b'\\' => is_escaped = true,
+            b'"' => in_string = !in_string,
+            b'[' | b'{' | b',' if !in_string => values += 1,
+            _ => {}
+        }
+    }
+    if values > MAX_VALUES {
+        let message = format!("more than {MAX_VALUES} values in one request");
+        return Err(RuntimeError::new(ErrorCode::InvalidBody, message));
+    }
+    Ok(())
 }
 
 /// The body fails with `Elapsed` when no data arrives for `idle_timeout`.
@@ -87,14 +121,22 @@ fn data_error(error: Option<&DataError>) -> RuntimeError {
         return invalid("request body has an invalid field".to_string());
     };
     let path = error.path().to_string();
-    let field = path.split(['.', '[']).next().unwrap_or_default();
-    if ENVIRONMENT_FIELDS.contains(&field) {
-        return RuntimeError::new(ErrorCode::RuntimeEnvRequest, "runtime_env_request");
-    }
+    // A dot is followed by a name that the caller has chosen. It could be a secret, too.
+    let path = path.split('.').next().unwrap_or_default();
+    let field = path.split('[').next().unwrap_or_default();
     let text = error.inner().to_string();
     let text = text
         .rsplit_once(" at line ")
         .map_or(&*text, |(text, _)| text);
+    if let Some(text) = text.strip_prefix("unknown field `") {
+        let name = text
+            .rsplit_once("`, expected ")
+            .map_or(text, |(name, _)| name);
+        return RuntimeError::unknown_field(name);
+    }
+    if ENVIRONMENT_FIELDS.contains(&field) {
+        return RuntimeError::new(ErrorCode::RuntimeEnvRequest, "runtime_env_request");
+    }
     if text.starts_with("missing field `") || text.starts_with("duplicate field `") {
         return invalid(text.to_string());
     }

@@ -3,6 +3,7 @@
 use crate::{
     AppState, BashRequest, RuntimeError,
     bash::{CancelOnDrop, count_command, new_command_id, start_command},
+    cgroup::CommandUsage,
     error::ErrorCode,
     exec::{
         CommandOptions, CommandOutput, LiveOutput, NewOutput, OutputCursor, OutputMode,
@@ -67,7 +68,7 @@ impl ExecLimits {
 
 #[derive(Clone, Default)]
 pub struct BackgroundExecs {
-    limits: ExecLimits,
+    pub(crate) limits: ExecLimits,
     execs: Arc<Mutex<Vec<Arc<Exec>>>>,
 }
 
@@ -78,6 +79,8 @@ pub(crate) struct Exec {
     command: String,
     /// Its readers are also woken when the exec ends.
     output: Arc<LiveOutput>,
+    /// How far [`Self::read_new_output`] has come.
+    position: tokio::sync::Mutex<OutputCursor>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     cancel: watch::Sender<bool>,
     stop_reason: OnceLock<Termination>,
@@ -103,6 +106,7 @@ struct End {
     at: Instant,
     /// `None` if the runtime itself has failed.
     termination: Option<Termination>,
+    usage: CommandUsage,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -110,14 +114,16 @@ pub(crate) struct ExecStatus {
     pub(crate) exec_id: String,
     state: &'static str,
     duration_ms: u64,
-    timeout_ms: u64,
+    pub(crate) timeout_ms: u64,
     fetch_policy: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    termination: Option<&'static str>,
+    pub(crate) termination: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    exit_code: Option<i32>,
+    pub(crate) exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    signal: Option<i32>,
+    pub(crate) signal: Option<i32>,
+    #[serde(flatten)]
+    usage: CommandUsage,
 }
 
 #[derive(Debug, Serialize)]
@@ -197,6 +203,7 @@ impl BackgroundExecs {
             namespace_key: namespace_key.to_string(),
             command: command.chars().take(MAX_SHOWN_COMMAND_CHARS).collect(),
             output: Arc::new(LiveOutput::new(self.limits.output_bytes)),
+            position: Default::default(),
             stdin: Default::default(),
             cancel: watch::Sender::new(false),
             stop_reason: OnceLock::new(),
@@ -269,13 +276,10 @@ impl BackgroundExecs {
         &self,
         exec: &Arc<Exec>,
         created: oneshot::Sender<Result<(), RuntimeError>>,
-        mut error: RuntimeError,
+        error: RuntimeError,
     ) {
-        if exec.stop_reason.get().is_some() {
-            error = RuntimeError::new(ErrorCode::ResetInProgress, "namespace is being reset");
-        }
         self.remove(&exec.id);
-        exec.end(None);
+        exec.end(None, CommandUsage::default());
         let _ = created.send(Err(error));
     }
 
@@ -316,14 +320,19 @@ async fn run(
         timeout: limits.timeout,
         output: OutputMode::Live(Arc::clone(&exec.output)),
         stdin,
-        // The timeout and the CPU quota limit it.
-        cpu_budget: false,
+        background: true,
     };
     let id = exec.id.clone();
     let command = start_command(&state, &req, &identity, id, canceled.clone(), options);
     let mut command = match command.await {
         Ok(command) => command,
-        Err(error) => return state.execs.give_up(&exec, created, error),
+        Err(error) => {
+            // Only a reset stops an exec that nobody can see yet.
+            let error = exec.stop_reason.get().map_or(error, |_| {
+                RuntimeError::new(ErrorCode::ResetInProgress, "namespace is being reset")
+            });
+            return state.execs.give_up(&exec, created, error);
+        }
     };
     *exec.stdin.lock().await = command.handle.take_stdin();
     let runs = command.wait_until_started(canceled.clone()).await;
@@ -361,16 +370,21 @@ async fn run(
     };
     let error = result.as_ref().err();
     let termination = result.as_ref().ok().map(|output| exec.termination(output));
+    let usage = result
+        .as_ref()
+        .map(|output| output.usage)
+        .unwrap_or_default();
     count_command(&state, termination);
     let truncated = exec.output.has_dropped_bytes();
-    let mut record = trace_record(&req.common, "exec_end", started.at, error, truncated);
+    let mut record = trace_record(&identity, "exec_end", started.at, error, truncated);
     record.command_id_hash = Some(crate::hash(&exec.id));
     record.exit_code = termination.map(Termination::exit_code);
     record.termination = termination.map(|termination| termination.as_str().to_string());
+    record.usage = usage;
     append_trace(&state, record, error).await;
 
     exec.progress().started = Some(started);
-    exec.end(termination);
+    exec.end(termination, usage);
     let _ = created.map(|created| created.send(Ok(())));
     state.execs.remove_oldest_ended();
     exec.stdin.lock().await.take();
@@ -395,10 +409,11 @@ impl Exec {
         self.progress().end
     }
 
-    fn end(&self, termination: Option<Termination>) {
+    fn end(&self, termination: Option<Termination>, usage: CommandUsage) {
         self.progress().end = Some(End {
             at: Instant::now(),
             termination,
+            usage,
         });
         self.output.wake_readers();
     }
@@ -421,6 +436,7 @@ impl Exec {
             termination: end.map(|_| termination.map_or("error", Termination::as_str)),
             exit_code: end.map(|_| termination.map_or(-1, Termination::exit_code)),
             signal: termination.and_then(Termination::signal),
+            usage: end.map(|end| end.usage).unwrap_or_default(),
         }
     }
 
@@ -502,6 +518,21 @@ impl Exec {
                 return Ok((status, output));
             }
         }
+    }
+
+    /// Waits like [`Self::read_output`] for text that this method has not returned yet. Returns at
+    /// most `limit` bytes of it, and whether there is more.
+    pub(crate) async fn read_new_output(
+        &self,
+        limit: usize,
+        wait: Duration,
+    ) -> Result<(ExecStatus, NewOutput, bool), RuntimeError> {
+        // Held while waiting, so that two calls at once do not return the same output.
+        let mut position = self.position.lock().await;
+        let (status, mut output) = self.read_output(*position, true, wait).await?;
+        let has_more = output.truncate(limit);
+        *position = output.next;
+        Ok((status, output, has_more))
     }
 
     /// Writes as much as the pipe accepts in time. The number of written bytes never ends within a

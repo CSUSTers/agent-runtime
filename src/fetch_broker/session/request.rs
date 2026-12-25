@@ -4,7 +4,7 @@ use crate::{
     fetch_auth::VerifiedClaims,
     fetch_broker::transport::ReviewedRequest,
     fetch_policy::PolicyRules,
-    fetch_protocol::FetchRequestHead,
+    fetch_protocol::{FetchCredentials, FetchRequestHead},
 };
 use http::Method;
 use std::{sync::Arc, time::Duration};
@@ -18,6 +18,7 @@ pub(super) const BODY_TOO_LARGE: &str = "request body exceeds the byte limit";
 pub(super) fn review_request<R, C>(
     state: &BrokerState<R, C>,
     claims: &VerifiedClaims,
+    credentials: &FetchCredentials,
     head: FetchRequestHead,
 ) -> Result<SessionRequest, Failure> {
     let method = Method::from_bytes(head.method.as_bytes())
@@ -45,7 +46,7 @@ pub(super) fn review_request<R, C>(
             target,
             headers,
         },
-        rules: Arc::clone(rules),
+        rules: Arc::new(rules.with_credentials(credentials)),
         follow: head.follow,
         declared_body_bytes: head.declared_body_bytes,
         timeout_ms: head.timeout_ms,

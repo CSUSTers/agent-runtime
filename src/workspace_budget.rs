@@ -654,7 +654,7 @@ impl fmt::Display for WorkspaceBudgetError {
         formatter.write_str(match self.kind {
             WorkspaceBudgetErrorKind::InvalidPath => "workspace budget path is outside its root",
             WorkspaceBudgetErrorKind::DestinationBusy => {
-                "workspace destination already has an active replacement"
+                "another request is using this file, try again"
             }
             WorkspaceBudgetErrorKind::PathBusy => "path is in use: a file is being written there",
             WorkspaceBudgetErrorKind::Inspect => "workspace capacity could not be inspected",

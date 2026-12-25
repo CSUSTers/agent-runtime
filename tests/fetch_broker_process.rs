@@ -141,6 +141,7 @@ async fn authenticate(socket: &Path, token: SecretString) -> (tokio::net::UnixSt
     let auth = ClientFrame::Auth(AuthMetadata {
         protocol_version: FETCH_PROTOCOL_VERSION,
         token,
+        credentials: Default::default(),
     });
     write_client_frame(&mut stream, &auth).await.unwrap();
     let answer = read_broker_frame(&mut stream).await.unwrap();

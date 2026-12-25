@@ -256,6 +256,27 @@ async fn killed_command_ran_out_of_memory_if_the_cgroup_says_so() {
 }
 
 #[tokio::test]
+async fn usage_is_read_before_the_cgroup_is_removed() {
+    // `memory.peak` does not exist before Linux 5.19.
+    for memory_peak in [Some(5_242_880), None] {
+        let logs = Logs::capture();
+        let fixture = Fixture::new(Duration::MAX);
+        let handle = fixture.start("sleep 5").await;
+        fixture.write("cpu.stat", "usage_usec 1234567\nuser_usec 1000000\n");
+        if let Some(bytes) = memory_peak {
+            fixture.write("memory.peak", &format!("{bytes}\n"));
+        }
+
+        let output = handle.cancel().await.unwrap();
+
+        assert_eq!(output.termination, Termination::Canceled);
+        assert_eq!(output.usage.cpu_ms, Some(1234));
+        assert_eq!(output.usage.memory_peak_bytes, memory_peak);
+        assert!(logs.lines().iter().all(|line| line["level"] == "INFO"));
+    }
+}
+
+#[tokio::test]
 async fn unreadable_cpu_usage_ends_only_this_command() {
     let fixture = Fixture::new(Duration::MAX);
     let handle = fixture.start("sleep 5").await;

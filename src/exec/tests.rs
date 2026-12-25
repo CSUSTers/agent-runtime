@@ -391,6 +391,21 @@ async fn slow_startup_ends_only_this_command() {
     assert!(supervisor.health().is_ready());
 }
 
+/// The launcher was about to execute the target before its deadline, or between that and its end.
+#[tokio::test]
+async fn target_that_may_have_run_is_not_a_shortage() {
+    let start = async |ready_after| {
+        let supervisor = CommandSupervisor::test_direct_with_late_start(ready_after);
+        let target = shell_target("exit 0");
+        let command = supervisor.start(target, Vec::new(), Duration::from_secs(3));
+        let error = command.await.unwrap().wait().await.unwrap_err();
+        assert!(matches!(error, SupervisorError::Command(_)), "{error}");
+        assert!(supervisor.health().is_ready());
+    };
+    let after_the_deadline = super::EXEC_STARTUP_TIMEOUT + Duration::from_millis(50);
+    tokio::join!(start(Duration::ZERO), start(after_the_deadline));
+}
+
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn non_linux_production_constructor_is_rejected() {

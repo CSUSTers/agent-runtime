@@ -3,6 +3,8 @@
 mod broker_process;
 #[path = "../support/private_address.rs"]
 mod private_address;
+#[path = "../support/tls.rs"]
+mod tls;
 
 use super::{cgroup_root, post, runtime_state, supervisor};
 use crate::sandbox::skip;
@@ -18,6 +20,9 @@ use std::{
     net::{Ipv4Addr, TcpListener},
     process::Child,
 };
+use tls::Authority;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio_rustls::TlsAcceptor;
 
 struct Broker(Child);
 
@@ -41,11 +46,46 @@ fn serve(listener: TcpListener) {
     });
 }
 
+/// Answers every request with the request itself.
+fn serve_tls(listener: TcpListener, acceptor: TlsAcceptor) {
+    listener.set_nonblocking(true).unwrap();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(stream).await.unwrap();
+            let mut request = [0; 1024];
+            let length = stream.read(&mut request).await.unwrap();
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n");
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&request[..length]).await.unwrap();
+        }
+    });
+}
+
 async fn bash(app: &axum::Router, command: &str, policy: Option<&str>) -> Value {
     let request = json!({"command": command, "fetch_policy": policy});
     let output = post(app, "/v1/bash", request).await;
     assert_eq!(output["termination"], "exited", "{output}");
     output
+}
+
+/// Runs a background command to its end. Returns the first answer and the output.
+async fn exec(app: &axum::Router, request: Value) -> (Value, String) {
+    let exec = post(app, "/v1/exec", request).await;
+    let mut text = String::new();
+    let mut read = json!({"exec_id": exec["exec_id"], "wait_ms": 10_000});
+    loop {
+        let output = post(app, "/v1/exec/output", read.clone()).await;
+        for chunk in output["chunks"].as_array().unwrap() {
+            text.push_str(chunk["data"].as_str().unwrap());
+        }
+        if output["state"] == "exited" {
+            assert_eq!(output["exit_code"], 0, "{output} {text}");
+            return (exec, text);
+        }
+        read["cursor"] = output["next_cursor"].clone();
+    }
 }
 
 #[tokio::test]
@@ -57,17 +97,37 @@ async fn commands_use_fetch_with_the_real_broker() {
         return;
     };
     let address = private_address().unwrap_or(Ipv4Addr::new(10, 0, 0, 1));
-    let server = TcpListener::bind((address, 0)).ok();
-    let port = server
-        .as_ref()
-        .map_or(9, |server| server.local_addr().unwrap().port());
+    let listen = || {
+        let server = TcpListener::bind((address, 0)).ok();
+        let port = server
+            .as_ref()
+            .map_or(9, |server| server.local_addr().unwrap().port());
+        (server, port)
+    };
+    let (server, port) = listen();
+    let (tls_server, tls_port) = listen();
+    let authority = Authority::new();
+    let ca_file = directory.join("ca.pem");
+    std::fs::write(&ca_file, &authority.pem).unwrap();
+    let cidrs = [format!("{address}/32")];
     let policies = json!({"policies": {
         "public": {},
         "internal": {
             "allow_hosts": [],
             "private_targets": [
-                {"host": address.to_string(), "port": port, "cidrs": [format!("{address}/32")]},
+                {"host": address.to_string(), "port": port, "cidrs": cidrs},
             ],
+        },
+        "account": {
+            "allow_hosts": [],
+            "private_targets": [
+                {"host": address.to_string(), "port": tls_port, "cidrs": cidrs, "ca_file": ca_file},
+            ],
+            "credentials": [{
+                "host": format!("{address}:{tls_port}"),
+                "header": "Authorization",
+                "from_request": "user",
+            }],
         },
         "tunnel": {"allow_hosts": ["git.example"], "allow_connect": true},
     }});
@@ -105,7 +165,7 @@ async fn commands_use_fetch_with_the_real_broker() {
     let refused = bash(&app, &get, None).await;
     assert_eq!(refused["fetch_policy"], "public");
     assert_ne!(refused["exit_code"], 0, "{refused}");
-    if let Some(server) = server {
+    if let (Some(server), Some(tls_server)) = (server, tls_server) {
         serve(server);
         let save = format!("{get} --output=saved && cat saved");
         for command in [&get, &save] {
@@ -118,23 +178,25 @@ async fn commands_use_fetch_with_the_real_broker() {
                     .contains("from the server")
             );
         }
-        let exec = json!({"command": get, "fetch_policy": "internal"});
-        let exec = post(&app, "/v1/exec", exec).await;
-        assert_eq!(exec["fetch_policy"], "internal", "{exec}");
-        let mut text = String::new();
-        let mut read = json!({"exec_id": exec["exec_id"], "wait_ms": 10_000});
-        loop {
-            let output = post(&app, "/v1/exec/output", read.clone()).await;
-            for chunk in output["chunks"].as_array().unwrap() {
-                text.push_str(chunk["data"].as_str().unwrap());
-            }
-            if output["state"] == "exited" {
-                assert_eq!(output["exit_code"], 0, "{output} {text}");
-                break;
-            }
-            read["cursor"] = output["next_cursor"].clone();
-        }
+        let request = json!({"command": get, "fetch_policy": "internal"});
+        let (status, text) = exec(&app, request).await;
+        assert_eq!(status["fetch_policy"], "internal", "{status}");
         assert_eq!(text, "from the server");
+
+        serve_tls(tls_server, authority.acceptor(&[&address.to_string()]));
+        let request = json!({
+            "command": format!("/opt/fetch https://{address}:{tls_port}/"),
+            "fetch_policy": "account",
+            "fetch_credentials": {"user": "Bearer of-the-user"},
+        });
+        let output = post(&app, "/v1/bash", request.clone()).await;
+        let (_, text) = exec(&app, request).await;
+        for received in [output["stdout"].as_str().unwrap(), &text] {
+            assert!(
+                received.contains("authorization: Bearer of-the-user"),
+                "{output} {text}"
+            );
+        }
     } else {
         skip("this machine has no address in a private network");
     }
@@ -167,4 +229,5 @@ async fn commands_use_fetch_with_the_real_broker() {
             "{audit}"
         );
     }
+    assert!(!audit.contains("of-the-user"), "{audit}");
 }

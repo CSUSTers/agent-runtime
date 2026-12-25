@@ -86,6 +86,8 @@ echo '{}' | fetch https://api.example/items @-          # 正文来自标准输�
 fetch https://api.example/me 'X-Request-Id:42'          # 请求头
 ```
 
+`fetch --help` 显示用法、选项和退出码，模型也可以用它。
+
 | 选项 | 含义 |
 | --- | --- |
 | `--follow` | 跟随 301、302、303、307 和 308 的重定向。默认只返回重定向的响应 |
@@ -102,7 +104,7 @@ fetch https://api.example/me 'X-Request-Id:42'          # 请求头
 | 2 | 参数写错了 |
 | 22 | 用了 `--check-status`，状态码是 4xx 或 5xx |
 | 28 | 超时 |
-| 65 | 被策略或限制拒绝：地址、站点、大小或工作区的配额 |
+| 65 | 被策略或限制拒绝：地址、站点、缺少的凭据、大小或工作区的配额 |
 | 69 | 连不上：broker、DNS、TLS 或对方的问题，也包括请求次数用完、策略是 `none`，以及不是在 runtime 执行的命令里使用 |
 | 70 | 写文件失败 |
 
@@ -147,7 +149,7 @@ fetch proxy -- git clone https://code.example/project.git
 | 字段 | 含义 |
 | --- | --- |
 | `allow_hosts` | 只允许这些站点。`*.code.example` 不包括 `code.example` 自己。没有写端口时是 80 和 443，其他端口写成 `code.example:8443`。没有这个字段时，允许所有公网站点 |
-| `credentials` | broker 给发往这个站点的 HTTPS 请求加上请求头，命令看不到值。站点必须在 `allow_hosts` 里。每次请求单独判断：重定向到别的站点时不带，重定向到这个站点时会加上。使用这个策略的命令收不到 `Set-Cookie` |
+| `credentials` | broker 给发往这个站点的 HTTPS 请求加上请求头，命令看不到值。值来自文件 `value_file`，或者来自[启动命令的请求](#每个用户自己的凭据)。站点必须在 `allow_hosts` 里。每次请求单独判断：重定向到别的站点时不带，重定向到这个站点时会加上。使用这个策略的命令收不到 `Set-Cookie` |
 | `private_targets` | 允许访问一个内网服务：`host`、`port`、它的地址所在的 `cidrs`，以及可选的 `ca_file`，内容是额外信任的 CA 证书，只用于这个服务。`cidrs` 必须在 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`100.64.0.0/10` 或 `fc00::/7` 里面。`AGENT_FETCH_DENY_CIDRS` 和云的元数据地址仍然禁止 |
 | `allow_connect` | 允许 `fetch proxy`，需要 `allow_hosts` |
 
@@ -163,7 +165,7 @@ fetch proxy -- git clone https://code.example/project.git
    ```
 
 3. 重启 broker。文件有错时它不启动，日志里写着原因。`docker compose restart agent-fetch-broker` 就可以，变量有改动时用 `up -d`。
-4. 调用方在 `/v1/bash` 或 `/v1/exec` 里写 `"fetch_policy": "code-host"`。没有写时，用 `AGENT_RUNTIME_FETCH_DEFAULT_POLICY`。名字不存在时，`fetch` 失败，不会退回 `public`。`none` 表示这条命令不能访问网络。
+4. 调用方在 `/v1/bash`、`/v1/exec` 或 `/v1/tools/call` 里写 `"fetch_policy": "code-host"`，使用 [MCP](api.md#mcp) 时写在请求头里。没有写时，用 `AGENT_RUNTIME_FETCH_DEFAULT_POLICY`。策略也可以写进 [namespace token](api.md#namespace-token)，用它的请求除了 `none`，不能选择别的策略。名字不存在时，`fetch` 失败，不会退回 `public`。`none` 表示这条命令不能访问网络。
 
 注意：
 
@@ -172,6 +174,16 @@ fetch proxy -- git clone https://code.example/project.git
 - 只写 `private_targets`、不写 `allow_hosts` 时，命令可以把内网的内容发送到公网。只访问内网服务时写 `"allow_hosts": []`。
 - 策略只在 namespace 沙箱里可靠。同一个工作区的命令可以通过文件交换内容，所以策略不能隔开它们。
 - 修改策略之后，也修改策略版本（compose 部署是 `DEPLOY_FETCH_POLICY_VERSION`），审计记录里就能分清是哪一版。两边的版本不同时，所有请求都失败，所以要一起重启。
+
+### 每个用户自己的凭据
+
+文件里的凭据对所有命令都一样。要用每个用户自己的令牌时，用 `from_request` 代替 `value_file`，后面是自己取的名字，最多 64 个字母、数字、`-`、`_` 或 `.`：
+
+```json
+{"host": "api.code.example", "header": "Authorization", "from_request": "code-host"}
+```
+
+宿主程序启动命令时，在 `fetch_credentials` 里发送这个名字的值，见[命令访问外网](api.md#命令访问外网)。策略决定值能发到哪里，宿主程序决定用谁的值，命令和模型都看不到。没有发送时，broker 拒绝发往这个站点的 HTTPS 请求，命令的标准错误和审计里写着缺少的名字。其他规则和文件里的凭据一样。
 
 ## 限制
 

@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -350,6 +351,16 @@ impl CgroupManager {
     }
 }
 
+/// What all processes of a command have used together. Empty without a cgroup, as in most tests.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct CommandUsage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_ms: Option<u64>,
+    /// `None` before Linux 5.19.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_peak_bytes: Option<u64>,
+}
+
 /// The control files that end a command are opened when its cgroup is created, so that a command
 /// can also be killed while the runtime has no file descriptor left.
 #[derive(Debug)]
@@ -383,6 +394,14 @@ impl CommandCgroup {
         find_value(&contents, "usage_usec")
             .map(Duration::from_micros)
             .ok_or_else(|| CgroupError::new(format!("invalid cpu.stat at {}", path.display())))
+    }
+
+    pub fn usage(&self) -> CommandUsage {
+        let memory_peak = fs::read_to_string(self.path.join("memory.peak"));
+        CommandUsage {
+            cpu_ms: self.cpu_usage().ok().map(|usage| usage.as_millis() as u64),
+            memory_peak_bytes: memory_peak.ok().and_then(|peak| peak.trim().parse().ok()),
+        }
     }
 
     /// Whether the kernel killed a process of this cgroup because there was no memory left.

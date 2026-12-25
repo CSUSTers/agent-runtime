@@ -149,6 +149,7 @@ async fn proxy_session(
     let auth = ClientFrame::Auth(AuthMetadata {
         protocol_version: FETCH_PROTOCOL_VERSION,
         token: issued.token.clone(),
+        credentials: context.credentials.clone(),
     });
     broker.send(&auth).await?;
     if broker.receive().await? != BrokerFrame::Authenticated {

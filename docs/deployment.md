@@ -74,6 +74,7 @@ compose 文件里写了 `restart: unless-stopped`，所以主机重启之后，r
 | `DEPLOY_APPARMOR_PROFILE` | `docker-default` | AppArmor 规则的名字。主机没有启用 AppArmor 时不起作用 |
 | `DEPLOY_RUNTIME_ENV` | `deploy/runtime.env` | runtime 的配置文件 |
 | `DEPLOY_RUNTIME_IMAGE` | `agent-runtime` | 镜像。用发布的镜像时写 `ghcr.io/csusters/agent-runtime:<tag>`，启动时用 `--no-build` |
+| `DEPLOY_EXTRA_PACKAGES` | 空 | 构建镜像时给命令多装的 Debian 软件包，用空格分开，例如 `python3 nodejs`。修改之后用 `--build` 重新构建 |
 | `DEPLOY_MEMORY`、`DEPLOY_CPUS`、`DEPLOY_PIDS` | `1g`、`2`、`512` | runtime 和所有命令合计的上限，见[容量规划](#容量规划) |
 | `DEPLOY_WORKSPACES`、`DEPLOY_LOGS` | 命名卷 `workspaces`、`logs` | 换成主机上的目录时写绝对路径，目录的属主必须是 10001:10001 |
 | `DEPLOY_SKILLS` | `./skills` | skill 目录，只读 |
@@ -131,7 +132,7 @@ sudo systemctl enable --now agent-runtime
 
   也可以用 `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`，但是它放开整台主机。
 
-不想安装时，可以用当前用户的 systemd 直接运行编译好的程序，见 [README](../README.md#从源码运行)。
+不想安装时，可以用当前用户的 systemd 直接运行编译好的程序，见 [README](../README.zh-CN.md#从源码运行)。
 
 ## 其他环境
 
@@ -181,6 +182,9 @@ sudo systemctl enable --now agent-runtime
 - 没有设置 `AGENT_RUNTIME_MAX_CONCURRENT_COMMANDS` 时，runtime 按同样的公式算出 N。超出的命令最多排队 30 秒。
 - 例如 4 条命令，每条 2 GiB 和 2 核：`AGENT_RUNTIME_COMMAND_MEMORY_MAX_BYTES=2147483648`、`AGENT_RUNTIME_COMMAND_CPU_QUOTA_US=200000`，再加上 `DEPLOY_MEMORY=9g` 和 `DEPLOY_CPUS=8`。
 - 上限太小、放不下一条命令时，只有 bash 不可用，原因里写着需要多少。
+- 命令实际用了多少 CPU 和内存，看 [trace](configuration.md#trace) 里的 `cpu_ms` 和 `memory_peak_bytes`，再决定每条命令的上限。
+- N 大于 1 时，后台命令合计最多同时运行 N − 1 条，总有一个位置留给 `/v1/bash`。
+- 多个用户共用一个 runtime 时，用 `AGENT_RUNTIME_MAX_COMMANDS_PER_NAMESPACE` 限制每个 namespace，否则一个用户可以占用所有 N 个位置。后台命令也算在内，所以 `AGENT_RUNTIME_EXEC_MAX_PER_NAMESPACE` 要更小，用户自己的后台命令才不会挡住他的其他命令。例如 N = 3 时，前者是 2，后者是 1。
 - 允许 swap 时，runtime 的内存也可能被换到磁盘上，其中有 token 和签名密钥。磁盘没有加密时不要允许。
 - 正在运行的后台命令的输出没有留出来。调大 `AGENT_RUNTIME_EXEC_OUTPUT_BYTES` 时，自己再加一些内存。
 - 文件描述符的软上限决定连接数，compose 文件和单元里是 4096。
@@ -244,6 +248,8 @@ docker compose start
 ## 更换 token
 
 `AGENT_RUNTIME_TOKEN` 和 `AGENT_RUNTIME_ADMIN_TOKEN` 都只有一个值，没有新旧并存的阶段：修改配置，重启 runtime，再更新调用方。中间的请求返回 401。用 compose 时，修改配置文件之后执行 `docker compose up -d`，`restart` 不会读取新的文件。
+
+更换 `AGENT_RUNTIME_TOKEN` 之后，用旧值签发的 [namespace token](api.md#namespace-token) 全部失效，宿主程序要重新签发。
 
 ## 升级和回滚
 

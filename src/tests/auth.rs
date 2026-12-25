@@ -14,7 +14,11 @@ fn request(method: &str, path: &str, token: Option<&str>, body: Body) -> Request
 #[tokio::test]
 async fn every_protected_endpoint_answers_401_without_reading_the_body() {
     let app = protected_app();
-    let routes = crate::http::protected_routes();
+    let routes = [
+        crate::http::namespace_routes(),
+        crate::http::main_token_routes(),
+    ]
+    .concat();
     assert!(routes.len() >= 10);
     for (path, _) in routes {
         for token in [None, Some("wrong"), Some("")] {
@@ -38,7 +42,7 @@ async fn every_protected_endpoint_answers_401_without_reading_the_body() {
                 assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
                 assert_eq!(
                     error_body(response).await,
-                    json!({"error": "unauthorized", "code": "unauthorized"})
+                    json!({"error": "unauthorized", "code": "unauthorized", "retryable": false})
                 );
             }
         }

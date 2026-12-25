@@ -6,8 +6,7 @@ pub(super) mod test_support;
 #[derive(Clone)]
 pub struct CommandSupervisor {
     pub(super) inner: Arc<SupervisorInner>,
-    slots: Arc<Semaphore>,
-    queue_timeout: Duration,
+    slots: Slots,
 }
 
 pub(super) struct SupervisorInner {
@@ -43,6 +42,8 @@ pub(super) struct DirectBackend {
 #[cfg(any(test, not(target_os = "linux")))]
 pub(super) enum DirectExecStatus {
     Payload(Vec<u8>),
+    /// The launcher is ready after this time. The target replaces it after the deadline.
+    Late(Duration),
     Pending,
     ReadError,
 }
@@ -106,25 +107,35 @@ impl CommandSupervisor {
     fn new(inner: SupervisorInner) -> Self {
         Self {
             inner: Arc::new(inner),
-            slots: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
-            queue_timeout: Duration::ZERO,
+            slots: Slots::unlimited(),
         }
     }
 
     /// Lets at most `max` holders of [`Self::command_slot`] run at the same time.
     pub fn with_max_concurrent(mut self, max: usize, queue_timeout: Duration) -> Self {
-        self.slots = Arc::new(Semaphore::new(max));
-        self.queue_timeout = queue_timeout;
+        self.slots.max = max;
+        self.slots.queue_timeout = queue_timeout;
         self
     }
 
+    /// Lets at most `max` of them belong to the same namespace.
+    pub fn with_max_per_namespace(mut self, max: usize) -> Self {
+        self.slots.max_per_namespace = max;
+        self
+    }
+
+    pub(crate) fn max_concurrent(&self) -> usize {
+        self.slots.max
+    }
+
     /// Waits until another command may run. The caller keeps the slot until everything that the
-    /// command used has been cleaned up.
-    pub async fn command_slot(&self) -> Result<OwnedSemaphorePermit, SupervisorError> {
-        tokio::time::timeout(self.queue_timeout, Arc::clone(&self.slots).acquire_owned())
-            .await
-            .map_err(|_| SupervisorError::TooManyCommands)
-            .map(|slot| slot.expect("the semaphore is never closed"))
+    /// command used has been cleaned up. For `background`, see [`CommandOptions::background`].
+    pub async fn command_slot(
+        &self,
+        namespace_key: &str,
+        background: bool,
+    ) -> Result<CommandSlot, SupervisorError> {
+        self.slots.acquire(namespace_key, background).await
     }
 
     pub fn health(&self) -> BashHealth {

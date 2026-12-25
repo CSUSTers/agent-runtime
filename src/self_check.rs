@@ -5,7 +5,7 @@ use crate::{
     AppState, BashRequest, CommonRequest, ResolvedSandbox,
     bash::start_bash,
     exec::{BashHealth, CommandSupervisor},
-    identity::RuntimeIdentity,
+    identity::{Caller, RuntimeIdentity},
     sandbox::namespace,
 };
 use std::{convert::Infallible, time::Duration};
@@ -16,6 +16,14 @@ use tokio::{
 
 /// After this time without a failure, the next one counts as a new problem.
 const STABLE_TIME: Duration = Duration::from_secs(600);
+
+/// Languages and tools that a model may ask for. `/v1/capabilities` names those that commands find.
+pub(crate) const PROGRAMS: [&str; 40] = [
+    "bash", "bun", "bzip2", "cargo", "clang", "cmake", "curl", "deno", "dotnet", "ffmpeg", "file",
+    "g++", "gcc", "git", "go", "gzip", "java", "jq", "lua", "make", "node", "npm", "openssl",
+    "pandoc", "patch", "perl", "php", "pip3", "python3", "rg", "ruby", "rustc", "sqlite3", "tar",
+    "unzip", "uv", "wget", "xz", "zip", "zstd",
+];
 
 #[derive(Clone, Copy, Debug)]
 pub struct RecoverySchedule {
@@ -183,28 +191,35 @@ async fn run_command(
         workspace_root,
         bash_health: supervisor.health(),
         command_supervisor: Some(supervisor),
+        // The configured one can be too small for the paths of the programs.
+        max_output_chars: 16 * 1024,
         metrics: Default::default(),
         ..state.clone()
     };
     let request = BashRequest {
         common: CommonRequest {
-            namespace: "self-check".to_string(),
+            namespace: Some("self-check".to_string()),
             run_id: "self-check".to_string(),
             cwd: crate::default_cwd(),
+            unknown: Default::default(),
         },
-        command: "test -w . || { echo 'the workspace is not writable' >&2; exit 1; }".to_string(),
+        command: format!(
+            "test -w . || {{ echo 'the workspace is not writable' >&2; exit 1; }}; type -P {}; true",
+            PROGRAMS.join(" ")
+        ),
         timeout: "10s".to_string(),
         timeout_ms: None,
         bash_env_version: None,
         env: Default::default(),
         skill_env: Vec::new(),
         fetch_policy: None,
+        fetch_credentials: None,
     };
     let failed = |error: crate::RuntimeError| match error.source {
         Some(source) => format!("{}: {source}", error.message),
         None => error.message,
     };
-    let identity = RuntimeIdentity::from_common(&request.common).map_err(failed)?;
+    let identity = RuntimeIdentity::from_common(&request.common, Caller::Main).map_err(failed)?;
     let (_cancel, canceled) = watch::channel(false);
     let command = start_bash(&state, &request, &identity, canceled.clone())
         .await
@@ -218,5 +233,12 @@ async fn run_command(
             output.stderr.trim()
         ));
     }
+    let has = |name: &&str| {
+        let mut paths = output.stdout.lines();
+        paths.any(|path| path.rsplit('/').next() == Some(name))
+    };
+    let _ = state
+        .programs
+        .set(PROGRAMS.into_iter().filter(has).collect());
     Ok(())
 }

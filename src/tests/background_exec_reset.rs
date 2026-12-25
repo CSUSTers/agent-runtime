@@ -75,11 +75,36 @@ async fn reset_does_not_wait_for_an_exec_in_the_queue() {
 }
 
 #[tokio::test]
+async fn reset_does_not_hide_that_an_exec_may_have_run() {
+    let mut state = test_state();
+    let supervisor = CommandSupervisor::test_direct_with_late_start(Duration::ZERO);
+    state.bash_health = supervisor.health();
+    state.command_supervisor = Some(supervisor);
+    let started = test_workspace(&state, "ns").join("started");
+    let app = app(state);
+
+    let create = call(
+        &app,
+        "/v1/exec",
+        json!({"command": "touch started; sleep 1000"}),
+    );
+    let reset = async {
+        wait_until("the command starts", || started.exists()).await;
+        call(&app, "/v1/reset", json!({"stop_execs": true})).await
+    };
+    let (create, reset) = tokio::join!(create, reset);
+
+    assert_eq!(create.1["code"], "internal", "{}", create.1);
+    assert_eq!(create.1["retryable"], false);
+    assert_eq!(reset.0, StatusCode::OK, "{}", reset.1);
+}
+
+#[tokio::test]
 async fn exec_in_the_queue_prevents_a_reset_but_is_not_named() {
     let mut state = test_state();
     let limit = Duration::from_secs(20);
     let supervisor = CommandSupervisor::test_direct().with_max_concurrent(1, limit);
-    let slot = supervisor.command_slot().await.unwrap();
+    let slot = supervisor.command_slot("other", false).await.unwrap();
     state.bash_health = supervisor.health();
     state.command_supervisor = Some(supervisor);
     let execs = state.execs.clone();

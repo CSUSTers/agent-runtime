@@ -24,6 +24,8 @@ async fn start_runtime(root: &std::path::Path) -> SocketAddr {
         command_supervisor: None,
         late_bash: Default::default(),
         bash_health: BashHealth::unavailable("bash unavailable", "test"),
+        capabilities: Default::default(),
+        programs: Default::default(),
         fetch_proxy: RuntimeFetchProxy::disabled(workspace_budget.clone()),
         require_fetch_for_readiness: false,
         workspace_budget,

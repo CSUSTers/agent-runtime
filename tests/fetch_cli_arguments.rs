@@ -4,7 +4,7 @@
 mod proxy;
 
 use agent_runtime::{
-    fetch_cli::{FetchCli, FetchExit},
+    fetch_cli::{FetchCli, FetchExit, HELP},
     fetch_protocol::FetchRequestHead,
 };
 use proxy::{Command, answer};
@@ -117,6 +117,31 @@ async fn header_values_and_urls_need_not_be_ascii() {
     assert_eq!(header(&request, "x-name"), name);
     assert_eq!(request.url, url);
     assert_eq!(request.method, "GET");
+}
+
+#[test]
+fn help_works_without_a_runtime() {
+    let fetch = |args: &[&str]| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_fetch"));
+        command.args(args).output().unwrap()
+    };
+
+    let help = fetch(&["--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert_eq!(String::from_utf8(help.stdout).unwrap(), HELP);
+    let mistake = fetch(&["--folow", URL]);
+    assert_eq!(mistake.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&mistake.stderr).contains("fetch --help"));
+}
+
+#[test]
+fn the_examples_in_the_help_are_valid() {
+    let examples = HELP.split("Examples:\n").nth(1).unwrap().lines();
+    assert!(examples.clone().count() > 2);
+    for example in examples {
+        let arguments = example.split(" | ").next().unwrap().split_whitespace();
+        FetchCli::parse(arguments).unwrap_or_else(|error| panic!("{example}: {error}"));
+    }
 }
 
 #[test]

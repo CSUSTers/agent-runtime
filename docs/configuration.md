@@ -23,7 +23,7 @@
 
 | 变量 | 默认值 | 允许的值 | 含义 |
 | --- | --- | --- | --- |
-| `AGENT_RUNTIME_TOKEN` | 必填 | 可见的 ASCII 字符 | 调用方的 token，可以访问所有工作区 |
+| `AGENT_RUNTIME_TOKEN` | 必填 | 可见的 ASCII 字符 | 宿主程序的 token，可以访问所有工作区。至少有 32 字节时，才能用它签发 [namespace token](api.md#namespace-token)。更换它会让这些 token 全部失效 |
 | `AGENT_RUNTIME_ADMIN_TOKEN` | 没有，空的也算没有 | 不能和 `AGENT_RUNTIME_TOKEN` 相同 | 打开 `/v1/workspaces/*`，见[管理工作区](api.md#管理工作区) |
 | `AGENT_RUNTIME_ADDR` | `0.0.0.0:8080` | `IP:端口` | 监听地址。`agent-runtime healthcheck` 也用它 |
 | `AGENT_RUNTIME_ALLOW_ROOT` | `false` | `true`、`false` | 允许用 root 运行。只用于在主机上没有 root 权限的 root，例如 rootless 容器 |
@@ -41,7 +41,7 @@
 | `AGENT_RUNTIME_NAMESPACE_MAX_BYTES` | 和上一项相同 | 1 到上一项的值 | 一个工作区的配额。有多个 namespace 时应该设置，否则其中一个可以用完全部配额 |
 | `AGENT_RUNTIME_WORKSPACE_TTL_SECS` | `0` | 0，或者 600–315360000 | 这么久没有使用的工作区会被删除。0 表示不删除 |
 | `AGENT_RUNTIME_READ_BYTES_MAX_BYTES` | `268435456` | ≥ 1 | `/v1/read_bytes` 一次最多返回多少。请求里没有写 `max_bytes` 时，上限是 50 MiB |
-| `AGENT_RUNTIME_MAX_OUTPUT_CHARS` | `12000` | 1–1048576 | 命令的输出、`/v1/read` 和 `/v1/grep` 最多返回多少字节。标准输出和标准错误分开计算 |
+| `AGENT_RUNTIME_MAX_OUTPUT_CHARS` | `12000` | 1–1048576 | 命令的输出、`/v1/read`、`/v1/grep` 和[给模型的工具](api.md#给模型的工具)最多返回多少字节。标准输出和标准错误分开计算 |
 | `AGENT_RUNTIME_SKILLS_ROOT` | `skills` | 路径。空的表示不用 skills | skill 目录，见 [skills](api.md#skills)。不存在时没有 skill，日志里有一条警告。runtime 的用户不应该有写权限。镜像里是 `/runtime/skills` |
 
 ### 命令的沙箱
@@ -71,9 +71,10 @@
 
 | 变量 | 默认值 | 允许的值 | 含义 |
 | --- | --- | --- | --- |
-| `AGENT_RUNTIME_COMMAND_TIMEOUT_SECS` | `120` | 1–86400 | `/v1/bash` 最长运行多少秒，请求里没有写时也用它 |
-| `AGENT_RUNTIME_MAX_CONCURRENT_COMMANDS` | 按父 cgroup 的进程数和内存计算 | 1–1024 | 同时运行的命令数，包括后台命令 |
-| `AGENT_RUNTIME_COMMAND_QUEUE_SECS` | `30` | 0–600 | 达到上一项时排队多少秒，之后返回 429 |
+| `AGENT_RUNTIME_COMMAND_TIMEOUT_SECS` | `120` | 1–86400 | `/v1/bash` 最长运行多少秒，请求里没有写时也用它。通过 [MCP](api.md#mcp) 最多 50 秒 |
+| `AGENT_RUNTIME_MAX_CONCURRENT_COMMANDS` | 按父 cgroup 的进程数和内存计算 | 1–1024 | 同时运行的命令数，包括后台命令。大于 1 时，后台命令合计至少留出一个 |
+| `AGENT_RUNTIME_MAX_COMMANDS_PER_NAMESPACE` | 没有，这时不限制 | 1–1024 | 一个 namespace 同时运行的命令数，包括后台命令。有多个 namespace 时应该设置，否则其中一个可以用完上一项 |
+| `AGENT_RUNTIME_COMMAND_QUEUE_SECS` | `30` | 0–600 | 因为以上两项而排队时，一共最多等多少秒，之后返回 429 |
 | `AGENT_RUNTIME_COMMAND_PIDS_MAX` | `64` | ≥ 1 | 进程和线程数 |
 | `AGENT_RUNTIME_COMMAND_MEMORY_MAX_BYTES` | `268435456` | ≥ 1 | 内存，包括 `/dev/shm` |
 | `AGENT_RUNTIME_COMMAND_MEMORY_SWAP_MAX_BYTES` | `0` | ≥ 0 | swap |
@@ -99,7 +100,7 @@
 
 ### trace
 
-trace 是给运维看的操作记录：每个文件操作、命令和 reset 一行 JSON。namespace、run_id 和命令编号只有散列值。客户端在收到响应之前断开时，文件操作没有记录，日志里也没有，但是可能已经完成。
+trace 是给运维看的操作记录：每个文件操作、命令和 reset，以及每次签发 namespace token，都有一行 JSON。命令的记录里有它用掉的 [CPU 时间和内存](api.md#命令怎样结束)。namespace、run_id 和命令编号只有散列值。客户端在收到响应之前断开时，文件操作没有记录，日志里也没有，但是可能已经完成。
 
 | 变量 | 默认值 | 允许的值 | 含义 |
 | --- | --- | --- | --- |
@@ -117,7 +118,7 @@ trace 是给运维看的操作记录：每个文件操作、命令和 reset 一�
 | `AGENT_FETCH_SOCKET` | 必填 | 绝对路径 | broker 的 Unix socket |
 | `AGENT_FETCH_HMAC_KEY_FILE` | 必填 | 绝对路径，文件至少 32 字节 | 和 broker 共用的密钥 |
 | `AGENT_FETCH_POLICY_VERSION` | 必填 | 非空 | 自己定的版本号，必须和 broker 的相同 |
-| `AGENT_RUNTIME_FETCH_DEFAULT_POLICY` | `public` | 最多 64 个字母、数字、`-`、`_`、`.` | 请求里没有 `fetch_policy` 时用的策略。`none` 表示默认不能访问网络 |
+| `AGENT_RUNTIME_FETCH_DEFAULT_POLICY` | `public` | 最多 64 个字母、数字、`-`、`_`、`.` | 请求和 [namespace token](api.md#namespace-token) 都没有写 `fetch_policy` 时用的策略。`none` 表示默认不能访问网络 |
 | `AGENT_RUNTIME_REQUIRE_FETCH_FOR_READINESS` | `true` | `true`、`false` | broker 不可用时，`ok` 和 `/readyz` 是否算作没有就绪 |
 | `AGENT_RUNTIME_FETCH_MAX_CONCURRENCY` | `2` | 1–16 | 一条命令同时进行的请求数，超出的排队 |
 | `AGENT_RUNTIME_FETCH_MAX_REQUESTS` | `20` | 1–1000 | 一条命令的请求总数 |
@@ -185,5 +186,5 @@ broker 没有日志级别，它的日志写到标准错误。
 ## 不需要设置的名字
 
 - runtime 在沙箱里设置 `AGENT_FETCH_CONTROL_FD` 和 `AGENT_FETCH_REQUEST_BODY_MAX_BYTES`，给 `fetch` 命令使用。
-- `AGENT_RUNTIME_TEST_*` 只用于测试，见 [README](../README.md#本地开发)。
+- `AGENT_RUNTIME_TEST_*` 只用于测试，见 [README](../README.zh-CN.md#本地开发)。
 - `DEPLOY_*` 只由 compose 文件读取，见[部署](deployment.md#compose-的变量)。

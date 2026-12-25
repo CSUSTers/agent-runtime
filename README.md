@@ -1,48 +1,127 @@
 # agent-runtime
 
-给 AI agent 使用的沙箱运行时：一个 HTTP 服务，为每个用户或任务保存一个工作区，在里面读写文件、执行命令，并通过受控的代理访问外网。[csust-got](https://github.com/CSUSTers/csust-got) 是使用它的一个项目。
+[中文](README.zh-CN.md)
 
-- **文件**：读、写、编辑、搜索、列目录、移动和删除，有配额。
-- **命令**：每条命令在自己的沙箱和 cgroup 里运行。支持长时间运行的后台命令和标准输入。
-- **网络**：命令没有外网，只能用 `fetch` 发送 HTTP 请求。请求由单独的程序 broker 转发，它检查每个地址，可以限制站点、加上凭据并记录审计。
-- **skills**：给所有工作区提供只读的说明和脚本。
+A sandbox runtime for AI agents: one HTTP service that keeps a workspace for each user or task, reads and writes files in it, runs commands in a sandbox, and lets them reach the internet only through a proxy that you control.
 
-## 快速开始
+- **Tools for models.** The runtime serves the names, descriptions and schemas of its tools and runs the calls. Two endpoints connect any model API, and one address connects every MCP client that can use HTTP.
+- **Files.** Read, write, edit, search, list, move and delete, with quotas.
+- **Commands.** Each command has its own sandbox and cgroup, with limits for time, CPU, memory and processes. Long ones run in the background and accept input.
+- **Network.** Commands have no network. They can send HTTP requests with the program `fetch`. A separate program, the broker, checks every address, can restrict the sites, adds credentials that the command never sees, and writes an audit log.
+- **Skills.** Instructions and scripts that every workspace can read.
 
-需要 Linux 5.14 或更新、cgroup v2 和 Docker 28 或更新，克隆之后可以用 `bash scripts/check-host.sh` 检查。
+It does not call models and does not keep conversations. That is the job of your program. [csust-got](https://github.com/CSUSTers/csust-got), a Telegram bot, is one that uses it.
 
-**Ubuntu 和 Debian 要在 `docker compose up` 之前加载 AppArmor 规则**，否则不能执行命令，见[部署](docs/deployment.md#用-docker-compose-部署)。
+## Try it
+
+You need Linux 5.14 or newer with cgroup v2 on x86-64, and Docker 28 or newer. Nothing has to be cloned or built:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/CSUSTers/agent-runtime/master/compose.trial.yml
+export AGENT_RUNTIME_TOKEN=$(openssl rand -hex 32)
+docker compose -f compose.trial.yml up -d --wait
+```
+
+If port 8080 is in use, run `export TRIAL_PORT=8081` first and use that port below, too.
+
+Call two tools, as a model would:
+
+```bash
+call() { curl -s http://127.0.0.1:8080/v1/tools/call -H "Authorization: Bearer $AGENT_RUNTIME_TOKEN" -H 'Content-Type: application/json' -d "$1"; echo; }
+
+call '{"namespace": "demo", "run_id": "1", "name": "write", "arguments": {"path": "a.txt", "content": "hello\n"}}'
+call '{"namespace": "demo", "run_id": "1", "name": "bash", "arguments": {"command": "pwd; cat a.txt"}}'
+```
+
+The `text` of the second answer is `/workspace` and `hello`. `docker compose -f compose.trial.yml down --volumes` removes everything again.
+
+This start is only for a first look, because its container has fewer protections. For real use, see [Deploy](#deploy).
+
+## Connect an agent
+
+**An MCP client** needs the address and two headers. The names of the file and its fields depend on the client:
+
+```json
+{
+  "mcpServers": {
+    "sandbox": {
+      "type": "http",
+      "url": "http://127.0.0.1:8080/mcp",
+      "headers": {
+        "Authorization": "Bearer <token>",
+        "X-Runtime-Namespace": "demo"
+      }
+    }
+  }
+}
+```
+
+**A program of your own** passes the tools to the model and the calls to the runtime:
+
+```python
+tools = get("/v1/tools")["tools"]
+...
+for call in answer.tool_calls:
+    result = post("/v1/tools/call", {
+        "namespace": f"user-{user.id}",  # whose workspace it is; never chosen by the model
+        "run_id": run_id,
+        "name": call.name,
+        "arguments": call.arguments,
+    })
+    messages.append(tool_result(call.id, result["text"]))
+```
+
+[examples/python/agent.py](examples/python/agent.py) and [examples/typescript/agent.ts](examples/typescript/agent.ts) are complete programs of about 80 lines. The [integration guide](docs/integration.md) goes through everything else that an integration has to decide: namespaces, timeouts, errors, files, network access, secrets and cleanup.
+
+## Deploy
 
 ```bash
 git clone https://github.com/CSUSTers/agent-runtime
 cd agent-runtime
+bash scripts/check-host.sh
 cp deploy/runtime.env.example deploy/runtime.env
 chmod 600 deploy/runtime.env
 sed -i "s/^AGENT_RUNTIME_TOKEN=.*/AGENT_RUNTIME_TOKEN=$(openssl rand -hex 32)/" deploy/runtime.env
+```
+
+**On Ubuntu and Debian, load the AppArmor profile**, otherwise commands cannot run. Ubuntu 22.04 and Debian 12 have an AppArmor that is too old for it, see [deployment](docs/deployment.md#用-docker-compose-部署) (Chinese).
+
+```bash
+sudo install -m 0644 deploy/apparmor/agent-runtime /etc/apparmor.d/agent-runtime
+sudo apparmor_parser -r /etc/apparmor.d/agent-runtime
+echo 'DEPLOY_APPARMOR_PROFILE=agent-runtime' >> .env
+```
+
+Then start it:
+
+```bash
 docker compose up -d --build --wait
 ```
 
-写一个文件，再用命令读出来：
+If a command returns `bash_unavailable`, the reason is in the status:
 
 ```bash
 token=$(sed -n 's/^AGENT_RUNTIME_TOKEN=//p' deploy/runtime.env)
-api() { curl -s "http://127.0.0.1:8080$1" -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d "$2"; echo; }
-
-api /v1/write '{"namespace": "demo", "run_id": "1", "path": "a.txt", "content": "hello\n"}'
-api /v1/bash '{"namespace": "demo", "run_id": "1", "command": "pwd; cat a.txt"}'
-```
-
-第二条的 `stdout` 是 `/workspace\nhello\n`。返回 `bash_unavailable` 时，原因在 `/v1/status` 里：
-
-```bash
 curl -s -H "Authorization: Bearer $token" http://127.0.0.1:8080/v1/status
 ```
 
-`docker compose down` 停止并删除容器，加上 `--volumes` 时连工作区一起删除。
+`docker compose down` stops and removes the container, with `--volumes` also the workspaces.
 
-### 从源码运行
+### Programs in the image
 
-不用容器时，需要 Rust 1.95 或更新、C 编译器和 systemd。Ubuntu 24.04 及以后还要先允许创建 user namespace，见[用 systemd 部署](docs/deployment.md#用-systemd-部署)。让当前用户的 systemd 建一个有上限的 cgroup，runtime 自己划分它：
+Commands can use what is in the image: bash, coreutils, git, grep, jq, tar, unzip and so on. If you need Python, Node.js or a compiler, name the Debian packages when you build:
+
+```bash
+docker build --target runtime --build-arg EXTRA_PACKAGES="python3 nodejs" -t agent-runtime .
+```
+
+With compose, write `DEPLOY_EXTRA_PACKAGES=python3 nodejs` into `.env` and run `docker compose up -d --build --wait`. If you do not want to build, commands can also use [directories of the host](docs/api.md#添加只读目录). They are not in the `PATH` of the commands.
+
+GitHub Actions publishes `ghcr.io/csusters/agent-runtime` and `ghcr.io/csusters/agent-fetch-broker` for x86-64. A release has the tags `<release-tag>` and `latest`, a branch has `<branch>` and `latest-<branch>`.
+
+### From source
+
+Without containers you need Rust 1.95 or newer, a C compiler and systemd. Ubuntu 24.04 and newer also have to allow user namespaces first, see [deployment with systemd](docs/deployment.md#用-systemd-部署). The systemd of your user creates a cgroup with limits, and the runtime divides it:
 
 ```bash
 cargo build --locked --release --bins
@@ -57,83 +136,58 @@ systemd-run --user --unit=agent-runtime-demo --collect --working-directory="$PWD
   ./target/release/agent-runtime
 ```
 
-日志用 `journalctl --user -u agent-runtime-demo` 查看，停止用 `systemctl --user stop agent-runtime-demo`。
+`journalctl --user -u agent-runtime-demo` shows the log, `systemctl --user stop agent-runtime-demo` stops it.
 
-只用文件接口时，不需要 cgroup，直接运行程序就可以：
+If you only need the file endpoints, no cgroup is necessary:
 
 ```bash
 AGENT_RUNTIME_ADDR=127.0.0.1:8080 AGENT_RUNTIME_TOKEN=change-me AGENT_RUNTIME_WORKSPACE_MAX_BYTES=1073741824 \
   AGENT_RUNTIME_WORKSPACE_ROOT="$PWD/demo/workspaces" AGENT_RUNTIME_BASH_ENABLED=false ./target/release/agent-runtime
 ```
 
-## 文档
+## Documents
 
-| 文档 | 内容 |
-| --- | --- |
-| [部署](docs/deployment.md) | 主机的要求，Docker Compose、systemd 和其他环境，容量规划，备份，升级，排查 |
-| [配置](docs/configuration.md) | runtime 和 broker 的全部环境变量 |
-| [fetch](docs/fetch.md) | 部署 broker，策略，更换密钥，审计，`fetch` 命令的用法 |
-| [安全](docs/security.md) | 信任模型，两种沙箱的差别，接受的风险 |
-| [HTTP 接口](docs/api.md) | 路径规则、错误码、后台命令、skills、健康检查和指标 |
-| [OpenAPI 描述](docs/openapi.yaml) | 每个接口的字段和限制 |
-| [变更记录](CHANGELOG.md) | 每个版本的改动和升级步骤 |
+| Document | Language | Content |
+| --- | --- | --- |
+| [Integration guide](docs/integration.md) | English | How to connect an agent, step by step |
+| [OpenAPI description](docs/openapi.yaml) | English | Every endpoint with its fields and limits |
+| [HTTP interface](docs/api.md) | Chinese | Paths, error codes, background commands, skills, health checks and metrics |
+| [Deployment](docs/deployment.md) | Chinese | Requirements, Docker Compose, systemd, capacity planning, backup, upgrades, troubleshooting |
+| [Configuration](docs/configuration.md) | Chinese | All environment variables of the runtime and the broker |
+| [fetch](docs/fetch.md) | Chinese | The broker, its policies, keys and audit log, and the program `fetch` |
+| [Security](docs/security.md) | Chinese | Whom the runtime trusts, how the two sandboxes differ, accepted risks |
+| [Changelog](CHANGELOG.md) | Chinese | Changes of each version and how to upgrade |
 
-## 程序
+## Development
 
-| 程序 | 作用 |
-| --- | --- |
-| `agent-runtime` | HTTP 服务 |
-| `agent-runtime-exec` | 为每条命令加入 cgroup、设置限制、建立沙箱，再执行它 |
-| `fetch` | 沙箱里的命令，通过 runtime 发送网络请求 |
-| `agent-fetch-broker` | 独立的出站代理，检查地址、执行策略、写审计记录 |
-| `agent-runtime-net-probe` | 检查命令确实不能直接访问网络，用于测试 |
-
-## 本地开发
-
-需要 Linux、Rust 1.95 或更新：
+You need Linux and Rust 1.95 or newer:
 
 ```bash
-sudo install -d -o "$USER" /workspace   # 测试需要可写的 /workspace，只需执行一次
+sudo install -d -o "$USER" /workspace   # once: the tests need a writable /workspace
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --no-fail-fast
 ```
 
-缺少依赖时，部分测试会跳过，并打印以 `SKIP:` 开头的原因。设置下面的环境变量后，跳过会变成失败，CI 就是这样运行的：
+Tests whose requirements are missing are skipped and print the reason after `SKIP:`. CI sets these variables, so that they fail instead:
 
-| 变量 | 要求 |
+| Variable | Requires |
 | --- | --- |
-| `AGENT_RUNTIME_TEST_REQUIRE_PROOT` | 已安装 `proot` |
-| `AGENT_RUNTIME_TEST_REQUIRE_NAMESPACE` | 允许普通用户创建 user namespace |
+| `AGENT_RUNTIME_TEST_REQUIRE_PROOT` | `proot` is installed |
+| `AGENT_RUNTIME_TEST_REQUIRE_NAMESPACE` | Ordinary users can create user namespaces |
 
-真实 cgroup v2 的测试默认标为 `ignored`，用脚本单独运行（需要 systemd 和 `jq`，不需要 root）。上面的变量对它同样有效：
+`bash scripts/test-real-cgroup.sh` runs the tests that need a real cgroup (systemd and `jq`, no root). `bash scripts/test-compose.sh` starts everything with the compose files, checks commands, files, fetch, the audit log, a restart and the examples, and removes it again (Docker, `curl`, `jq`, Python and Node.js).
 
-```bash
-bash scripts/test-real-cgroup.sh
-```
+If you add or change an environment variable, change [docs/configuration.md](docs/configuration.md), too: a test compares it with the code. If you change the mounts or namespaces of the sandbox, change the seccomp and AppArmor rules in `deploy/`.
 
-`bash scripts/test-compose.sh` 用两个 compose 文件启动整套服务，检查命令、文件、fetch、审计和重启，然后删除自己创建的内容（需要 Docker、`curl` 和 `jq`）。
+| Program | What it does |
+| --- | --- |
+| `agent-runtime` | The HTTP service |
+| `agent-runtime-exec` | Puts a command into its cgroup, sets the limits, builds the sandbox and runs it |
+| `fetch` | Used by commands: sends HTTP requests through the runtime |
+| `agent-fetch-broker` | The separate proxy: checks addresses, applies policies, writes the audit log |
+| `agent-runtime-net-probe` | For tests: checks that a command really cannot reach the network |
 
-新增或修改环境变量时，同时修改 [docs/configuration.md](docs/configuration.md)，测试会比较它和代码。修改沙箱的挂载或命名空间时，同时修改 `deploy/` 里的 seccomp 和 AppArmor 规则。
-
-## 镜像
-
-```bash
-docker build --target runtime -t agent-runtime .
-docker build --target broker -t agent-fetch-broker .
-```
-
-检查通过之后，GitHub Actions 推送两个 amd64 镜像：`ghcr.io/csusters/agent-runtime` 和 `ghcr.io/csusters/agent-fetch-broker`。发布的版本有 `<release-tag>` 和 `latest` 两个标签，分支有 `<branch>` 和 `latest-<branch>`。
-
-命令能用的工具就是镜像里的程序：bash、coreutils、git、grep、jq、tar、unzip 等。需要 Python、Node.js 或编译器时，在这个镜像的基础上安装：
-
-```dockerfile
-FROM ghcr.io/csusters/agent-runtime:latest
-USER root
-RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
-USER runtime
-```
-
-## 许可证
+## License
 
 [MIT](LICENSE)

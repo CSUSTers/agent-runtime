@@ -30,6 +30,7 @@ mod real_cgroup {
     mod proot;
     mod read_only_mount;
     mod shortage;
+    mod usage;
 
     fn cgroup_root() -> PathBuf {
         env::var_os("AGENT_RUNTIME_TEST_CGROUP_ROOT")
@@ -149,6 +150,7 @@ mod real_cgroup {
             .unwrap();
 
         assert_eq!(output.termination, Termination::CpuBudget);
+        assert!(output.usage.cpu_ms.unwrap() >= 100, "{output:?}");
         assert_eq!(output.stdout, "before\n");
         assert!(!root.join(cgroup_name).exists());
     }
@@ -314,6 +316,7 @@ mod real_cgroup {
 
         let output = use_memory(&supervisor, "one", 400).await;
         assert_eq!(output.termination, Termination::OutOfMemory);
+        assert!(output.usage.memory_peak_bytes.unwrap() > 200 << 20);
         assert_eq!(output.stdout, "before\n");
 
         // Each of them stays below its own limit, but not all together below that of the parent.
@@ -355,6 +358,8 @@ mod real_cgroup {
             bash_health: supervisor.health(),
             command_supervisor: Some(supervisor),
             late_bash: Default::default(),
+            capabilities: Default::default(),
+            programs: Default::default(),
             fetch_proxy: RuntimeFetchProxy::disabled(workspace_budget.clone()),
             require_fetch_for_readiness: false,
             workspace_budget,
@@ -652,6 +657,8 @@ mod real_cgroup {
             .env("AGENT_RUNTIME_CGROUP_MODE", "delegated")
             .env("AGENT_RUNTIME_BASH_SANDBOX", "namespace")
             .env("AGENT_RUNTIME_COMMAND_MEMORY_MAX_BYTES", "536870912")
+            .env("AGENT_RUNTIME_MAX_COMMANDS_PER_NAMESPACE", "1")
+            .env("AGENT_RUNTIME_COMMAND_QUEUE_SECS", "0")
             // The default fits a user that runs nothing else. Here other tests count too.
             .env("AGENT_RUNTIME_COMMAND_NPROC", "10000")
             .stdout(fs::File::create(&log).unwrap())
@@ -671,6 +678,10 @@ mod real_cgroup {
         let service = fs::read_to_string(unit.join("service/cgroup.procs")).unwrap();
         let commands = |file: &str| fs::read_to_string(unit.join("commands").join(file)).unwrap();
         let (pids, memory) = (commands("pids.max"), commands("memory.max"));
+        let capabilities = request(addr, "GET", "/v1/capabilities", "");
+        let endless = body.replace("echo", "sleep 1000; echo");
+        let exec = request(addr, "POST", "/v1/exec", &endless);
+        let refused = request(addr, "POST", "/v1/bash", body);
 
         Command::new("kill")
             .arg(runtime.id().to_string())
@@ -692,6 +703,17 @@ mod real_cgroup {
         assert_eq!(pids, "168\n");
         // Without 64 MiB for the runtime and 64 MiB for the output of execs.
         assert_eq!(memory, "599785472\n");
+        for known in [
+            r#""commands":{"max_concurrent":1,"#,
+            r#""programs":["bash","#,
+        ] {
+            assert!(capabilities.contains(known), "{capabilities}");
+        }
+        assert!(exec.contains(r#""state":"running""#), "{exec}\n{log}");
+        assert!(
+            refused.contains("limit of running commands (1)"),
+            "{refused}"
+        );
         assert!(exit.success());
     }
 

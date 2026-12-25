@@ -63,7 +63,10 @@ async fn status_lists_skipped_skills_and_stays_ok() {
 async fn file_endpoints_hide_everything_that_is_not_a_usable_skill() {
     let app = app(state_with_unusable_entries());
     let post = async |path: &str, target: &str| {
-        let body = json!({"path": target, "pattern": "marker"});
+        let mut body = json!({"path": target});
+        if path == "/v1/grep" {
+            body["pattern"] = json!("marker");
+        }
         call(&app, path, body).await
     };
 

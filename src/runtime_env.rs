@@ -224,9 +224,7 @@ pub(crate) fn resolve_environment(
     skills: &FrozenSkillSnapshot,
     mut internal: Vec<(String, String)>,
 ) -> Result<Vec<(String, String)>, EnvError> {
-    if version.is_some_and(|v| v != BASH_ENV_VERSION)
-        || ((!env.0.is_empty() || !layers.is_empty()) && version != Some(BASH_ENV_VERSION))
-    {
+    if version.is_some_and(|version| version != BASH_ENV_VERSION) {
         return Err(EnvError::new(ErrorCode::RuntimeEnvVersion));
     }
     if layers.len() > MAX_SKILL_LAYERS {

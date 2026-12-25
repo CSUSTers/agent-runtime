@@ -68,8 +68,9 @@ pub(super) async fn supervise_command(
     cpu_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let startup_timeout = startup_status.timeout;
-    let startup =
-        await_exec_status(&mut startup_status.pipe, wall_timeout.min(startup_timeout)).await;
+    let startup_deadline = wall_timeout.min(startup_timeout);
+    let mut payload = Vec::new();
+    let startup = read_exec_status(&mut startup_status.pipe, &mut payload, startup_deadline).await;
     let has_started = matches!(startup, Ok(ExecStartupOutcome::TargetExecSucceeded));
     let end = if wall_timeout < startup_timeout
         && matches!(startup, Err(ExecStartupChannelError::Timeout))
@@ -129,7 +130,7 @@ pub(super) async fn supervise_command(
         join_collector(stdout_task, "stdout"),
         join_collector(stderr_task, "stderr"),
     );
-    finished.map_err(SupervisorError::Cleanup)?;
+    let usage = finished.map_err(SupervisorError::Cleanup)?;
     let termination = match end {
         CommandEnd::Exited(_) if out_of_memory => Termination::OutOfMemory,
         CommandEnd::Exited(status) => {
@@ -144,12 +145,19 @@ pub(super) async fn supervise_command(
         CommandEnd::Stopped(termination) => termination,
         CommandEnd::Failed(error) if has_started => return Err(error),
         // Until the target runs, stderr belongs to the launcher.
-        CommandEnd::Failed(error) => {
+        CommandEnd::Failed(mut error) => {
             let detail = match (&output, &stderr) {
                 (OutputMode::Live(output), _) => output.text(),
                 (_, Ok(stderr)) => stderr.text.clone(),
                 (_, Err(_)) => String::new(),
             };
+            // The launcher could go on until it was killed, which is after its deadline. Now nobody
+            // writes to the pipe any more.
+            let startup =
+                read_exec_status(&mut startup_status.pipe, &mut payload, startup_timeout).await;
+            if matches!(startup, Ok(ExecStartupOutcome::TargetExecSucceeded)) {
+                error = SupervisorError::Command(format!("{error}, and the target may have run"));
+            }
             return Err(error.with_detail(&detail));
         }
     };
@@ -164,6 +172,7 @@ pub(super) async fn supervise_command(
         stderr: stderr.text,
         stdout_dropped_bytes: stdout.dropped_bytes,
         stderr_dropped_bytes: stderr.dropped_bytes,
+        usage,
         cgroup_name,
     })
 }

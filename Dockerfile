@@ -17,6 +17,8 @@ FROM debian:bookworm-slim AS runtime-base
 
 LABEL org.opencontainers.image.source="https://github.com/CSUSTers/agent-runtime"
 
+# More Debian packages for the commands, for example "python3 nodejs".
+ARG EXTRA_PACKAGES=""
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         bash \
@@ -34,6 +36,7 @@ RUN apt-get update \
         sed \
         tar \
         unzip \
+        $EXTRA_PACKAGES \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 runtime \
     && useradd --create-home --uid 10001 --gid 10001 runtime \

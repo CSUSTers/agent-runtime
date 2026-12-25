@@ -2,7 +2,10 @@ use super::{outcome::Failure, outcome::protocol_io, reject};
 use crate::{
     fetch_auth::{AuthError, AuthErrorKind, EffectiveLimits, VerifiedClaims},
     fetch_broker::{BrokerError, BrokerState, PeerCred, log, stream::FrameWriter},
-    fetch_protocol::{BrokerFrame, ClientFrame, FETCH_PROTOCOL_VERSION, FrameReader, SecretString},
+    fetch_protocol::{
+        BrokerFrame, ClientFrame, FETCH_PROTOCOL_VERSION, FetchCredentials, FrameReader,
+        SecretString,
+    },
 };
 use std::{sync::atomic::Ordering, time::SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -15,7 +18,7 @@ pub(super) async fn authenticate<Reader, Writer, R, C>(
     writer: &mut FrameWriter<Writer>,
     peer: PeerCred,
     state: &BrokerState<R, C>,
-) -> Result<Option<Box<VerifiedClaims>>, BrokerError>
+) -> Result<Option<(Box<VerifiedClaims>, FetchCredentials)>, BrokerError>
 where
     Reader: AsyncRead + Unpin,
     Writer: AsyncWrite + Unpin,
@@ -73,7 +76,7 @@ where
         .send(&BrokerFrame::Authenticated)
         .await
         .map_err(protocol_io)?;
-    Ok(Some(Box::new(claims)))
+    Ok(Some((Box::new(claims), auth.credentials)))
 }
 
 fn verify_token<R, C>(

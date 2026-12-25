@@ -171,7 +171,7 @@ fn versions_shapes_and_duplicate_json_keys_fail_closed() {
         serde_json::from_str::<SkillEnvLayer>(raw).unwrap();
     }
     let skills = FrozenSkillSnapshot::empty();
-    for version in [None, Some(0), Some(2)] {
+    for version in [Some(0), Some(2)] {
         assert_eq!(
             resolve_environment(version, &env(json!({"A":"x"})), &[], &skills, vec![])
                 .unwrap_err()
@@ -179,7 +179,6 @@ fn versions_shapes_and_duplicate_json_keys_fail_closed() {
             ErrorCode::RuntimeEnvVersion
         );
     }
-    resolve_environment(None, &ApplicationEnv::default(), &[], &skills, vec![]).unwrap();
     let missing = SkillEnvLayer::RuntimeGlobal {
         name: "unknown".into(),
         skill_sha256: "0".repeat(64),

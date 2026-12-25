@@ -1,9 +1,12 @@
 use super::{Route, TraceRecord, append_trace, json::JsonBody};
 use crate::{
-    AppState, ResetRequest, ResetResponse, RuntimeError, error::ErrorCode,
-    identity::RuntimeIdentity, namespace_gate::ResetLease, workspace_fs::reset_namespace,
+    AppState, ResetRequest, ResetResponse, RuntimeError,
+    error::ErrorCode,
+    identity::{Caller, RuntimeIdentity},
+    namespace_gate::ResetLease,
+    workspace_fs::reset_namespace,
 };
-use axum::{Json, extract::State, routing::post};
+use axum::{Extension, Json, extract::State, routing::post};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -18,9 +21,10 @@ pub(super) fn routes() -> Vec<Route> {
 
 async fn reset_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     JsonBody(req): JsonBody<ResetRequest>,
 ) -> Result<Json<ResetResponse>, RuntimeError> {
-    let identity = RuntimeIdentity::from_common(&req.common)?;
+    let identity = RuntimeIdentity::from_common(&req.common, caller)?;
     let key = identity.namespace_key().to_string();
     let gate = &state.namespace_gate;
     let reset_lease = if req.stop_execs {

@@ -1,7 +1,9 @@
 #[cfg(target_os = "linux")]
 use crate::sandbox;
 use crate::{
-    cgroup::{CgroupConfig, CgroupError, CgroupManager, CommandCgroup, CommandIdentity},
+    cgroup::{
+        CgroupConfig, CgroupError, CgroupManager, CommandCgroup, CommandIdentity, CommandUsage,
+    },
     runtime_fetch_proxy::CommandLaunch,
 };
 use serde::{Deserialize, Serialize};
@@ -17,7 +19,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::{Child, ChildStdin, Command},
-    sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch},
+    sync::{oneshot, watch},
     task::JoinHandle,
 };
 #[cfg(target_os = "linux")]
@@ -31,6 +33,7 @@ mod launch;
 mod live_output;
 mod model;
 mod resources;
+mod slots;
 #[cfg(target_os = "linux")]
 mod spawn;
 mod status;
@@ -49,13 +52,15 @@ pub use model::{
     SupervisorError, Termination,
 };
 use resources::{CommandResources, Leftovers};
+pub use slots::CommandSlot;
+use slots::Slots;
 #[cfg(target_os = "linux")]
 pub use spawn::{SpawnedExecHelper, install_exec_fds, spawn_exec_helper};
-use status::StartupStatus;
 pub use status::{
     EXEC_NAMESPACE_STARTUP_TIMEOUT, EXEC_STARTUP_TIMEOUT, EXEC_STATUS_RECORD_BYTES, ExecInitStage,
     ExecStartupChannelError, ExecStartupOutcome, ExecStatusRecord, await_exec_status,
 };
+use status::{StartupStatus, read_exec_status};
 pub(crate) use supervision::cleanup_directory;
 pub use supervisor::{CommandHandle, CommandSupervisor};
 

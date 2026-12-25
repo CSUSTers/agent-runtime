@@ -14,7 +14,8 @@ use agent_runtime::{
     fetch_policy::ApprovedTarget,
     fetch_protocol::{
         AuthMetadata, BrokerFrame, ClientFrame, ClientHello, ErrorCode, FETCH_PROTOCOL_VERSION,
-        FetchRequestHead, FetchResponseHead, SecretString, read_broker_frame, write_client_frame,
+        FetchCredentials, FetchRequestHead, FetchResponseHead, SecretString, read_broker_frame,
+        write_client_frame,
     },
 };
 use bytes::Bytes;
@@ -68,6 +69,7 @@ pub struct Broker {
     pub broker: FetchBroker<PublicResolver, Upstream>,
     config: BrokerConfig,
     token: SecretString,
+    credentials: FetchCredentials,
     pub requests: Arc<Mutex<Vec<ReviewedRequest>>>,
     pub uploaded_bytes: Arc<AtomicUsize>,
     pub audit: Arc<Mutex<Vec<Value>>>,
@@ -107,6 +109,7 @@ impl Broker {
             broker,
             config,
             token,
+            credentials: FetchCredentials::new(),
             requests,
             uploaded_bytes,
             audit,
@@ -119,6 +122,12 @@ impl Broker {
     /// Commands get this policy instead of `public`.
     pub fn with_policy(mut self, policy: &str) -> Self {
         self.token = token(&self.config, Some(policy));
+        self
+    }
+
+    /// The requests that start the commands contain these values.
+    pub fn with_credentials(mut self, credentials: FetchCredentials) -> Self {
+        self.credentials = credentials;
         self
     }
 
@@ -184,6 +193,7 @@ impl Broker {
         let auth = ClientFrame::Auth(AuthMetadata {
             protocol_version: FETCH_PROTOCOL_VERSION,
             token: self.token.clone(),
+            credentials: self.credentials.clone(),
         });
         write_client_frame(client, &auth).await.unwrap();
         assert!(matches!(

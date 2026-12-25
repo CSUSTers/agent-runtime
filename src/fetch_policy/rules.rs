@@ -2,9 +2,9 @@
 
 use super::{
     PUBLIC_POLICY, PolicyCode, PolicyError, ReviewedTarget, TargetHost, header::is_forbidden,
-    policy_error,
+    policy_error, valid_policy_name,
 };
-use crate::{config::ConfigError, fetch_broker::tls_config};
+use crate::{config::ConfigError, fetch_broker::tls_config, fetch_protocol::FetchCredentials};
 use http::{HeaderName, HeaderValue, Method};
 use ipnet::IpNet;
 use rustls::{
@@ -62,8 +62,14 @@ struct Credential {
     host: TargetHost,
     port: u16,
     header: HeaderName,
-    /// Marked as sensitive, so it does not appear in debug output.
-    value: HeaderValue,
+    value: CredentialValue,
+}
+
+#[derive(Clone, Debug)]
+enum CredentialValue {
+    Known(HeaderValue),
+    /// The request for the command has to contain it under this name.
+    FromRequest(String),
 }
 
 #[derive(Clone, Debug)]
@@ -109,7 +115,8 @@ struct RawPrivateTarget {
 struct RawCredential {
     host: String,
     header: String,
-    value_file: PathBuf,
+    value_file: Option<PathBuf>,
+    from_request: Option<String>,
 }
 
 /// The user of the runtime. Commands have the same one.
@@ -140,7 +147,7 @@ pub(crate) fn load_policies(path: &Path, runtime: RuntimeUser) -> Result<Policie
             if name == super::NO_FETCH_POLICY {
                 return Err(invalid(format!("the policy name {name} is reserved")));
             }
-            if !super::valid_policy_name(&name) {
+            if !valid_policy_name(&name) {
                 return Err(invalid(format!("the policy name {name:?} is not allowed")));
             }
             let rules = PolicyRules::from_file(policy, runtime)
@@ -203,8 +210,19 @@ impl PolicyRules {
             .ok()
             .filter(|name| !is_forbidden(name))
             .ok_or_else(|| format!("the header {:?} is not allowed", raw.header))?;
-        let value = read_secret_header(&raw.value_file, runtime)
-            .map_err(|reason| format!("{}: {reason}", raw.value_file.display()))?;
+        let value = match (raw.value_file, raw.from_request) {
+            (Some(path), None) => read_secret_header(&path, runtime)
+                .map(CredentialValue::Known)
+                .map_err(|reason| format!("{}: {reason}", path.display()))?,
+            (None, Some(name)) if valid_policy_name(&name) => CredentialValue::FromRequest(name),
+            (None, Some(_)) => {
+                return Err(
+                    "from_request must consist of at most 64 letters, digits, '-', '_' or '.'"
+                        .to_string(),
+                );
+            }
+            _ => return Err("exactly one of value_file and from_request is needed".to_string()),
+        };
         Ok(Credential {
             host,
             port,
@@ -245,13 +263,28 @@ impl PolicyRules {
             .find(|target| target.host == host && target.port == port)
     }
 
-    /// The headers to add to this one request. A request after a redirect is judged anew. A plain
-    /// HTTP server could be anybody, and an answer to TRACE contains the headers of the request.
+    /// The rules for a command whose request contains these values.
+    pub(crate) fn with_credentials(&self, sent: &FetchCredentials) -> Self {
+        let mut rules = self.clone();
+        for credential in &mut rules.credentials {
+            if let CredentialValue::FromRequest(name) = &credential.value
+                && let Some(value) = sent.get(name)
+                && let Some(value) = secret_header(value.expose_secret().as_bytes())
+            {
+                credential.value = CredentialValue::Known(value);
+            }
+        }
+        rules
+    }
+
+    /// The headers to add to this one request, or the name of one whose value is missing. A request
+    /// after a redirect is judged anew. A plain HTTP server could be anybody, and an answer to
+    /// TRACE contains the headers of the request.
     pub(crate) fn credentials_for(
         &self,
         method: &Method,
         target: &ReviewedTarget,
-    ) -> impl Iterator<Item = (&HeaderName, &HeaderValue)> {
+    ) -> Result<Vec<(&HeaderName, &HeaderValue)>, &str> {
         let host = without_final_dot(&target.host);
         let safe = target.url.scheme() == "https"
             && !["TRACE", "TRACK"]
@@ -259,8 +292,12 @@ impl PolicyRules {
                 .any(|echo| method.as_str().eq_ignore_ascii_case(echo));
         self.credentials
             .iter()
-            .filter(move |entry| safe && entry.host == host && entry.port == target.port)
-            .map(|entry| (&entry.header, &entry.value))
+            .filter(|entry| safe && entry.host == host && entry.port == target.port)
+            .map(|entry| match &entry.value {
+                CredentialValue::Known(value) => Ok((&entry.header, value)),
+                CredentialValue::FromRequest(name) => Err(name.as_str()),
+            })
+            .collect()
     }
 
     /// The site could answer with a session that is as good as the credential.
@@ -425,12 +462,16 @@ fn read_secret_header(path: &Path, runtime: RuntimeUser) -> Result<HeaderValue, 
         .map_err(|error| error.to_string())?;
     let value = contents.strip_suffix(b"\n").unwrap_or(&contents);
     let value = value.strip_suffix(b"\r").unwrap_or(value);
+    secret_header(value).ok_or_else(|| "the content is not a header value".to_string())
+}
+
+/// Marked as sensitive, so it does not appear in debug output.
+pub(crate) fn secret_header(value: &[u8]) -> Option<HeaderValue> {
     let mut value = HeaderValue::from_bytes(value)
         .ok()
-        .filter(|value| !value.is_empty())
-        .ok_or("the content is not a header value")?;
+        .filter(|value| !value.is_empty())?;
     value.set_sensitive(true);
-    Ok(value)
+    Some(value)
 }
 
 /// Only a missing list allows every host. A `null` could stand for a list that somebody forgot.

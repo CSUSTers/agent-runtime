@@ -101,6 +101,8 @@ pub async fn run() -> anyhow::Result<()> {
         command_supervisor,
         late_bash: Default::default(),
         bash_health,
+        capabilities: config.capabilities(),
+        programs: Default::default(),
         fetch_proxy: fetch_proxy.clone(),
         require_fetch_for_readiness,
         workspace_budget,
@@ -300,7 +302,12 @@ async fn production_command_supervisor(
         .recover_stale()
         .await
         .map_err(|error| unavailable("bash unavailable: stale cgroup recovery failed", error))?;
-    Ok(supervisor.with_max_concurrent(max_concurrent as usize, config.command_queue_timeout))
+    let max_per_namespace = config
+        .max_commands_per_namespace
+        .map_or(usize::MAX, |max| max as usize);
+    Ok(supervisor
+        .with_max_concurrent(max_concurrent as usize, config.command_queue_timeout)
+        .with_max_per_namespace(max_per_namespace))
 }
 
 fn init_tracing() {

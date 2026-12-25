@@ -19,7 +19,8 @@ async fn openapi_lists_every_endpoint_and_method() {
     let document = document();
     let documented = paths(&document);
     let routes = [
-        crate::http::protected_routes(),
+        crate::http::namespace_routes(),
+        crate::http::main_token_routes(),
         crate::http::public_routes(),
         crate::http::admin_routes(),
     ]
@@ -53,28 +54,121 @@ async fn openapi_lists_every_endpoint_and_method() {
     }
 }
 
+fn resolve<'a>(
+    document: &'a serde_json::Value,
+    schema: &'a serde_json::Value,
+) -> &'a serde_json::Value {
+    match schema["$ref"].as_str() {
+        Some(reference) => document.pointer(&reference[1..]).unwrap(),
+        None => schema,
+    }
+}
+
+/// The required fields of a request, each with a value of the right type.
+fn required_fields(
+    document: &serde_json::Value,
+    schema: &serde_json::Value,
+) -> serde_json::Map<String, serde_json::Value> {
+    let schema = resolve(document, schema);
+    let mut fields = serde_json::Map::new();
+    for part in schema["allOf"].as_array().into_iter().flatten() {
+        fields.extend(required_fields(document, part));
+    }
+    for name in schema["required"].as_array().into_iter().flatten() {
+        let name = name.as_str().unwrap();
+        let is_number = schema["properties"][name]["type"] == "integer";
+        let value = if is_number { json!(1) } else { json!("x") };
+        fields.insert(name.to_string(), value);
+    }
+    fields
+}
+
+#[tokio::test]
+async fn every_json_endpoint_refuses_unknown_fields() {
+    let document = document();
+    let mut state = test_state();
+    state.admin_token = Some(SecretString::new("admin"));
+    let app = app(state);
+    let (longest, too_long) = ("a".repeat(64), "a".repeat(65));
+    for (path, operations) in paths(&document) {
+        // Its protocol has fields that the runtime does not need.
+        if path == "/mcp" {
+            continue;
+        }
+        let Some(operation) = operations.get("post") else {
+            continue;
+        };
+        let content = &operation["requestBody"]["content"];
+        let Some(json) = content.get("application/json") else {
+            assert_eq!(path, "/v1/write_bytes");
+            continue;
+        };
+        let body = required_fields(&document, &json["schema"]);
+        let is_command = body.contains_key("command") || path == "/v1/tools/call";
+        for (field, is_name) in [
+            ("New_field1", true),
+            // Only other endpoints know it.
+            (if is_command { "usage" } else { "env" }, true),
+            (longest.as_str(), true),
+            (too_long.as_str(), false),
+            ("my-secret", false),
+            ("a`, expected `b", false),
+            ("", false),
+        ] {
+            let mut body = body.clone();
+            body.insert(field.to_string(), json!("my-secret"));
+            let mut request = request_with_json(&path, body.into());
+            let token = "Bearer admin".parse().unwrap();
+            request.headers_mut().insert(header::AUTHORIZATION, token);
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), 422, "{path} {field}");
+            let error = if is_name {
+                format!("unknown field `{field}`")
+            } else {
+                "request body has an unknown field".to_string()
+            };
+            assert_eq!(
+                error_body(response).await,
+                json!({"error": error, "code": "invalid_body", "retryable": false}),
+                "{path}"
+            );
+        }
+    }
+}
+
 #[test]
-fn openapi_marks_the_public_endpoints_and_those_for_admins() {
+fn openapi_tells_which_token_an_endpoint_needs() {
     let names = |routes: Vec<crate::http::Route>| {
         routes.into_iter().map(|(path, _)| path).collect::<Vec<_>>()
     };
     let public = names(crate::http::public_routes());
     let admin = names(crate::http::admin_routes());
+    let main_token = names(crate::http::main_token_routes());
     for (path, operations) in paths(&document()) {
+        let path = path.as_str();
         for operation in operations.values() {
-            let security = if public.contains(&path.as_str()) {
+            let security = if public.contains(&path) {
                 Some(json!([]))
-            } else if admin.contains(&path.as_str()) {
+            } else if admin.contains(&path) {
                 Some(json!([{"adminToken": []}]))
+            } else if main_token.contains(&path) {
+                Some(json!([{"token": []}]))
             } else {
                 None
             };
             assert_eq!(operation.get("security"), security.as_ref(), "{path}");
+            let responses = &operation["responses"];
             assert_eq!(
-                operation["responses"].get("401").is_none(),
-                public.contains(&path.as_str()),
+                responses.get("401").is_none(),
+                public.contains(&path),
                 "{path}"
             );
+            // The list of tools depends on the fetch policy, and a token can be for another one.
+            let without = public.contains(&path)
+                || admin.contains(&path)
+                || tokens::WITHOUT_NAMESPACE.contains(&path) && path != "/v1/tools";
+            let codes = responses["403"]["description"].as_str().unwrap_or_default();
+            assert_eq!(codes.contains("`forbidden`"), !without, "{path}");
         }
     }
 }
@@ -119,6 +213,66 @@ fn openapi_lists_every_error_code_with_its_status() {
         .filter(|code| !used.contains(**code))
         .collect::<Vec<_>>();
     assert!(unused.is_empty(), "no endpoint returns {unused:?}");
+}
+
+#[test]
+fn api_md_tells_which_errors_are_retryable() {
+    let documented = include_str!("../../docs/api.md")
+        .lines()
+        .filter_map(|line| {
+            let mut cells = line.split(" | ");
+            let (codes, retryable) = (cells.next()?, cells.nth(1)?);
+            let retryable = match retryable {
+                "`true`" => true,
+                "`false`" => false,
+                _ => return None,
+            };
+            Some((codes, retryable))
+        })
+        .flat_map(|(codes, retryable)| codes.split('`').map(move |code| (code, retryable)))
+        .collect::<BTreeMap<_, _>>();
+    for code in ErrorCode::ALL {
+        let name = match code.as_str() {
+            name if name.starts_with("runtime_env_") => "runtime_env_*",
+            name => name,
+        };
+        assert_eq!(documented.get(name), Some(&code.is_retryable()), "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn openapi_lists_every_capability() {
+    let config = crate::config::RuntimeConfig::from_env(|name| {
+        let value = match name {
+            "AGENT_RUNTIME_TOKEN" => "token",
+            "AGENT_RUNTIME_WORKSPACE_MAX_BYTES" => "1000",
+            "AGENT_RUNTIME_NAMESPACE_MAX_BYTES" => "100",
+            "AGENT_RUNTIME_MAX_COMMANDS_PER_NAMESPACE" => "2",
+            "AGENT_RUNTIME_CGROUP_MODE" => "delegated",
+            "AGENT_RUNTIME_FETCH_ENABLED" => "true",
+            "AGENT_FETCH_SOCKET" => "/run/fetch.sock",
+            "AGENT_FETCH_HMAC_KEY_FILE" => "/run/hmac.key",
+            "AGENT_FETCH_POLICY_VERSION" => "1",
+            _ => return None,
+        };
+        Some(value.to_string())
+    });
+    let mut state = test_state();
+    state.capabilities = config.unwrap().capabilities();
+    state.programs.set(vec!["bash"]).unwrap();
+    let (_, capabilities) = get(&app(state), "/v1/capabilities").await;
+
+    let names = |object: &serde_json::Value| {
+        let fields = object.as_object().unwrap();
+        fields.keys().cloned().collect::<Vec<_>>()
+    };
+    let documented = &document()["components"]["schemas"]["Capabilities"]["properties"];
+    assert_eq!(names(&capabilities), names(documented));
+    for part in ["commands", "exec", "files", "fetch"] {
+        let documented = &documented[part]["properties"];
+        assert_eq!(names(&capabilities[part]), names(documented), "{part}");
+    }
 }
 
 #[tokio::test]

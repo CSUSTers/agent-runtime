@@ -34,6 +34,7 @@ fn limits_can_be_raised_above_their_defaults() {
         ("AGENT_RUNTIME_COMMAND_NOFILE", "65536"),
         ("AGENT_RUNTIME_COMMAND_FSIZE_BYTES", "68719476736"),
         ("AGENT_RUNTIME_MAX_CONCURRENT_COMMANDS", "2"),
+        ("AGENT_RUNTIME_MAX_COMMANDS_PER_NAMESPACE", "1"),
     ])
     .unwrap();
     assert_eq!(config.command_timeout, Duration::from_secs(86400));
@@ -43,6 +44,7 @@ fn limits_can_be_raised_above_their_defaults() {
     assert_eq!(config.command_nproc, Some(4096));
     assert_eq!(config.command_nofile, 65536);
     assert_eq!(config.max_concurrent_commands, Some(2));
+    assert_eq!(config.max_commands_per_namespace, Some(1));
 }
 
 #[test]

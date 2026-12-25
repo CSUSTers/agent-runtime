@@ -65,6 +65,28 @@ pub(crate) struct NewOutput {
     pub(crate) dropped_bytes: u64,
 }
 
+impl NewOutput {
+    /// Leaves everything behind the first `limit` bytes for the next read. Returns whether there is
+    /// something.
+    pub(crate) fn truncate(&mut self, limit: usize) -> bool {
+        let mut room = limit;
+        let mut is_cut = false;
+        self.chunks.retain_mut(|(stream, bytes)| {
+            if bytes.len() <= room {
+                room -= bytes.len();
+                return true;
+            }
+            is_cut = true;
+            let kept = without_partial_end(&bytes[..room]).len();
+            room = 0;
+            self.next.0[*stream as usize] -= (bytes.len() - kept) as u64;
+            bytes.truncate(kept);
+            kept > 0
+        });
+        is_cut
+    }
+}
+
 impl LiveOutput {
     pub(crate) fn new(limit: usize) -> Self {
         Self {

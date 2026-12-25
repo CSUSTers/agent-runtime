@@ -138,8 +138,9 @@ pub struct CommandOptions {
     /// Whether [`CommandHandle::take_stdin`] returns a pipe. Otherwise the command reads an empty
     /// input.
     pub stdin: bool,
-    /// Whether the CPU budget counts for this command.
-    pub cpu_budget: bool,
+    /// For commands that may run for a long time. The CPU budget does not count for them, and all
+    /// of them together leave one slot free for others.
+    pub background: bool,
 }
 
 impl CommandOptions {
@@ -148,7 +149,7 @@ impl CommandOptions {
             timeout,
             output: OutputMode::Ends(max_output_chars),
             stdin: false,
-            cpu_budget: true,
+            background: false,
         }
     }
 
@@ -218,6 +219,7 @@ pub struct CommandOutput {
     /// Bytes of the output that are missing in `stdout`.
     pub stdout_dropped_bytes: u64,
     pub stderr_dropped_bytes: u64,
+    pub usage: CommandUsage,
     pub cgroup_name: String,
 }
 
@@ -281,8 +283,8 @@ pub enum SupervisorError {
     Busy(String),
     /// There is no space for the files of the sandbox.
     DiskFull(String),
-    /// Too many commands run already.
-    TooManyCommands,
+    /// Too many commands run already. Shown to the caller.
+    TooManyCommands(String),
     /// Shown to the caller.
     TooLarge(String),
     /// The working directory cannot be entered, for example because another command removed it.
@@ -316,6 +318,7 @@ impl fmt::Display for SupervisorError {
             Self::Unavailable(message)
             | Self::Busy(message)
             | Self::DiskFull(message)
+            | Self::TooManyCommands(message)
             | Self::TooLarge(message)
             | Self::Spawn(message)
             | Self::Command(message)
@@ -323,7 +326,6 @@ impl fmt::Display for SupervisorError {
             Self::WorkingDirectory(error) => {
                 write!(formatter, "working directory is not available: {error}")
             }
-            Self::TooManyCommands => formatter.write_str("too many commands are running"),
         }
     }
 }

@@ -9,7 +9,7 @@ pub use codec::{
 use crate::fetch_auth::EffectiveLimits;
 use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::{fmt, io};
+use std::{collections::BTreeMap, fmt, io};
 use zeroize::Zeroize;
 
 pub const FETCH_PROTOCOL_VERSION: u16 = 1;
@@ -83,6 +83,10 @@ impl<'de> Deserialize<'de> for SecretString {
     }
 }
 
+/// Values of the headers that the policy of a command takes from its request, by their names in
+/// the policy file.
+pub type FetchCredentials = BTreeMap<String, SecretString>;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
     pub protocol_version: u16,
@@ -97,6 +101,8 @@ pub struct BrokerHello {
 pub struct AuthMetadata {
     pub protocol_version: u16,
     pub token: SecretString,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub credentials: FetchCredentials,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

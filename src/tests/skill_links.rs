@@ -111,7 +111,12 @@ async fn file_endpoints_hide_what_commands_cannot_see() {
 
     let app = app(state);
     let post = async |endpoint: &str, path: &str| {
-        let body = json!({"path": path, "pattern": "secret", "recursive": true});
+        let mut body = json!({"path": path});
+        match endpoint {
+            "/v1/grep" => body["pattern"] = json!("secret"),
+            "/v1/list" => body["recursive"] = json!(true),
+            _ => {}
+        }
         call(&app, endpoint, body).await
     };
     for path in hidden.iter().chain(&["beta/shared/key"]) {

@@ -28,7 +28,6 @@ async fn the_response_names_the_policy_that_applied() {
     assert_eq!(response.fetch_policy, "none");
 
     let (_, status) = get(&app(state), "/v1/status").await;
-    assert_eq!(status["fetch_policy_supported"], true);
     assert_eq!(status["fetch_default_policy"], "none");
 }
 

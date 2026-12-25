@@ -44,6 +44,12 @@ impl CommandSupervisor {
         Self::test_direct_with_exec_status(DirectExecStatus::Payload(record.encode().to_vec()))
     }
 
+    /// The deadline for the start of every command passes. `ready_after` is when its launcher was
+    /// about to execute the target.
+    pub(crate) fn test_direct_with_late_start(ready_after: Duration) -> Self {
+        Self::test_direct_with_exec_status(DirectExecStatus::Late(ready_after))
+    }
+
     pub(in crate::exec) fn test_direct_with_exec_status(exec_status: DirectExecStatus) -> Self {
         Self::with_backend(SupervisorBackend::Direct(DirectBackend {
             cgroups: None,

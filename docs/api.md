@@ -1,29 +1,51 @@
 # HTTP 接口
 
-每个接口的字段、请求头、限制和可能的错误码见 [openapi.yaml](openapi.yaml)，可以用它生成客户端。这里写 OpenAPI 不方便表达的内容。变量的默认值和范围见[配置](configuration.md)。
+每个接口的字段、请求头、限制和可能的错误码见 [openapi.yaml](openapi.yaml)，可以用它生成客户端。这里写 OpenAPI 不方便表达的内容。变量的默认值和范围见[配置](configuration.md)。要让模型使用工作区，从[给模型的工具](#给模型的工具)开始。支持 MCP 的程序不用写代码，见 [MCP](#mcp)。
 
 ## 信任模型
 
-- 一个 runtime 只服务一个可信的宿主程序，也就是持有 token、代替最终用户调用 runtime 的程序。拿到 token，就拿到了所有 namespace 的全部权限。
+- 一个 runtime 只服务一个可信的宿主程序，也就是持有 `AGENT_RUNTIME_TOKEN`、代替最终用户调用 runtime 的程序。拿到这个 token，就拿到了所有 namespace 的全部权限。
+- 另一个程序只需要一个用户的工作区时，例如用户电脑上的编辑器，宿主程序给它一个 [namespace token](#namespace-token)。
 - namespace 用来隔开同一个宿主程序的不同用户或任务，不能当作不同宿主程序之间的权限边界。
 - namespace 由宿主程序根据自己确认过的身份生成，不能直接采用最终用户或模型给出的值。
 - 互不信任的宿主程序各运行一个 runtime，使用各自的 token、工作区根目录和 cgroup。工作区根目录和 cgroup 都不能共用：锁和配额只在进程内有效，启动时还会结束 cgroup 里残留的命令。
 - skills 和 skill 的 `.env` 属于整个 runtime，不区分 namespace。
-- 端口只对宿主程序开放。runtime 使用普通 HTTP，不提供 TLS。
+- 端口只对宿主程序和拿到 namespace token 的程序开放。runtime 使用普通 HTTP，不提供 TLS。
 
 ## 鉴权
 
-除了 `/healthz` 和 `/readyz`，所有接口都要带 `Authorization: Bearer <AGENT_RUNTIME_TOKEN>`。没有 token 或 token 错误时返回 401。`/v1/workspaces/*` 使用另一个 token，见[管理工作区](#管理工作区)。
+除了 `/healthz` 和 `/readyz`，所有接口都要带 `Authorization: Bearer <AGENT_RUNTIME_TOKEN>`。大部分接口也接受只能用于一个 namespace 的 [namespace token](#namespace-token)。没有 token，或者 token 错误、过期时返回 401。`/v1/workspaces/*` 使用另一个 token，见[管理工作区](#管理工作区)。
 
 token 在读取请求体之前检查。这时 runtime 回答之后就关闭连接，不再接收剩下的请求体。请求体较大时，有的客户端看不到 401，只看到连接错误。
 
 作为 Rust 库使用时，用 `AppState::auth` 选择鉴权方式。不需要鉴权时必须明确写 `RuntimeAuth::Disabled`。
 
+### namespace token
+
+namespace token 只能用于一个 namespace，而且会过期。宿主程序用 `AGENT_RUNTIME_TOKEN` 签发它，交给只应该访问一个工作区的程序。token 里的 `namespace` 和 `fetch_policy` 没有加密，这个程序可以读出来。
+
+```bash
+curl -s http://localhost:8080/v1/tokens \
+  -H "Authorization: Bearer $AGENT_RUNTIME_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"namespace": "user-1", "expires_in_secs": 3600, "fetch_policy": "code-host"}'
+# {"token":"eyJ…","expires_at":1761238167}
+```
+
+- **能做什么**：和 `AGENT_RUNTIME_TOKEN` 一样放在 `Authorization` 里，可以读写文件、执行命令、使用[给模型的工具](#给模型的工具)（也可以通过 [MCP](#mcp)）、reset 这个工作区，以及读取 `/v1/skills` 和 `/v1/capabilities`。用于 `/v1/status`、`/metrics` 和 `/v1/tokens` 时返回 403。
+- **namespace**：请求里可以不写。写成别的 namespace 时返回 403。
+- **访问外网**：所有命令使用签发时写的[策略](fetch.md#策略)，没有写时使用部署的默认策略。请求里的 `fetch_policy` 只能是同一个策略或者 `none`，否则返回 403。
+- **skill 的 `.env`**：里面是运维的秘密，所以 `skill_env` 里有 `runtime-global` 时返回 403。
+- **和宿主程序共用一个 namespace**：拿到 token 的程序可以修改工作区里的脚本，也可以使用宿主程序在这个 namespace 里启动的后台命令，包括写它的标准输入。所以宿主程序不要在这里运行带有秘密或者策略更宽的命令。
+- **有效期**：`expires_in_secs` 最长是 31536000，也就是 365 天。runtime 不保存签发过的 token，不能单独作废其中一个。丢失时只能更换 `AGENT_RUNTIME_TOKEN`，这会让所有 namespace token 一起失效。所以有效期要短，到期之前再签发一个。到期时正在运行的命令不受影响，新的 token 可以继续使用它们。
+- **签发的条件**：`AGENT_RUNTIME_TOKEN` 至少有 32 字节，否则返回 403。它太短时，拿到 namespace token 的人可以反复尝试，直到找出它。
+- **和其他用户共用的资源**：同时运行的命令数，以及所有工作区合计的配额，所以应该设置 `AGENT_RUNTIME_MAX_COMMANDS_PER_NAMESPACE` 和 `AGENT_RUNTIME_NAMESPACE_MAX_BYTES`。已经结束的后台命令也是所有 namespace 合计[保留一定的数量](#限制)：一个程序连续启动很多条时，别人还没有读的输出会提前被删除。内存也是共用的：几百个大请求同时发来，或者每秒启动几十条很短的命令，都可能让 runtime 或者别人的命令因为内存不足被终止，所以前面的反向代理要限制每个客户端的连接数和请求频率。proot 沙箱里的命令可能影响别人的命令，所以用户互不信任时要用 namespace 沙箱，见 [proot 沙箱](#proot-沙箱)。
+
 ## 例子
 
 读写文件和执行命令的请求都有这两个字段：
 
-- `namespace` 决定使用哪个工作区。工作区不用事先创建，`/v1/reset` 删除它。
+- `namespace` 决定使用哪个工作区。工作区不用事先创建，`/v1/reset` 删除它。使用 namespace token 时可以不写。
 - `run_id` 是调用方自己定的标记，例如一次对话的编号，用来在日志和 [trace](configuration.md#trace) 里找到这些请求。那里只有散列值，用 `printf %s run-1 | sha256sum` 可以算出来。
 
 ```bash
@@ -31,7 +53,7 @@ curl -s http://localhost:8080/v1/bash \
   -H "Authorization: Bearer $AGENT_RUNTIME_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"namespace": "user-1", "run_id": "run-1", "command": "echo hello > a.txt; ls", "timeout": "10s"}'
-# {"bash_env_version":1,"termination":"exited","exit_code":0,"stdout":"a.txt\n","stderr":"","duration_ms":21,"timeout_ms":10000,"truncated":false,"stdout_dropped_bytes":0,"stderr_dropped_bytes":0,"fetch_policy":"none"}
+# {"bash_env_version":1,"termination":"exited","exit_code":0,"stdout":"a.txt\n","stderr":"","duration_ms":21,"timeout_ms":10000,"truncated":false,"stdout_dropped_bytes":0,"stderr_dropped_bytes":0,"cpu_ms":13,"memory_peak_bytes":3870720,"fetch_policy":"none"}
 
 curl -s http://localhost:8080/v1/read \
   -H "Authorization: Bearer $AGENT_RUNTIME_TOKEN" \
@@ -46,13 +68,113 @@ curl -s http://localhost:8080/v1/write_bytes \
 # {"ok":true,"path":"/workspace/data.bin","bytes_written":1024,"sha256":"…"}
 ```
 
+## 给模型的工具
+
+很多模型接口支持工具：宿主程序把工具的名字、说明和参数格式发给模型，模型回答要调用哪个工具、参数是什么，宿主程序执行之后，把结果发给模型。runtime 提供现成的工具，宿主程序只要转发，用哪种模型接口都可以：
+
+```text
+tools = GET /v1/tools
+模型每次调用工具时:
+    r = POST /v1/tools/call {"namespace": "user-1", "run_id": "run-1", "name": call.name, "arguments": call.arguments}
+    把 r.text 作为这次调用的结果发给模型
+```
+
+例如：
+
+```bash
+curl -s http://localhost:8080/v1/tools/call \
+  -H "Authorization: Bearer $AGENT_RUNTIME_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"namespace": "user-1", "run_id": "run-1", "name": "bash", "arguments": {"command": "cat a.txt b.txt"}}'
+# {"text":"hello\n[stderr]\ncat: b.txt: No such file or directory\n[exit code 1]","is_error":false,"result":{"termination":"exited","exit_code":1,…}}
+```
+
+| 工具 | 参数（`?` 表示可以不写） | 作用 |
+| --- | --- | --- |
+| `bash` | `command`、`cwd?`、`timeout_seconds?`、`background?` | 执行命令，使用 `/v1/bash`。`background` 是 `true` 时使用 `/v1/exec`，命令在[后台](#后台命令)运行 |
+| `bash_output` | `exec_id`、`wait_seconds?` | 返回后台命令的新输出，以及它是否还在运行。runtime 记住上次读到哪里，和 `/v1/exec/output` 的 `cursor` 无关。没有收到的回答不会再返回一次，里面的输出可以从 `/v1/exec/output` 读取 |
+| `bash_stop` | `exec_id` | 终止后台命令，使用 `/v1/exec/stop` |
+| `read` | `path`、`start_line?`、`max_lines?` | 读文本文件，使用 `/v1/read` |
+| `write` | `path`、`content` | 写文本文件，使用 `/v1/write` |
+| `edit` | `path`、`old_string`、`new_string`、`replace_all?` | 替换文件里的一段文字，使用 `/v1/edit` |
+| `list` | `path?`、`recursive?` | 列出目录，不包括 `.git`，使用 `/v1/list` |
+| `grep` | `pattern`、`path?` | 搜索文件，不包括 `.git`，使用 `/v1/grep` |
+
+关闭了 bash 时，没有前三个工具。
+
+- **读取列表**：每次对话开始时读取一次，不要写死在程序里。工具的说明里有这个部署的时限、能用的程序和 [skills](#skills)，也会随版本改进。部署不变时，内容和顺序都不变，模型接口可以一直使用缓存的提示词。只有 `bash` 的说明，在 bash 第一次可用时可能改变：那时才知道有哪些程序，以及用哪种沙箱。
+- **参数格式** `input_schema` 是 JSON Schema。有的模型接口把这个字段叫做 `parameters`。
+- **`arguments`** 原样使用模型给出的内容。可以是对象，也可以是包含这个对象的字符串，因为有的模型接口给出字符串。
+- **由宿主程序决定的内容**：`env`、`skill_env`、`fetch_policy` 和 `fetch_credentials` 的含义和 `/v1/bash` 相同，只有 `bash` 使用它们。它们和 `namespace` 都不在参数格式里，模型写进 `arguments` 时会被拒绝。
+- **访问外网**：调用时写了 `fetch_policy`，读取列表时也要写同一个值，例如 `/v1/tools?fetch_policy=none`。这样 `bash` 的说明才和实际一致。
+- **`cwd`**：请求里的 `cwd` 是相对路径的起点，也是命令开始的目录。工具的说明里写的总是默认的 `/workspace`，所以使用别的目录时，要在提示词里告诉模型。
+- **模型的错误**：例如参数不对，或者文件不存在。模型看到原因就能改正，所以状态码是 200，`is_error` 是 `true`，`code` 是[错误码](#错误)，`text` 是原因，同样发给模型。命令只要运行过，`is_error` 就是 `false`，不管退出码是多少。
+- **其他错误**由宿主程序处理，和其他接口一样返回 4xx 或 5xx，见[错误](#错误)。
+- **`result`** 是所用接口的完整回答，给宿主程序用，例如退出码和用掉的 CPU 时间。程序不要分析 `text`，它的文字可能改写。
+- **HTTP 超时**和没有写时限的 `/v1/bash` [一样计算](#查询限制和可用的程序)，而且要超过 30 秒：`bash_output` 最多等这么久。
+
+## MCP
+
+[MCP](https://modelcontextprotocol.io)（Model Context Protocol）是智能体程序查找和调用工具的协议，很多编辑器和聊天程序都支持它。这样的程序不用写代码就能使用[给模型的工具](#给模型的工具)，只要在它的配置里写上 `/mcp` 的地址和请求头。例如下面的 `.mcp.json`，文件名和字段名因程序而异：
+
+```json
+{
+  "mcpServers": {
+    "runtime": {
+      "type": "http",
+      "url": "https://runtime.example/mcp",
+      "headers": {"Authorization": "Bearer eyJ…"}
+    }
+  }
+}
+```
+
+用户电脑上的程序要用 [namespace token](#namespace-token)。不要把 `AGENT_RUNTIME_TOKEN` 写进这样的配置，它能访问所有工作区。runtime 不提供 TLS，所以从别的主机连接时，前面要有反向代理。
+
+| 请求头 | 含义 |
+| --- | --- |
+| `X-Runtime-Namespace` | 使用哪个工作区。用 `AGENT_RUNTIME_TOKEN` 时必须写，没有默认值。用 namespace token 时可以不写 |
+| `X-Runtime-Run-Id` | 和其他接口的 `run_id` 相同。不写时是 `mcp` |
+| `X-Runtime-Fetch-Policy` | 和其他接口的 [`fetch_policy`](#命令访问外网) 相同 |
+
+runtime 因为这些请求头拒绝请求时，状态码仍然是 200，原因在回答的 `error.message` 里，因为有的客户端不显示其他状态码的内容。token 错误时返回 401，token 不允许这个 namespace 时返回 403，和其他接口一样。token 不允许这个策略时，读取工具列表返回 403，调用 `bash` 得到工具的错误。
+
+- **时限**：`bash` 最多运行 50 秒，部署的时限更短时按部署的时限，因为很多客户端等 60 秒就放弃。更长的任务用 `background`。命令排队的时间不算在内，所以客户端和反向代理的超时最好是 50 秒加上 `commands.queue_ms`，再加几秒，见[查询限制](#查询限制和可用的程序)。
+- **断开连接**时，正在运行的命令被取消，后台命令继续运行。用 2025-11-25 和更早的协议版本时，有的客户端取消调用却不断开连接，只发送通知 `notifications/cancelled`。runtime 忽略这个通知，命令继续运行，直到结束或者达到时限。
+- **工具的错误**都是给模型的结果，`isError` 是 `true`。`/v1/tools/call` 用 4xx 和 5xx 返回的错误也是这样，因为这里没有能处理它们的宿主程序。
+- **不能使用** `env`、`skill_env`、`fetch_credentials` 和请求的 `cwd`。需要它们的宿主程序使用 `/v1/tools/call`。
+- **协议版本**是 2026-07-28、2025-11-25、2025-06-18 和 2025-03-26。只有工具，没有 MCP 的其他功能。每个请求得到一个 JSON 回答，没有会话，也没有事件流，所以 `GET /mcp` 返回 405。
+- **网页**发来的请求带有 `Origin`，其中的主机名必须和 `Host` 里的相同，否则返回 403。
+
+## 查询限制和可用的程序
+
+`GET /v1/capabilities` 返回这个 runtime 的限制和命令能用的程序。调用方启动时请求一次就够了，runtime 重启之后才会变。例如：
+
+```json
+{
+  "version": "0.2.1",
+  "max_output_chars": 12000,
+  "commands": {"timeout_ms": 120000, "queue_ms": 30000, "max_concurrent": 3, "max_per_namespace": 2, "memory_bytes": 268435456, "processes": 64},
+  "exec": {"timeout_ms": 3600000, "idle_timeout_ms": 600000, "max_per_namespace": 2, "output_bytes": 1048576, "retention_ms": 300000},
+  "files": {"max_json_body_bytes": 2097152, "max_read_bytes": 268435456, "max_write_bytes": 268435456, "namespace_max_bytes": 1073741824},
+  "fetch": {"default_policy": "public"},
+  "programs": ["bash", "git", "jq", "python3"]
+}
+```
+
+- **`/v1/bash` 的 HTTP 超时**至少是请求里的 `timeout_ms`，加上 `commands.queue_ms`，再加几秒。请求里没有写时限时，用 `commands.timeout_ms` 计算。超时太短的客户端会先断开连接，命令随之被取消。`/v1/exec` 启动命令之后就返回，它的超时是 `commands.queue_ms` 加几秒。
+- `programs` 是命令在 `PATH` 里能找到的编程语言和常用工具。[给模型的工具](#给模型的工具)已经说明了它们，自己写说明时也可以使用。它只包含一份固定名单里的程序，其他程序也可能存在。
+- 没有打开的功能不会出现：关闭了 bash 时没有 `commands` 和 `exec`，没有打开 fetch 时没有 `fetch`。没有 `commands.max_per_namespace` 时，一个 namespace 可以用完 `max_concurrent`。没有 `namespace_max_bytes` 时，所有 namespace 只有一个共同的配额。没有 `idle_timeout_ms` 时，后台命令可以一直空闲。
+- `programs` 和 `max_concurrent` 要等 bash 第一次可用之后才有。
+- 返回 404 时，runtime 是没有这个接口的旧版本。它还会忽略不认识的请求字段，见[兼容性](#兼容性)。
+
 ## 路径
 
 - 沙箱里和接口里的路径相同：工作区是 `/workspace`，skills 是 `/skills`。
 - 相对路径从 `cwd` 开始，`cwd` 默认是 `/workspace`。`cwd` 自己是相对路径时，从 `/workspace` 开始。
 - 不能使用 `..`，也不能经过软链接，即使目标在工作区里。
 - `/skills` 只读，里面的 `.env`，以及名字是 `.env` 的相对软链接指向的文件或目录，命令和文件接口都看不到。`read_bytes` 和 `write_bytes` 只能用于工作区。
-- `/v1/list`、`/v1/stat`、`/v1/delete` 和 `/v1/move` 更严格：`path` 和 `cwd` 里不能有反斜杠，两端不能有空白字符。其他接口会把反斜杠当成 `/`，并去掉两端的空白字符。
+- `/v1/list`、`/v1/stat`、`/v1/delete` 和 `/v1/move` 更严格：`path` 和 `cwd` 里不能有反斜杠，两端不能有空白字符。`/v1/tools/call` 的 `cwd` 也是这样。其他接口会把反斜杠当成 `/`，并去掉两端的空白字符。
 - 名字末尾有空格的文件，在后面加一个 `/` 就可以访问，例如 `/workspace/a.txt /`。`/v1/list` 直接返回这种写法。
 
 ## 管理文件
@@ -66,7 +188,7 @@ curl -s http://localhost:8080/v1/list \
 #  {"path":"/workspace/src","type":"dir","mtime_ms":1761234560000}],"truncated":true,"next_cursor":"737263"}
 ```
 
-- 这些接口不需要 bash。先看 `/v1/status` 里有没有 `file_api_version`，没有就是旧版本。
+- 这些接口不需要 bash。
 - 分页时，每一页都重新读取目录。两页之间增加或删除的文件可能出现，也可能不出现，其他文件不会重复或遗漏。
 - 删除和移动各在一步内完成。目录里有文件正在写入时返回 `destination_busy`，写入不受影响。
 - 删除的目录先移到工作区根目录下的 `.runtime-trash`，在后台删除，失败时每 30 秒重试，启动时清空。配额马上释放，磁盘空间要等后台删完。
@@ -86,7 +208,6 @@ POST /v1/edit
 
 - 从 `next_line` 继续读，直到响应里没有它。各段接起来就是原文件，包括换行符。例外是有 `line_truncated` 的响应：它只有一个长行的开头，这一行的其余部分用 `/v1/read_bytes` 读取。
 - `"start_line": -200` 返回最后 200 行，适合看日志。
-- 旧版本忽略 `start_line`，每次都返回文件的开头。所以要检查响应里有没有 `start_line`，否则可能陷入死循环。
 - 没有写 `replace_all` 时，`old_string` 必须正好出现一次。出现多次时返回 400，文件不变。
 
 ## 管理工作区
@@ -151,7 +272,7 @@ curl -sf http://localhost:8080/v1/workspaces/export \
 `/v1/bash` 的 `env` 直接给命令设置变量。`skill_env` 按 skill 分层设置：后面的层覆盖前面的层，`env` 覆盖所有层。每一层的 `source` 有两种：
 
 - `inline`：变量写在这一层的 `env` 里。
-- `runtime-global`：使用 runtime 里那个 skill 的 `.env`。`skill_sha256` 要和 `/v1/skills` 里的 `sha256` 相同。
+- `runtime-global`：使用 runtime 里那个 skill 的 `.env`。`skill_sha256` 要和 `/v1/skills` 里的 `sha256` 相同。不能和 namespace token 一起用。
 
 一个请求里的变量，包括被覆盖的，合计最多 64 个，写成 JSON 数组 `[["名字","值"],…]` 最多 8,192 字节。单个值最多 2,048 字节。
 
@@ -170,49 +291,60 @@ curl -sf http://localhost:8080/v1/workspaces/export \
 ## 错误
 
 ```json
-{"error": "workspace capacity limit exceeded", "code": "quota_exceeded"}
+{"error": "workspace capacity limit exceeded", "code": "quota_exceeded", "retryable": false}
 ```
 
-程序只应该判断 `code`。`error` 是给人看的，以后可能改写。同一个 `code` 的状态码总是相同。4xx 由调用方解决，5xx 要由运维处理。
+`error` 是给人和模型看的，程序用 `code` 和 `retryable` 判断：
 
-| `code` | 状态码 | 怎么处理 |
-| --- | --- | --- |
-| `unauthorized` | 401 | 检查 token |
-| `unsupported_media_type`、`invalid_json`、`invalid_body`、`invalid_argument` | 415、400、422、400 | 修改请求。错误里有字段名，没有传入的值 |
-| `body_too_large` | 413 | 大文件改用 `/v1/write_bytes`。已经在用它时，调高 `x-runtime-max-bytes` |
-| `body_incomplete` | 400 | 重新发送。runtime 正在停机时，还没有传完的上传也得到它 |
-| `body_timeout` | 408 | 检查网络，再重新发送：太久没有收到请求体的新数据 |
-| `path_not_allowed` | 403 | 换一个路径 |
-| `permission_denied` | 403 | 用命令修改文件或目录的权限 |
-| `path_not_found`、`wrong_file_type`、`name_too_long` | 400 | 换一个路径 |
-| `not_utf8` | 400 | 改用 `/v1/read_bytes` |
-| `file_too_large` | 413 | 下载时用 `offset` 和 `length` 分段。按行读取时改用 `/v1/read_bytes`。编辑时改用命令 |
-| `invalid_patch` | 400 | 重新生成补丁 |
-| `patch_conflict` | 409 | 重新读文件，再生成补丁或 `old_string` |
-| `invalid_pattern` | 400 | 简化正则表达式 |
-| `destination_busy` | 409 | 稍后原样重试：另一个请求正在写同一个文件，或者正在写要删除、移动的目录里的文件 |
-| `destination_exists` | 409 | 换一个目标路径。目标是文件时，也可以设置 `overwrite` |
-| `directory_too_large` | 413 | 用命令列出这个目录：条目太多，2 秒内读不完 |
-| `content_changed` | 409 | 重新读文件：它的内容已经不是 `expected_sha256`，或者它已经不存在 |
-| `namespace_active` | 409 | 等这个 namespace 的其他请求结束，再重试。`exec_ids` 是还在运行的后台命令，见[后台命令](#后台命令) |
-| `reset_in_progress` | 409 | 稍后重试：这个 namespace 的另一次 reset 还没有结束 |
-| `quota_exceeded` | 409 | 清理工作区，规则见下面的配额一节 |
-| `quota_check_failed` | 500 | 通知运维 |
-| `disk_full` | 507 | 磁盘满了，命令也不能启动。用 `/v1/delete` 删除不用的文件，或者通知运维 |
-| `command_too_large` | 400 | 先把脚本写进文件，再执行它 |
-| `too_many_commands` | 429 | 同时运行的命令已经到上限，排队也没有等到。命令没有运行，稍后重试 |
-| `resources_exhausted` | 503 | 进程、内存或文件描述符暂时不够，命令没有运行。稍后重试 |
-| `bash_disabled` | 501 | runtime 的配置关闭了 bash，不要重试。文件接口可用 |
-| `bash_unavailable` | 503 | 等待恢复。文件接口仍然可用 |
-| `exec_not_found` | 404 | 重新创建。编号不存在、属于别的 namespace、已经过了保留时间，或者 runtime 重启过 |
-| `too_many_execs` | 429 | 终止这个 namespace 里不用的后台命令，或者等它们结束 |
-| `exec_exited`、`stdin_closed` | 409 | 不要再写标准输入。用 `/v1/exec/output` 查看结果 |
-| `skills_invalid` | 500 | 通知运维：skills 目录里有不合格的内容 |
-| `runtime_env_*` | 400 | 修改 `env` 或 `skill_env`。变量名合法时，`error` 里有变量名，例如 `runtime_env_reserved: PATH`；没有变量的值 |
-| `route_not_found`、`method_not_allowed` | 404、405 | 检查地址和 runtime 的版本。文件不存在时不会返回 404，后台命令不存在时是 `exec_not_found` |
-| `internal` | 500 | 通知运维。原因在服务端日志里 |
+- `retryable` 是 `true` 时，原样重发同一个请求，可能很快就会成功。这个请求没有启动命令，也没有修改文件，所以重发是安全的。响应里还有 `Retry-After: 1`，意思是一秒之后再试。重发的次数要有上限。
+- `retryable` 是 `false` 时，4xx 由调用方解决，5xx 要由运维处理。
+
+| `code` | 状态码 | `retryable` | 怎么处理 |
+| --- | --- | --- | --- |
+| `unauthorized` | 401 | `false` | 检查 token。namespace token 可能过期了，或者 `AGENT_RUNTIME_TOKEN` 更换过，要重新签发 |
+| `forbidden` | 403 | `false` | [namespace token](#namespace-token) 不允许这个请求，或者 `AGENT_RUNTIME_TOKEN` 太短，不能签发它，或者 [`/mcp`](#mcp) 的请求来自别的网站的网页。`error` 里写着是哪一种 |
+| `unsupported_media_type`、`invalid_json`、`invalid_body`、`invalid_argument` | 415、400、422、400 | `false` | 修改请求。错误里有字段名，没有传入的值 |
+| `body_too_large` | 413 | `false` | 大文件改用 `/v1/write_bytes`。已经在用它时，调高 `x-runtime-max-bytes` |
+| `body_incomplete` | 400 | `true` | 重新发送。runtime 正在停机时，还没有传完的上传也得到它 |
+| `body_timeout` | 408 | `true` | 检查网络，再重新发送：太久没有收到请求体的新数据 |
+| `path_not_allowed` | 403 | `false` | 换一个路径 |
+| `permission_denied` | 403 | `false` | 用命令修改文件或目录的权限 |
+| `path_not_found`、`wrong_file_type`、`name_too_long` | 400 | `false` | 换一个路径 |
+| `not_utf8` | 400 | `false` | 改用 `/v1/read_bytes` |
+| `file_too_large` | 413 | `false` | 下载时用 `offset` 和 `length` 分段。按行读取时改用 `/v1/read_bytes`。编辑时改用命令 |
+| `invalid_patch` | 400 | `false` | 重新生成补丁 |
+| `patch_conflict` | 409 | `false` | 重新读文件，再生成补丁或 `old_string` |
+| `invalid_pattern` | 400 | `false` | 简化正则表达式 |
+| `destination_busy` | 409 | `true` | 稍后原样重试：另一个请求正在写同一个文件，或者正在写要删除、移动的目录里的文件 |
+| `destination_exists` | 409 | `false` | 换一个目标路径。目标是文件时，也可以设置 `overwrite` |
+| `directory_too_large` | 413 | `false` | 用命令列出这个目录：条目太多，2 秒内读不完 |
+| `content_changed` | 409 | `false` | 重新读文件：它的内容已经不是 `expected_sha256`，或者它已经不存在 |
+| `namespace_active` | 409 | `false` | 等这个 namespace 的其他请求结束，再重试。`exec_ids` 是还在运行的后台命令，见[后台命令](#后台命令) |
+| `reset_in_progress` | 409 | `true` | 稍后重试：这个 namespace 的另一次 reset 还没有结束 |
+| `quota_exceeded` | 409 | `false` | 清理工作区，规则见下面的配额一节 |
+| `quota_check_failed` | 500 | `false` | 通知运维 |
+| `disk_full` | 507 | `false` | 磁盘满了，命令也不能启动。用 `/v1/delete` 删除不用的文件，或者通知运维 |
+| `command_too_large` | 400 | `false` | 先把脚本写进文件，再执行它 |
+| `too_many_commands` | 429 | `true` | 同时运行的命令已经到上限，排队也没有等到。命令没有运行，稍后重试。到的是这个 namespace 自己的上限时，`error` 里有说明，也可以先终止不需要的后台命令 |
+| `resources_exhausted` | 503 | `true` | 进程、内存或文件描述符暂时不够，命令没有运行。稍后重试 |
+| `bash_disabled` | 501 | `false` | runtime 的配置关闭了 bash，不要重试。文件接口可用 |
+| `bash_unavailable` | 503 | `true` | 等待恢复。文件接口仍然可用 |
+| `exec_not_found` | 404 | `false` | 重新创建。编号不存在、属于别的 namespace、已经过了保留时间，或者 runtime 重启过 |
+| `too_many_execs` | 429 | `false` | 终止这个 namespace 里不用的后台命令，或者等它们结束 |
+| `exec_exited`、`stdin_closed` | 409 | `false` | 不要再写标准输入。用 `/v1/exec/output` 查看结果 |
+| `skills_invalid` | 500 | `false` | 通知运维：skills 目录里有不合格的内容 |
+| `runtime_env_*` | 400 | `false` | 修改 `env` 或 `skill_env`。变量名合法时，`error` 里有变量名，例如 `runtime_env_reserved: PATH`；没有变量的值 |
+| `route_not_found`、`method_not_allowed` | 404、405 | `false` | 检查地址和 runtime 的版本。文件不存在时不会返回 404，后台命令不存在时是 `exec_not_found` |
+| `internal` | 500 | `false` | 通知运维。原因在服务端日志里 |
 
 返回给调用方的错误里没有宿主机上的路径。完整的原因写在服务端日志里。bash 不可用的原因还可以在 `/v1/status` 的 `readiness_error` 里看到。
+
+## 兼容性
+
+- **不会改变**：已有字段的含义，已有错误码的状态码和 `retryable`。
+- **随时可能增加，不另外通知**：接口、给模型的工具、可选的请求字段、响应里的字段、错误码和指标。所以客户端要忽略响应里不认识的字段。遇到不认识的错误码时，看状态码和 `retryable`。
+- **请求里不认识的字段会被拒绝**，返回 422 `invalid_body`。所以把新的字段发给旧的 runtime 时，调用方马上就会知道，不会以为它起了作用。没有 `/v1/capabilities` 的 runtime 更旧，它忽略不认识的字段。`/mcp` 也忽略它们。
+- `error` 的文字可能改写。它可以给模型看，程序的判断只用 `code` 和 `retryable`。
 
 ## 命令怎样结束
 
@@ -236,6 +368,11 @@ curl -sf http://localhost:8080/v1/workspaces/export \
 
 输出超过上限时保留开头和结尾，中间是一行 `[truncated: N bytes dropped]`，总长度不超过上限。`stdout_dropped_bytes` 和 `stderr_dropped_bytes` 是丢掉的字节数。
 
+`cpu_ms` 和 `memory_peak_bytes` 是命令用掉的资源，除了 `error`，不管它怎样结束都有。后台命令结束之后，状态里也有。两个值都把命令的所有进程算在一起，也包括启动沙箱的部分。
+
+- `cpu_ms`：CPU 时间，各个核相加，单位是毫秒。
+- `memory_peak_bytes`：同一时刻最多用了多少内存。它包括内核在命令读写文件时新增的缓存，所以写一个 50 MiB 的文件，它就超过 50 MiB。已经在缓存里的文件不算，所以同一条命令再运行一次，数值可能小得多。内存不够时，内核会收回这些缓存，因此接近上限不一定表示程序需要这么多。内核早于 5.19 时没有这个字段。
+
 ## 后台命令
 
 `/v1/exec` 启动一条命令，立刻返回编号。之后用编号读输出、写标准输入或者终止它。命令不依赖 HTTP 连接，适合长时间的构建和测试、开发服务器，以及需要输入的程序。命令、环境变量和沙箱都和 `/v1/bash` 相同。
@@ -250,7 +387,7 @@ api /v1/exec/output '{"namespace": "user-1", "run_id": "run-1", "exec_id": "5f0c
 # {"exec_id":"5f0c…","state":"running","duration_ms":840,"timeout_ms":900000,"fetch_policy":"none","chunks":[{"stream":"stdout","data":"ok  parser\n"}],"next_cursor":"11.0","dropped_bytes":0}
 
 api /v1/exec/output '{"namespace": "user-1", "run_id": "run-1", "exec_id": "5f0c…", "cursor": "11.0", "wait_ms": 20000}'
-# {"exec_id":"5f0c…","state":"exited","duration_ms":9210,"timeout_ms":900000,"fetch_policy":"none","termination":"exited","exit_code":0,"chunks":[],"next_cursor":"11.0","dropped_bytes":0}
+# {"exec_id":"5f0c…","state":"exited","duration_ms":9210,"timeout_ms":900000,"fetch_policy":"none","termination":"exited","exit_code":0,"cpu_ms":8470,"memory_peak_bytes":187695104,"chunks":[],"next_cursor":"11.0","dropped_bytes":0}
 ```
 
 ### 读输出
@@ -293,18 +430,26 @@ api /v1/exec/output '{"namespace": "user-1", "run_id": "run-1", "exec_id": "5f0c
 | 结束之后还能读取的时间 | 5 分钟 | `AGENT_RUNTIME_EXEC_RETENTION_SECS` |
 | 已经结束、还能读取的数量，所有 namespace 合计。超出时先删除最早结束的 | 64 | `AGENT_RUNTIME_EXEC_MAX_ENDED` |
 
-- 后台命令和 `/v1/bash` 共用同时运行的命令数。后台命令会长时间占用名额，其他 namespace 的命令可能因此收到 `too_many_commands`。
+- 后台命令和 `/v1/bash` 共用同时运行的命令数。所有 namespace 的后台命令合计总是给 `/v1/bash` 留出一个名额，除非总共只有一个。没有名额时先排队，等不到就返回 `too_many_commands`。
 - 没有累计 CPU 时间的上限，只有时限和 CPU 速率的限制。
 - `fetch` 的次数和并发按一条后台命令计算，所以一个很长的会话可能用完次数。
 
 ## 命令访问外网
 
-运维打开 fetch 之后（`/v1/status` 的 `fetch_enabled`），命令可以用 `fetch` 发送 HTTP 请求，用法和退出码见 [fetch](fetch.md#使用)。
+运维打开 fetch 之后（`/v1/capabilities` 里有 `fetch`），命令可以用 `fetch` 发送 HTTP 请求，用法和退出码见 [fetch](fetch.md#使用)。
 
-`/v1/bash` 和 `/v1/exec` 的 `fetch_policy` 选择一个由运维定义的[策略](fetch.md#策略)，它决定这条命令能访问哪些站点。`none` 表示不能访问网络。没有写时使用 `/v1/status` 里的 `fetch_default_policy`。响应里的 `fetch_policy` 是实际使用的策略，没有打开 fetch 时是 `none`。策略由宿主程序选择，不要让模型选择。
+`/v1/bash`、`/v1/exec` 和 `/v1/tools/call` 的 `fetch_policy` 选择一个由运维定义的[策略](fetch.md#策略)，它决定这条命令能访问哪些站点。`none` 表示不能访问网络。没有写时使用 `/v1/capabilities` 里的 `fetch.default_policy`。使用 [namespace token](#namespace-token) 时，策略由 token 决定，请求只能改成 `none`。响应里的 `fetch_policy` 是实际使用的策略，没有打开 fetch 时是 `none`。策略由宿主程序选择，不要让模型选择。
 
-- 名字的格式不对时返回 400，命令不运行。名字不存在时，命令照常运行，里面的 `fetch` 失败，退出码是 65，标准错误里有原因。
-- 旧版本忽略 `fetch_policy`。先检查 `/v1/status` 里有没有 `fetch_policy_supported`。
+名字的格式不对时返回 400，命令不运行。名字不存在时，命令照常运行，里面的 `fetch` 失败，退出码是 65，标准错误里有原因。
+
+`fetch_credentials` 是命令访问网站时用的凭据，例如用户自己的访问令牌。名字由运维在策略里用 [`from_request`](fetch.md#每个用户自己的凭据) 定义，值是完整的请求头内容：
+
+```json
+{"namespace": "user-1", "run_id": "run-1", "command": "fetch https://api.code.example/user",
+ "fetch_policy": "code-host-user", "fetch_credentials": {"code-host": "Bearer abc123"}}
+```
+
+转发请求的程序 broker 把值加到策略指定的请求上。和 `env` 里的变量不同，命令看不到它。最多 16 个值，连同名字合计 8 KiB。值里不能有换行，从文件读取时要去掉末尾的换行，否则返回 400。策略没有用到的名字会被忽略，所以每次都可以发送同样的内容。缺少策略需要的值时，命令照常运行，访问那个站点的 `fetch` 失败，退出码是 65。
 
 ## 命令能用什么
 
@@ -346,26 +491,24 @@ proot 只用来兼容不能创建 user namespace 的系统，而且只适合互�
 
 ## 容易忽略的行为
 
-- 请求里不认识的字段会被忽略，不报错。
 - `/v1/read` 和 `/v1/grep` 返回的 `bytes` 总是 0。
-- 使用 `env` 或 `skill_env` 时，必须同时发送 `"bash_env_version": 1`。
 - `/v1/grep` 的正则表达式有语法错误时，把它当作普通文字搜索。
 - `/v1/grep` 的 `truncated` 为 true 时，没有结果不代表工作区里没有这个内容。`truncated_by` 说明原因，`output` 的末尾也有同样的说明。这时可以缩小 `path` 再搜索。
 - `/v1/grep` 按 UTF-8 编码的字节匹配，所以用中文搜索时找不到 GBK 等其他编码的文件里的同一个词。
-- `timeout` 可以写秒数，或者带单位 `ms`、`s`、`m`、`h` 的数，例如 `1.5s`、`1m30s`。也可以用整数字段 `timeout_ms`，两者只能写一个。超过上限的值按上限执行，其他写法返回 400。旧版本的 runtime 会忽略 `timeout_ms`。
-- 同时运行的命令有上限，超出的先排队。排队的时间不计入命令的 `timeout`，客户端的超时要留出这段时间。
+- `timeout` 可以写秒数，或者带单位 `ms`、`s`、`m`、`h` 的数，例如 `1.5s`、`1m30s`。也可以用整数字段 `timeout_ms`，两者只能写一个。超过上限的值按上限执行，其他写法返回 400。
+- 同时运行的命令有总的上限，每个 namespace 也可以有上限，超出的先排队。排队的时间不计入命令的 `timeout`，[客户端的超时](#查询限制和可用的程序)要留出这段时间。
 - bash 不可用之后，runtime 自动重试，成功之后不用重启就恢复。间隔从 5 秒开始，每次加倍，最长 5 分钟。
   - 启动以来还没有成功过：一直重试，进程不退出，文件接口照常使用。`/v1/status` 显示最近一次失败的原因。
   - 成功过，后来出错：重试 `AGENT_RUNTIME_BASH_RECOVERY_ATTEMPTS` 次都失败时，进程退出，由外部重启。`/v1/status` 显示最初的原因。
   - `bash_failure` 是原因的类别，`readiness_error` 里有具体的原因，`bash_failed_at` 是开始不可用的时间。
-- JSON 请求体的上限按 JSON 文本的长度计算。换行、引号和反斜杠编码之后各占两个字节。上限由 `AGENT_RUNTIME_MAX_JSON_BODY_BYTES` 设置，默认 2,097,152 字节。
+- JSON 请求体的上限按 JSON 文本的长度计算。换行、引号和反斜杠编码之后各占两个字节。上限由 `AGENT_RUNTIME_MAX_JSON_BODY_BYTES` 设置，默认 2,097,152 字节。里面最多有 10,000 个值，超过时返回 422 `invalid_body`。
 - 请求行和请求头合计最多 96 KiB，超过时返回 431。其中路径和查询参数最多 65,534 字节，超过时返回 414。请求不符合 HTTP 格式时，例如网址里有没有编码的空格，返回 400。这三种响应都没有 JSON 正文，之后连接会关闭。
 - 写入失败时，之前创建的上级目录会留下来。
 
 ## 并行修改同一个文件
 
 - 写入、上传和编辑先登记目标文件，再读取它。同一个文件同时只能有一个这样的请求，后来的得到 `destination_busy`，稍等一下再原样重发就可以。不同的文件互不影响。
-- 读和写分成两个请求时，用 `expected_sha256` 防止覆盖别人的修改：把刚才读到的内容的 SHA-256 传进来，内容已经变了就返回 `content_changed`。写入、编辑和上传都会返回新内容的 `sha256`，连续修改时不用重新读取。旧版本会忽略这个字段，先看 `/v1/status` 里有没有 `file_api_version`。
+- 读和写分成两个请求时，用 `expected_sha256` 防止覆盖别人的修改：把刚才读到的内容的 SHA-256 传进来，内容已经变了就返回 `content_changed`。写入、编辑和上传都会返回新内容的 `sha256`，连续修改时不用重新读取。
 - 命令不受登记的约束。编辑进行时，如果有命令修改同一个文件，命令的修改可能丢失。
 - 读取总是得到完整的旧内容或者完整的新内容。
 - 覆盖文件时保留它原来的读、写、执行权限，去掉 setuid、setgid 和 sticky。
@@ -392,14 +535,16 @@ proot 只用来兼容不能创建 user namespace 的系统，而且只适合互�
 
 `/v1/write_bytes` 的参数放在请求头里，或者放在查询参数里。请求头里直接放 UTF-8，不做百分号解码。不能在请求头里发送 UTF-8 的客户端使用查询参数，值用百分号编码，`+` 要写成 `%2B`。查询参数会出现在反向代理的访问日志里。
 
+不认识的 `x-runtime-*` 请求头返回 400，和请求体里不认识的字段一样。不认识的查询参数会被忽略，因为反向代理等程序会加上自己的参数。
+
 ## 健康检查和指标
 
 | 接口 | token | 含义 |
 | --- | --- | --- |
 | `GET /healthz` | 不需要 | 进程能够回应请求。bash 不可用时仍然是 200 |
 | `GET /readyz` | 不需要 | 和 `/v1/status` 的 `ok` 相同，不满足时返回 503 |
-| `GET /v1/status` | 需要 | 给运维看的完整状态，总是 200 |
-| `GET /metrics` | 需要 | Prometheus 文本格式的指标 |
+| `GET /v1/status` | `AGENT_RUNTIME_TOKEN` | 给运维看的完整状态，总是 200 |
+| `GET /metrics` | `AGENT_RUNTIME_TOKEN` | Prometheus 文本格式的指标 |
 
 `/readyz` 返回 503 时，编排系统通常会停止转发所有请求，包括不需要 bash 的文件接口。工作区在 runtime 所在的机器上，换一个实例也读不到。所以只有一个实例，或者按 namespace 固定分配实例时，建议只用 `/healthz`，再给指标 `agent_runtime_bash_ready` 设置告警。
 
@@ -412,7 +557,7 @@ proot 只用来兼容不能创建 user namespace 的系统，而且只适合互�
 | `agent_runtime_commands_total{result}` | 已经启动的命令怎样结束，包括后台命令：`termination` 的值，或者 `error`（runtime 自己出错） |
 | `agent_runtime_execs_running` | 还没有结束的后台命令数 |
 | `agent_runtime_execs_ended` | 已经结束、还能读取输出的后台命令数 |
-| `agent_runtime_requests_total{op,code}` | 请求数。`op` 是接口名，不存在的地址是 `unknown`。`code` 是错误码，成功时是 `ok` |
+| `agent_runtime_requests_total{op,code}` | 请求数。`op` 是接口名，不存在的地址是 `unknown`。`code` 是错误码，成功时是 `ok`。[模型的错误](#给模型的工具)也按错误码计算，虽然状态码是 200。MCP 协议的错误是 `invalid_argument` |
 | `agent_runtime_request_duration_seconds{op}` | 从收到请求到开始回答的时间 |
 | `agent_runtime_workspace_bytes` | 所有工作区的用量。正在运行的命令写的文件，要等命令结束才计入 |
 | `agent_runtime_workspace_limit_bytes` | 工作区的配额 |

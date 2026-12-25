@@ -61,7 +61,7 @@ impl ProductionBackend {
                 .cgroups
                 .limits()
                 .reachable_cpu_budget(options.timeout)
-                .filter(|_| options.cpu_budget),
+                .filter(|_| !options.background),
         })
     }
 }

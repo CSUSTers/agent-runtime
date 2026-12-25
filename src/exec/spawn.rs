@@ -68,6 +68,9 @@ pub(super) async fn spawn_with_control(
         .map_err(|error| ExecError::io("spawn exec helper", error))?;
     // Otherwise nobody would notice that the helper has ended.
     drop((config_source, control, status_source));
+    // Before the helper gets its config, because it can start the target from then on.
+    let pipe = pipe::Receiver::from_owned_fd(status.into())
+        .map_err(|error| ExecError::io("open exec status pipe", error))?;
 
     let timeout = match spec.sandbox {
         ExecSandboxSpec::Proot { .. } => EXEC_STARTUP_TIMEOUT,
@@ -89,8 +92,6 @@ pub(super) async fn spawn_with_control(
             return Err(ExecError::io("write exec helper config", error));
         }
     }
-    let pipe = pipe::Receiver::from_owned_fd(status.into())
-        .map_err(|error| ExecError::io("open exec status pipe", error))?;
     Ok(SpawnedExecHelper {
         child,
         status: StartupStatus {

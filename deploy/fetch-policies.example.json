@@ -15,6 +15,16 @@
         }
       ]
     },
+    "code-host-user": {
+      "allow_hosts": ["api.code.example", "code.example"],
+      "credentials": [
+        {
+          "host": "api.code.example",
+          "header": "Authorization",
+          "from_request": "code-host"
+        }
+      ]
+    },
     "internal": {
       "allow_hosts": [],
       "private_targets": [

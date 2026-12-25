@@ -61,6 +61,11 @@ async fn body_errors_name_the_field_but_not_its_value() {
             "timeout",
         ),
         (
+            "/v1/bash",
+            json!({"command": "true", "fetch_credentials": {"my-secret": 5}}),
+            "fetch_credentials",
+        ),
+        (
             "/v1/read_bytes",
             json!({"path": "x", "max_bytes": "my-secret, expected"}),
             "max_bytes",
@@ -111,7 +116,11 @@ async fn problems_in_the_environment_fields_keep_their_own_code() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{extra}");
         assert_eq!(
             answer,
-            json!({"error": "runtime_env_request", "code": "runtime_env_request"}),
+            json!({
+                "error": "runtime_env_request",
+                "code": "runtime_env_request",
+                "retryable": false,
+            }),
             "{extra}"
         );
     }
@@ -139,6 +148,20 @@ async fn json_limit_is_exact_and_does_not_apply_to_uploads() {
     let upload = upload("ns", "upload.bin", Body::from(vec![0; 5000]));
     let response = app.oneshot(upload).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn bodies_with_very_many_values_are_refused() {
+    let app = app(test_state());
+    let list = json!({"exclude": vec![""; 10_000]});
+    let (status, answer) = call(&app, "/v1/list", list).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(answer["error"], "more than 10000 values in one request");
+
+    // They are only a text here.
+    let write = json!({"path": "a.txt", "content": "\\\"[{,".repeat(10_000)});
+    let (_, answer) = call(&app, "/v1/write", write).await;
+    assert_eq!(answer["bytes"], 50_000, "{answer}");
 }
 
 #[tokio::test(start_paused = true)]

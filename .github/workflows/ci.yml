@@ -78,9 +78,15 @@ jobs:
           sudo install -m 0644 deploy/apparmor/agent-runtime /etc/apparmor.d/agent-runtime
           sudo apparmor_parser -r /etc/apparmor.d/agent-runtime
 
+      - name: Setup Node.js for the example
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
       - name: Start and use the runtime and the broker
         env:
           DEPLOY_APPARMOR_PROFILE: agent-runtime
+          DEPLOY_EXTRA_PACKAGES: python3
         run: |
           bash scripts/check-host.sh
           bash scripts/test-compose.sh

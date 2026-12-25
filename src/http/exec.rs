@@ -3,11 +3,12 @@ use crate::{
     AppState, BashRequest, CommonRequest, RuntimeError,
     background::{ExecStatus, ListedExec, StdinResponse},
     error::ErrorCode,
-    exec::{OutputCursor, OutputStream},
-    identity::RuntimeIdentity,
+    exec::{NewOutput, OutputCursor, OutputStream},
+    fetch_protocol::FetchCredentials,
+    identity::{Caller, RuntimeIdentity},
     runtime_env,
 };
-use axum::{Json, extract::State, routing::post};
+use axum::{Extension, Json, extract::State, routing::post};
 use data_encoding::BASE64;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -15,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_WAIT_MS: u64 = 30_000;
+pub(crate) const MAX_WAIT_MS: u64 = 30_000;
 const DEFAULT_STDIN_WAIT_MS: u64 = 5000;
 
 pub(super) fn routes() -> Vec<Route> {
@@ -48,6 +49,8 @@ struct CreateRequest {
     #[serde(default)]
     fetch_policy: Option<String>,
     #[serde(default)]
+    fetch_credentials: Option<FetchCredentials>,
+    #[serde(default)]
     stdin: bool,
 }
 
@@ -73,18 +76,39 @@ struct OutputRequest {
 }
 
 #[derive(Serialize)]
-struct OutputResponse {
+pub(crate) struct OutputResponse {
     #[serde(flatten)]
-    status: ExecStatus,
-    chunks: Vec<Chunk>,
+    pub(crate) status: ExecStatus,
+    pub(crate) chunks: Vec<Chunk>,
     next_cursor: String,
-    dropped_bytes: u64,
+    pub(crate) dropped_bytes: u64,
 }
 
 #[derive(Serialize)]
-struct Chunk {
+pub(crate) struct Chunk {
     stream: OutputStream,
-    data: String,
+    pub(crate) data: String,
+}
+
+impl OutputResponse {
+    pub(crate) fn new(status: ExecStatus, output: NewOutput, is_text: bool) -> Self {
+        let chunks = output.chunks.into_iter();
+        Self {
+            status,
+            chunks: chunks
+                .map(|(stream, bytes)| Chunk {
+                    stream,
+                    data: if is_text {
+                        String::from_utf8_lossy(&bytes).into_owned()
+                    } else {
+                        BASE64.encode(&bytes)
+                    },
+                })
+                .collect(),
+            next_cursor: output.next.to_string(),
+            dropped_bytes: output.dropped_bytes,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -103,10 +127,10 @@ struct StdinRequest {
 }
 
 #[derive(Deserialize)]
-struct StopRequest {
+pub(crate) struct StopRequest {
     #[serde(flatten)]
-    common: CommonRequest,
-    exec_id: String,
+    pub(crate) common: CommonRequest,
+    pub(crate) exec_id: String,
 }
 
 #[derive(Serialize)]
@@ -116,16 +140,11 @@ struct ListResponse {
 
 async fn create_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     JsonBody(req): JsonBody<CreateRequest>,
 ) -> Result<Json<ExecStatus>, RuntimeError> {
-    let identity = RuntimeIdentity::from_common(&req.common)?;
-    let use_lease = state
-        .namespace_gate
-        .acquire_use(identity.namespace_key())
-        .await;
-    let start = Instant::now();
     let command = BashRequest {
-        common: req.common.clone(),
+        common: req.common,
         command: req.command,
         timeout: req.timeout,
         timeout_ms: req.timeout_ms,
@@ -133,37 +152,49 @@ async fn create_handler(
         env: req.env,
         skill_env: req.skill_env,
         fetch_policy: req.fetch_policy,
+        fetch_credentials: req.fetch_credentials,
     };
+    create(&state, caller, command, req.stdin).await.map(Json)
+}
+
+pub(crate) async fn create(
+    state: &AppState,
+    caller: Caller,
+    command: BashRequest,
+    stdin: bool,
+) -> Result<ExecStatus, RuntimeError> {
+    let identity = RuntimeIdentity::from_common(&command.common, caller)?;
+    let use_lease = state
+        .namespace_gate
+        .acquire_use(identity.namespace_key())
+        .await;
+    let start = Instant::now();
     let last_use = &state.last_use;
-    last_use.record(&state, &identity, &use_lease).await;
+    last_use.record(state, &identity, &use_lease).await;
+    let lease = Arc::clone(&use_lease);
     let result = state
         .execs
-        .create(
-            &state,
-            command,
-            req.stdin,
-            identity.clone(),
-            Arc::clone(&use_lease),
-        )
+        .create(state, command, stdin, identity.clone(), lease)
         .await;
     // The command may have created the workspace.
-    last_use.record(&state, &identity, &use_lease).await;
+    last_use.record(state, &identity, &use_lease).await;
     drop(use_lease);
     let error = result.as_ref().err();
-    let mut record = trace_record(&req.common, "exec", start, error, false);
+    let mut record = trace_record(&identity, "exec", start, error, false);
     record.command_id_hash = result
         .as_ref()
         .ok()
         .map(|status| crate::hash(&status.exec_id));
-    append_trace(&state, record, error).await;
-    result.map(Json)
+    append_trace(state, record, error).await;
+    result
 }
 
 async fn output_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     JsonBody(req): JsonBody<OutputRequest>,
 ) -> Result<Json<OutputResponse>, RuntimeError> {
-    let identity = RuntimeIdentity::from_common(&req.common)?;
+    let identity = RuntimeIdentity::from_common(&req.common, caller)?;
     let cursor = match &req.cursor {
         None => OutputCursor::default(),
         Some(cursor) => OutputCursor::parse(cursor).ok_or_else(|| {
@@ -177,29 +208,15 @@ async fn output_handler(
     let is_text = matches!(req.encoding, Encoding::Text);
     let wait = wait_time(req.wait_ms, 0);
     let (status, output) = exec.read_output(cursor, is_text, wait).await?;
-    let chunks = output.chunks.into_iter();
-    Ok(Json(OutputResponse {
-        status,
-        chunks: chunks
-            .map(|(stream, bytes)| Chunk {
-                stream,
-                data: if is_text {
-                    String::from_utf8_lossy(&bytes).into_owned()
-                } else {
-                    BASE64.encode(&bytes)
-                },
-            })
-            .collect(),
-        next_cursor: output.next.to_string(),
-        dropped_bytes: output.dropped_bytes,
-    }))
+    Ok(Json(OutputResponse::new(status, output, is_text)))
 }
 
 async fn stdin_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     JsonBody(req): JsonBody<StdinRequest>,
 ) -> Result<Json<StdinResponse>, RuntimeError> {
-    let identity = RuntimeIdentity::from_common(&req.common)?;
+    let identity = RuntimeIdentity::from_common(&req.common, caller)?;
     let data = match req.encoding {
         Encoding::Text => req.data.into_bytes(),
         Encoding::Base64 => BASE64.decode(req.data.as_bytes()).map_err(|_| {
@@ -211,24 +228,26 @@ async fn stdin_handler(
     exec.write_stdin(&data, req.eof, wait).await.map(Json)
 }
 
-async fn stop_handler(
+pub(crate) async fn stop_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     JsonBody(req): JsonBody<StopRequest>,
 ) -> Result<Json<ExecStatus>, RuntimeError> {
-    let identity = RuntimeIdentity::from_common(&req.common)?;
+    let identity = RuntimeIdentity::from_common(&req.common, caller)?;
     let exec = state.execs.get(&req.exec_id, identity.namespace_key())?;
     Ok(Json(exec.stop_and_wait().await))
 }
 
 async fn list_handler(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     JsonBody(common): JsonBody<CommonRequest>,
 ) -> Result<Json<ListResponse>, RuntimeError> {
-    let identity = RuntimeIdentity::from_common(&common)?;
+    let identity = RuntimeIdentity::from_common(&common, caller)?;
     let execs = state.execs.list(identity.namespace_key());
     Ok(Json(ListResponse { execs }))
 }
 
-fn wait_time(wait_ms: Option<u64>, default_ms: u64) -> Duration {
+pub(crate) fn wait_time(wait_ms: Option<u64>, default_ms: u64) -> Duration {
     Duration::from_millis(wait_ms.unwrap_or(default_ms).min(MAX_WAIT_MS))
 }
