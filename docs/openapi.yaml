@@ -821,7 +821,7 @@ paths:
                       type: string
                       examples: ['30', 500ms, 1.5s, 1m30s]
                       description: >-
-                        Whole seconds, or numbers with the units `ms`, `s`, `m` and `h`. At least
+                        Seconds, or numbers with the units `ms`, `s`, `m` and `h`. At least
                         1 ms. Values above `AGENT_RUNTIME_COMMAND_TIMEOUT_SECS` (default 120) are
                         lowered to it. It is also used when the value is missing or empty.
                     timeout_ms:
@@ -857,6 +857,14 @@ paths:
                               skill_sha256:
                                 type: string
                                 description: The `sha256` of the skill in `/v1/skills`.
+                    fetch_policy:
+                      type: [string, 'null']
+                      pattern: '^[A-Za-z0-9._-]{1,64}$'
+                      description: >-
+                        Which sites `fetch` can reach in this command. `none` means no site at all. The
+                        other names are defined in the fetch broker, and `fetch` fails if it does not know
+                        the name. The default is `fetch_default_policy` in `/v1/status`. Runtimes without
+                        `fetch_policy_supported` in `/v1/status` ignore this field.
       responses:
         '200':
           description: The command ended
@@ -875,6 +883,7 @@ paths:
                   - truncated
                   - stdout_dropped_bytes
                   - stderr_dropped_bytes
+                  - fetch_policy
                 properties:
                   bash_env_version: {type: integer}
                   termination:
@@ -899,6 +908,9 @@ paths:
                     description: True when `stdout` or `stderr` is not complete.
                   stdout_dropped_bytes: {type: integer}
                   stderr_dropped_bytes: {type: integer}
+                  fetch_policy:
+                    type: string
+                    description: The policy that applied to `fetch`. `none` when fetch is disabled.
         '400':
           $ref: '#/components/responses/Error'
           description: >-
@@ -1102,7 +1114,10 @@ paths:
     post:
       operationId: execStdin
       summary: Write to standard input of a background command
-      description: Only for commands that were started with `stdin`.
+      description: >-
+        Only for commands that were started with `stdin`. When a command closes its standard input
+        itself, the runtime does not notice it until the command ends: writes still succeed, but
+        nobody reads the data.
       requestBody:
         required: true
         content:
@@ -1821,7 +1836,7 @@ components:
 
     Exec:
       type: object
-      required: [exec_id, state, duration_ms, timeout_ms]
+      required: [exec_id, state, duration_ms, timeout_ms, fetch_policy]
       properties:
         exec_id: {type: string}
         state:
@@ -1834,6 +1849,9 @@ components:
         timeout_ms:
           type: integer
           description: The timeout that is used.
+        fetch_policy:
+          type: string
+          description: The policy that applies to `fetch`. `none` when fetch is disabled.
         termination:
           type: string
           examples: [exited, signal, oom, timeout, canceled, stopped, idle_timeout, error]
@@ -1913,7 +1931,7 @@ components:
             failed, a command could not be isolated, processes of a command could not be killed, or the runtime is shutting down.
         bash_failed_at:
           type: integer
-          description: Unix time in seconds. Only present while bash is unavailable.
+          description: Unix time in seconds since when bash has been unavailable. Only present while it is.
         bash_sandbox:
           type: string
           enum: [namespace, proot, unavailable]
@@ -1940,6 +1958,17 @@ components:
         fetch_ready:
           type: boolean
           description: Result of a probe of the fetch broker for this request.
+        fetch_warning:
+          type: string
+          description: |
+            Limits of the fetch broker that are lower than those of the runtime. The lower ones
+            apply. Does not affect `ok`.
+        fetch_policy_supported:
+          type: boolean
+          description: Always true. `/v1/bash` and `/v1/exec` accept `fetch_policy`.
+        fetch_default_policy:
+          type: string
+          description: Policy of commands without `fetch_policy`. `none` when fetch is disabled.
         policy_version:
           type: string
           description: Policy of the fetch broker. Empty when fetch is disabled.

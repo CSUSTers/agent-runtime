@@ -1,199 +1,98 @@
-use super::super::{BrokerState, PinnedConnector, Resolver, transport::body_channel};
+use super::super::{
+    BrokerState, PinnedConnector, Resolver,
+    transport::{BodyDigest, BodySender, body_channel},
+};
 use super::{
-    attempt::{AttemptResult, attempt},
-    outcome::{Failure, timeout_remaining},
-    request::{RequestBodyDigest, SessionRequest, digest_record},
+    attempt::{AttemptResult, attempt, cancel_frame},
+    outcome::{AuditProgress, Failure},
+    request::{BODY_TOO_LARGE, SessionRequest},
 };
-use crate::{
-    audit::{AuditCancellationReason, AuditSink},
-    fetch_protocol::{ClientFrame, read_client_frame},
-};
-use std::{
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use crate::fetch_protocol::{ClientFrame, FrameReader};
+use std::sync::{Arc, Mutex, atomic::Ordering};
 use tokio::io::AsyncRead;
 
-pub(super) struct UploadFinished {
-    pub(super) bytes: u64,
-}
+const WRONG_LENGTH: &str = "request body does not have the declared length";
 
-pub(super) async fn stream_initial<R, C, A, Reader>(
-    state: Arc<BrokerState<R, C, A>>,
-    reader: &mut Reader,
+/// Sends the request while its body arrives. Returns the result and the length of the body.
+pub(super) async fn stream_initial<R, C, Reader>(
+    state: &BrokerState<R, C>,
+    reader: &mut FrameReader<Reader>,
     request: &SessionRequest,
-    deadline: Instant,
-    digest: Arc<Mutex<RequestBodyDigest>>,
-    audit_progress: super::outcome::AuditProgress,
-) -> Result<(AttemptResult, UploadFinished), Failure>
+    digest: &Arc<Mutex<BodyDigest>>,
+    audit_progress: &AuditProgress,
+) -> Result<(AttemptResult, u64), Failure>
 where
-    R: Resolver + 'static,
-    C: PinnedConnector + 'static,
-    A: AuditSink + 'static,
+    R: Resolver,
+    C: PinnedConnector,
     Reader: AsyncRead + Unpin,
 {
-    let (sender, body) = body_channel();
-    let attempt_state = Arc::clone(&state);
-    let attempt_request = request.request.clone();
-    let mut attempt = Some(tokio::spawn(async move {
-        attempt(
-            &attempt_state,
-            &attempt_request,
-            body,
-            deadline,
-            &audit_progress,
-        )
-        .await
-    }));
-    let mut attempt_result = None;
-    let mut bytes = 0_u64;
-    let mut sender_closed = false;
+    let (sender, body) = body_channel(request.declared_body_bytes, Arc::clone(digest));
+    let attempt = attempt(
+        state,
+        &request.request,
+        &request.rules,
+        body,
+        audit_progress,
+    );
+    tokio::pin!(attempt);
+    let mut early = None;
+    let bytes = {
+        let upload = receive_body(state, reader, request, sender);
+        tokio::pin!(upload);
+        loop {
+            tokio::select! {
+                result = &mut attempt, if early.is_none() => match result {
+                    Err(failure) if request.declared_body_bytes != Some(0) => return Err(failure),
+                    result => early = Some(result),
+                },
+                bytes = &mut upload => break bytes?,
+            }
+        }
+    };
+    let result = match early {
+        Some(result) => result,
+        None => tokio::select! {
+            result = &mut attempt => result,
+            frame = reader.client_frame() => Err(cancel_frame(frame)),
+        },
+    };
+    Ok((result, bytes))
+}
+
+async fn receive_body<R, C, Reader>(
+    state: &BrokerState<R, C>,
+    reader: &mut FrameReader<Reader>,
+    request: &SessionRequest,
+    sender: BodySender,
+) -> Result<u64, Failure>
+where
+    Reader: AsyncRead + Unpin,
+{
+    let declared = request.declared_body_bytes;
+    let mut bytes = 0;
     loop {
-        let frame_result = if let Some(handle) = attempt.as_mut() {
-            tokio::select! {
-                _ = state.shutdown.cancelled() => {
-                    abort_attempt(&mut attempt);
-                    return Err(Failure::Canceled(AuditCancellationReason::BrokerShutdown));
-                }
-                result = handle => {
-                    attempt_result = Some(join_attempt(result));
-                    attempt = None;
-                    if !matches!(attempt_result, Some(Ok(_))) && request.declared_body_bytes != Some(0) {
-                        return Err(attempt_result
-                            .expect("attempt result is set")
-                            .expect_err("attempt did not succeed"));
-                    }
-                    continue;
-                }
-                frame = timeout_remaining(deadline, read_client_frame(reader)) => match frame {
-                    Ok(frame) => frame,
-                    Err(failure) => {
-                        abort_attempt(&mut attempt);
-                        return Err(failure);
-                    }
-                },
-            }
-        } else {
-            tokio::select! {
-                _ = state.shutdown.cancelled() => {
-                    return Err(Failure::Canceled(AuditCancellationReason::BrokerShutdown));
-                }
-                frame = timeout_remaining(deadline, read_client_frame(reader)) => match frame {
-                    Ok(frame) => frame,
-                    Err(failure) => return Err(failure),
-                },
-            }
-        };
-        let frame = match frame_result {
-            Ok(frame) => frame,
-            Err(_) => {
-                abort_attempt(&mut attempt);
-                return Err(Failure::Canceled(AuditCancellationReason::ClientDisconnect));
-            }
-        };
-        match frame {
-            ClientFrame::BodyChunk(chunk) => {
+        match reader.client_frame().await {
+            Ok(ClientFrame::BodyChunk(chunk)) => {
                 state
                     .metrics
                     .body_frames_read
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                bytes = bytes
-                    .checked_add(chunk.len() as u64)
-                    .ok_or(Failure::Policy)?;
-                if bytes > request.max_body
-                    || request
-                        .declared_body_bytes
-                        .is_some_and(|declared| bytes > declared)
-                {
-                    abort_attempt(&mut attempt);
-                    return Err(Failure::Policy);
+                    .fetch_add(1, Ordering::Relaxed);
+                bytes += chunk.len() as u64;
+                if bytes > request.max_body {
+                    return Err(Failure::Policy(BODY_TOO_LARGE));
                 }
-                digest_record(&digest, &chunk)?;
-                if !sender_closed {
-                    match timeout_remaining(deadline, sender.send(chunk)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(_)) => {
-                            sender_closed = true;
-                            if let Some(Err(failure)) = &attempt_result {
-                                abort_attempt(&mut attempt);
-                                return Err(failure.clone());
-                            }
-                        }
-                        Err(failure) => {
-                            abort_attempt(&mut attempt);
-                            return Err(failure);
-                        }
-                    }
+                if declared.is_some_and(|declared| bytes > declared) {
+                    return Err(Failure::Policy(WRONG_LENGTH));
                 }
+                // The server may have answered without waiting for the rest.
+                let _ = sender.send(chunk).await;
             }
-            ClientFrame::BodyEnd
-                if request
-                    .declared_body_bytes
-                    .is_none_or(|declared| declared == bytes) =>
-            {
-                drop(sender);
-                break;
+            Ok(ClientFrame::BodyEnd) if declared.is_none_or(|declared| bytes == declared) => {
+                sender.finish();
+                return Ok(bytes);
             }
-            ClientFrame::BodyEnd => {
-                abort_attempt(&mut attempt);
-                return Err(Failure::Policy);
-            }
-            ClientFrame::Cancel => {
-                abort_attempt(&mut attempt);
-                return Err(Failure::Canceled(AuditCancellationReason::ClientCancel));
-            }
-            _ => {
-                abort_attempt(&mut attempt);
-                return Err(Failure::Protocol);
-            }
-        }
-    }
-    let attempt_result = match attempt_result {
-        Some(result) => result,
-        None => {
-            wait_attempt(
-                reader,
-                attempt.expect("attempt is pending"),
-                deadline,
-                state.shutdown.clone(),
-            )
-            .await
-        }
-    };
-    Ok((attempt_result, UploadFinished { bytes }))
-}
-
-fn join_attempt(result: Result<AttemptResult, tokio::task::JoinError>) -> AttemptResult {
-    result.map_err(|_| Failure::Network)?
-}
-
-fn abort_attempt(attempt: &mut Option<tokio::task::JoinHandle<AttemptResult>>) {
-    if let Some(handle) = attempt.take() {
-        handle.abort();
-    }
-}
-
-async fn wait_attempt<Reader>(
-    reader: &mut Reader,
-    mut attempt: tokio::task::JoinHandle<AttemptResult>,
-    deadline: Instant,
-    shutdown: tokio_util::sync::CancellationToken,
-) -> AttemptResult
-where
-    Reader: AsyncRead + Unpin,
-{
-    tokio::select! {
-        _ = shutdown.cancelled() => {
-            attempt.abort();
-            Err(Failure::Canceled(AuditCancellationReason::BrokerShutdown))
-        }
-        result = &mut attempt => join_attempt(result),
-        frame = timeout_remaining(deadline, read_client_frame(reader)) => {
-            attempt.abort();
-            match frame {
-                Ok(frame) => super::attempt::cancel_frame(frame),
-                Err(failure) => Err(failure),
-            }
+            Ok(ClientFrame::BodyEnd) => return Err(Failure::Policy(WRONG_LENGTH)),
+            frame => return Err(cancel_frame(frame)),
         }
     }
 }

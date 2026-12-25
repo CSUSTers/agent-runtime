@@ -1,7 +1,12 @@
 #[cfg(target_os = "linux")]
 mod control;
 #[cfg(target_os = "linux")]
+mod proxy;
+#[cfg(target_os = "linux")]
 mod session;
+
+#[cfg(target_os = "linux")]
+pub use proxy::run_proxy;
 
 use super::{FetchCli, FetchError, FetchErrorKind};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -10,76 +15,27 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use super::body::PreparedBody;
 #[cfg(target_os = "linux")]
 use crate::{
+    fetch_limits::{DEFAULT_REQUEST_BYTES, DEFAULT_TIMEOUT, MAX_TIMEOUT, REQUEST_BYTES_VARIABLE},
     fetch_protocol::{LocalClientFrame, write_local_client_frame},
-    runtime_fetch_proxy::{COMMAND_CONTROL_CANCEL_GRACE, LocalRequestState},
+    runtime_fetch_proxy::COMMAND_CONTROL_CANCEL_GRACE,
 };
 #[cfg(target_os = "linux")]
-use std::{sync::Arc, time::Duration};
-#[cfg(target_os = "linux")]
 use tokio::{
-    io::AsyncWriteExt as _,
     net::unix::OwnedWriteHalf,
-    sync::Mutex,
     time::{Instant, sleep_until, timeout},
 };
 
 #[cfg(target_os = "linux")]
-struct WriterState {
-    writer: OwnedWriteHalf,
-    request: LocalRequestState,
-}
+const NO_MORE_REQUESTS: &str = "the runtime takes no more requests, this command may have used up its number of fetch requests";
 
 #[cfg(target_os = "linux")]
-pub(crate) struct SharedWriter {
-    inner: Mutex<WriterState>,
-}
-
-#[cfg(target_os = "linux")]
-impl SharedWriter {
-    fn new(writer: OwnedWriteHalf) -> Self {
-        Self {
-            inner: Mutex::new(WriterState {
-                writer,
-                request: LocalRequestState::default(),
-            }),
-        }
-    }
-
-    pub async fn continued(&self) -> Result<(), FetchError> {
-        self.inner
-            .lock()
-            .await
-            .request
-            .continued()
-            .map_err(state_error)
-    }
-
-    pub async fn send(&self, frame: &LocalClientFrame) -> Result<(), FetchError> {
-        let mut state = self.inner.lock().await;
-        match frame {
-            LocalClientFrame::BodyChunk(bytes) => {
-                state.request.body_chunk(bytes.len()).map_err(state_error)?
-            }
-            LocalClientFrame::BodyEnd => state.request.body_end().map_err(state_error)?,
-            LocalClientFrame::Cancel => state.request.cancel().map_err(state_error)?,
-        }
-        write_local_client_frame(&mut state.writer, frame)
-            .await
-            .map_err(|error| network(format!("fetch protocol failed: {error}")))
-    }
-
-    async fn cancel_and_close_bounded(&self) {
-        let cancellation = async {
-            let mut state = self.inner.lock().await;
-            let _ = timeout(
-                COMMAND_CONTROL_CANCEL_GRACE / 2,
-                write_local_client_frame(&mut state.writer, &LocalClientFrame::Cancel),
-            )
-            .await;
-            let _ = state.writer.shutdown().await;
-        };
-        let _ = timeout(COMMAND_CONTROL_CANCEL_GRACE, cancellation).await;
-    }
+pub(crate) async fn send_frame(
+    writer: &mut OwnedWriteHalf,
+    frame: &LocalClientFrame,
+) -> Result<(), FetchError> {
+    write_local_client_frame(writer, frame)
+        .await
+        .map_err(|error| network(format!("fetch protocol failed: {error}")))
 }
 
 pub async fn run_fetch<I, O, E>(
@@ -109,7 +65,7 @@ where
 
 #[cfg(target_os = "linux")]
 async fn run_linux<I, O, E>(
-    cli: FetchCli,
+    mut cli: FetchCli,
     stdin: &mut I,
     stdout: &mut O,
     stderr: &mut E,
@@ -119,20 +75,27 @@ where
     O: AsyncWrite + Unpin,
     E: AsyncWrite + Unpin,
 {
+    if cli.timeout.is_some_and(|timeout| timeout > MAX_TIMEOUT) {
+        cli.timeout = Some(MAX_TIMEOUT);
+        let note = format!(
+            "fetch: note: timeout reduced to the maximum of {}s\n",
+            MAX_TIMEOUT.as_secs()
+        );
+        session::inform(stderr, &note).await;
+    }
     let multipart_boundary = cli
         .headers
         .iter()
         .find(|(name, _)| name == http::header::CONTENT_TYPE)
         .and_then(|(_, value)| value.to_str().ok())
         .and_then(|value| value.strip_prefix("multipart/form-data; boundary="));
-    let body = PreparedBody::prepare(cli.body.clone(), multipart_boundary)?;
+    let body = PreparedBody::prepare(cli.body.clone(), multipart_boundary, max_request_bytes())?;
     let packet = session::control_packet(&cli, body.declared_len())?;
-    let total_timeout = cli.timeout.unwrap_or(Duration::from_secs(30));
+    let total_timeout = cli.timeout.unwrap_or(DEFAULT_TIMEOUT);
     let started = Instant::now();
-    let control = control::open_control_fd()?;
+    let control = control::control_fd()?;
     let stream = control::create_and_transfer_session(control, &packet)?;
-    let (mut reader, writer) = stream.into_split();
-    let writer = Arc::new(SharedWriter::new(writer));
+    let (mut reader, mut writer) = stream.into_split();
     let deadline = started + total_timeout;
     let mut operation = Box::pin(session::execute(
         &cli,
@@ -141,7 +104,7 @@ where
         stdout,
         stderr,
         &mut reader,
-        Arc::clone(&writer),
+        &mut writer,
     ));
     let result = tokio::select! {
         biased;
@@ -163,15 +126,19 @@ where
     );
     drop(operation);
     if cancel {
-        writer.cancel_and_close_bounded().await;
+        let cancellation = write_local_client_frame(&mut writer, &LocalClientFrame::Cancel);
+        let _ = timeout(COMMAND_CONTROL_CANCEL_GRACE, cancellation).await;
     }
-    drop(writer);
     result
 }
 
+/// The runtime and the broker enforce the limit. Knowing it here only saves the upload.
 #[cfg(target_os = "linux")]
-fn state_error(error: impl std::fmt::Display) -> FetchError {
-    network(format!("fetch protocol state failed: {error}"))
+fn max_request_bytes() -> u64 {
+    std::env::var(REQUEST_BYTES_VARIABLE)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DEFAULT_REQUEST_BYTES)
 }
 
 #[cfg(target_os = "linux")]

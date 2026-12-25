@@ -91,13 +91,8 @@ impl CommandResources {
         };
         let cgroup = self.cgroup.as_ref().map_or("", |cgroup| cgroup.name());
         match lifecycle.revoke_and_wait().await {
-            Ok(receipt) => tracing::info!(
+            Ok(()) => tracing::info!(
                 command_cgroup = %cgroup,
-                control_reader_outcome = receipt.control_reader.marker_label(),
-                spawned_sessions = receipt.guardian.spawned_sessions,
-                joined_sessions = receipt.guardian.joined_sessions,
-                joinset_empty = receipt.guardian.joinset_empty,
-                job_channel_closed = receipt.guardian.job_channel_closed,
                 "command_binding_owned_drain_complete"
             ),
             Err(error) => tracing::warn!(
@@ -179,7 +174,6 @@ impl Leftovers {
         self.lock().len()
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) async fn wait_until_added(&self) {
         loop {
             let added = self.0.added.notified();
@@ -191,7 +185,6 @@ impl Leftovers {
     }
 
     /// Whether a process of a command may still run.
-    #[cfg(target_os = "linux")]
     pub(super) fn may_run(&self) -> bool {
         self.lock().iter().any(|leftover| {
             !leftover.killed && (leftover.child.is_some() || leftover.cgroup.is_some())

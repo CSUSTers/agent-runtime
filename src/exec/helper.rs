@@ -1,13 +1,18 @@
 use super::*;
 use crate::sandbox::{SeccompProfile, landlock, namespace};
 use anyhow::Context as _;
-use std::{convert::Infallible, os::unix::process::CommandExt};
+use std::{
+    convert::Infallible,
+    fs::File,
+    io::Read,
+    os::{fd::FromRawFd as _, unix::process::CommandExt as _},
+};
 
 /// Reads the config of a command, builds its sandbox and executes it. Returns only after a
 /// failure, which is reported through the status pipe, with the details on stderr.
-pub fn exec_from_config_fd(fd: std::os::fd::RawFd) {
+pub fn exec_from_config_fd() {
     let mut stage = ExecInitStage::StatusCloexec;
-    let Err(error) = start_target(fd, &mut stage);
+    let Err(error) = start_target(&mut stage);
     // First, because the runtime kills this process when it reads the status. Only the runtime
     // reads this output, and it writes it to its log.
     let _ = writeln!(io::stderr(), "agent-runtime-exec: {stage:?}: {error:#}");
@@ -15,28 +20,23 @@ pub fn exec_from_config_fd(fd: std::os::fd::RawFd) {
         stage,
         errno: errno(&error),
     };
-    let _ = status::write_exec_status(EXEC_STATUS_FD, record.encode());
+    let _ = status::write_exec_status(record.encode());
 }
 
-fn start_target(
-    config_fd: std::os::fd::RawFd,
-    stage: &mut ExecInitStage,
-) -> anyhow::Result<Infallible> {
+fn start_target(stage: &mut ExecInitStage) -> anyhow::Result<Infallible> {
     // An executed target closes the status pipe, which tells the runtime that it has started.
-    set_descriptor_cloexec(EXEC_STATUS_FD)?;
+    if unsafe { libc::fcntl(EXEC_STATUS_FD, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        return Err(io::Error::last_os_error().into());
+    }
 
     *stage = ExecInitStage::ConfigRead;
-    let mut payload = read_bounded_exec_spec(config_fd, MAX_EXEC_SPEC_BYTES)?;
+    let mut payload = read_config(unsafe { File::from_raw_fd(EXEC_CONFIG_FD) })?;
     *stage = ExecInitStage::ConfigDecode;
     // The message of serde can quote values of the environment.
     let spec = serde_json::from_slice::<ExecSpec>(&payload)
         .map_err(|error| anyhow::anyhow!("invalid config at column {}", error.column()));
     payload.zeroize();
     let spec = spec?;
-    *stage = ExecInitStage::ConfigClose;
-    if unsafe { libc::close(config_fd) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
 
     // Before any other process is created, so that the limits apply to all of them.
     *stage = ExecInitStage::CgroupJoin;
@@ -63,9 +63,9 @@ fn start_target(
     *stage = ExecInitStage::NoNewPrivs;
     sandbox::set_no_new_privs()?;
     let profile = match &spec.sandbox {
-        ExecSandboxSpec::Proot { landlock } => {
+        ExecSandboxSpec::Proot { landlock, files } => {
             *stage = ExecInitStage::Landlock;
-            landlock::scope_signals(*landlock)?;
+            landlock::apply_for_proot(*landlock, files)?;
             SeccompProfile::ProotCompat
         }
         ExecSandboxSpec::Namespace(ns) => {
@@ -81,7 +81,7 @@ fn start_target(
     *stage = ExecInitStage::Seccomp;
     sandbox::apply_untrusted_seccomp_with(profile)?;
     *stage = ExecInitStage::TargetExec;
-    status::write_exec_status(EXEC_STATUS_FD, status::EXEC_STATUS_READY)?;
+    status::write_exec_status(status::EXEC_STATUS_READY)?;
     exec_target(spec)
 }
 
@@ -99,49 +99,19 @@ fn errno(error: &anyhow::Error) -> u8 {
         .unwrap_or(0)
 }
 
-fn set_descriptor_cloexec(fd: i32) -> io::Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    let verified = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if verified == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    if verified & libc::FD_CLOEXEC == 0 {
-        return Err(io::Error::other("status descriptor is not CLOEXEC"));
-    }
-    Ok(())
-}
-
-fn read_bounded_exec_spec(fd: std::os::fd::RawFd, limit: usize) -> anyhow::Result<Vec<u8>> {
+fn read_config(config: impl Read) -> anyhow::Result<Vec<u8>> {
     let mut payload = Vec::new();
-    let mut buffer = [0_u8; 4096];
-    loop {
-        let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
-        if read < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error.into());
-        }
-        if read == 0 {
-            break;
-        }
-        let read = usize::try_from(read)?;
-        if payload.len().saturating_add(read) > limit {
-            anyhow::bail!("exec config exceeds {limit} bytes");
-        }
-        payload.extend_from_slice(&buffer[..read]);
-    }
+    config
+        .take(MAX_EXEC_SPEC_BYTES as u64 + 1)
+        .read_to_end(&mut payload)?;
+    anyhow::ensure!(
+        payload.len() <= MAX_EXEC_SPEC_BYTES,
+        "exec config exceeds {MAX_EXEC_SPEC_BYTES} bytes"
+    );
     Ok(payload)
 }
 
 fn join_cgroup(cgroup_procs: &Path) -> anyhow::Result<()> {
-    if cgroup_procs.file_name().and_then(|name| name.to_str()) != Some("cgroup.procs") {
-        anyhow::bail!("exec config cgroup path must end in cgroup.procs");
-    }
     std::fs::OpenOptions::new()
         .write(true)
         .open(cgroup_procs)
@@ -169,8 +139,7 @@ fn apply_rlimits(limits: &RlimitSpec) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn exec_target(spec: ExecSpec) -> anyhow::Result<std::convert::Infallible> {
-    validate_environment(&spec.env)?;
+fn exec_target(spec: ExecSpec) -> anyhow::Result<Infallible> {
     let mut command = std::process::Command::new(&spec.program);
     command.args(&spec.args);
     command.env_clear();
@@ -181,23 +150,13 @@ fn exec_target(spec: ExecSpec) -> anyhow::Result<std::convert::Infallible> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::AsRawFd as _;
 
     #[test]
     fn helper_bounded_reader_accepts_limit_and_rejects_next_byte() {
-        let fixture = tempfile::tempdir().unwrap();
-        let payload = fixture.path().join("exec-payload");
-        std::fs::write(&payload, vec![b'x'; MAX_EXEC_SPEC_BYTES]).unwrap();
-        let input = std::fs::File::open(&payload).unwrap();
-        assert_eq!(
-            read_bounded_exec_spec(input.as_raw_fd(), MAX_EXEC_SPEC_BYTES)
-                .unwrap()
-                .len(),
-            MAX_EXEC_SPEC_BYTES
-        );
-        std::fs::write(&payload, vec![b'x'; MAX_EXEC_SPEC_BYTES + 1]).unwrap();
-        let input = std::fs::File::open(&payload).unwrap();
-        assert!(read_bounded_exec_spec(input.as_raw_fd(), MAX_EXEC_SPEC_BYTES).is_err());
+        let config = |size: usize| io::repeat(b'x').take(size as u64);
+        let payload = read_config(config(MAX_EXEC_SPEC_BYTES)).unwrap();
+        assert_eq!(payload.len(), MAX_EXEC_SPEC_BYTES);
+        assert!(read_config(config(MAX_EXEC_SPEC_BYTES + 1)).is_err());
     }
 
     #[test]

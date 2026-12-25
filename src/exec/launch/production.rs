@@ -43,7 +43,7 @@ impl ProductionBackend {
             env: launch.environment,
             rlimits: self.rlimits.clone(),
         };
-        let spawned = spawn_exec_helper_with_control_async(
+        let spawned = spawn::spawn_with_control(
             &self.exec_helper,
             &spec,
             launch.control_source,

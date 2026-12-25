@@ -15,7 +15,7 @@ pub(in crate::exec) fn fixture_cgroups(root: &Path) -> CgroupManager {
         cleanup_timeout: Duration::from_millis(200),
         ..CommandLimits::approved_defaults()
     };
-    CgroupManager::validate_fixture(root, limits).unwrap()
+    CgroupManager::validate(root, limits).unwrap()
 }
 
 /// Identity of the commands started with [`CommandSupervisor::start`].
@@ -37,6 +37,11 @@ impl CommandSupervisor {
         Self::test_direct_with_exec_status(DirectExecStatus::Payload(
             status::EXEC_STATUS_READY.to_vec(),
         ))
+    }
+
+    /// The launcher reports this failure for every command.
+    pub(crate) fn test_direct_with_failure(record: ExecStatusRecord) -> Self {
+        Self::test_direct_with_exec_status(DirectExecStatus::Payload(record.encode().to_vec()))
     }
 
     pub(in crate::exec) fn test_direct_with_exec_status(exec_status: DirectExecStatus) -> Self {

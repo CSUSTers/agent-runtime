@@ -179,6 +179,14 @@ fn check_totals(pairs: &[(&String, &String)]) -> Result<(), EnvError> {
     Ok(())
 }
 
+const PROOT_VARIABLE: &str = "PROOT_NO_SECCOMP";
+
+/// Tells proot to watch every system call. Debian and Ubuntu build it without its filter, and
+/// version 5.4 relies on the filter all the same: then it translates no path at all.
+pub(crate) fn proot_variable() -> (String, String) {
+    (PROOT_VARIABLE.to_string(), "1".to_string())
+}
+
 pub(crate) fn validate_final_environment(env: &[(String, String)]) -> Result<(), EnvError> {
     let mut seen = BTreeSet::new();
     let mut application = Vec::new();
@@ -197,6 +205,7 @@ pub(crate) fn validate_final_environment(env: &[(String, String)]) -> Result<(),
                     return Err(EnvError::for_variable(ErrorCode::RuntimeEnvReserved, name));
                 }
             }
+            crate::fetch_limits::REQUEST_BYTES_VARIABLE | PROOT_VARIABLE => {}
             _ => {
                 validate_application_pair(name, value)?;
                 application.push((name, value));

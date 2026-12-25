@@ -9,7 +9,6 @@ mod linux_exec_helper {
         mem::MaybeUninit,
         panic::{AssertUnwindSafe, catch_unwind},
         path::PathBuf,
-        time::Duration,
     };
 
     const CONFIG_SENTINEL: &[u8] = b"config-sentinel";
@@ -54,10 +53,7 @@ mod linux_exec_helper {
                 libc::close(pipe[1]);
             }
             let result = unsafe { install_exec_fds(pipe[0], 1_000_000, 1_000_001) };
-            assert!(result.is_err());
-            for fd in 3..64 {
-                assert_fd_closed(fd);
-            }
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EBADF));
         });
     }
 
@@ -80,12 +76,10 @@ mod linux_exec_helper {
             PathBuf::from(env!("CARGO_BIN_EXE_agent-runtime-exec")).as_path(),
             &spec,
         )
+        .await
         .unwrap();
         assert_eq!(
-            spawned
-                .await_startup_status(Duration::from_secs(1))
-                .await
-                .unwrap(),
+            spawned.wait_for_startup().await.unwrap(),
             ExecStartupOutcome::TargetExecSucceeded
         );
         let status = spawned.child.wait().await.unwrap();
@@ -96,12 +90,10 @@ mod linux_exec_helper {
             PathBuf::from(env!("CARGO_BIN_EXE_agent-runtime-exec")).as_path(),
             &spec,
         )
+        .await
         .unwrap();
         assert_eq!(
-            spawned
-                .await_startup_status(Duration::from_secs(1))
-                .await
-                .unwrap(),
+            spawned.wait_for_startup().await.unwrap(),
             ExecStartupOutcome::HelperFailed(ExecStatusRecord {
                 stage: ExecInitStage::TargetExec,
                 errno: libc::ENOENT as u8,
@@ -132,13 +124,11 @@ mod linux_exec_helper {
             PathBuf::from(env!("CARGO_BIN_EXE_agent-runtime-exec")).as_path(),
             &spec,
         )
+        .await
         .unwrap();
         let pid = spawned.child.id().unwrap();
         assert_eq!(
-            spawned
-                .await_startup_status(Duration::from_secs(1))
-                .await
-                .unwrap(),
+            spawned.wait_for_startup().await.unwrap(),
             ExecStartupOutcome::HelperFailed(ExecStatusRecord {
                 stage: ExecInitStage::WorkingDirectory,
                 errno: libc::ENOENT as u8,
@@ -186,19 +176,17 @@ mod linux_exec_helper {
             PathBuf::from(env!("CARGO_BIN_EXE_agent-runtime-exec")).as_path(),
             &spec,
         )
+        .await
         .unwrap();
         assert_eq!(
-            spawned
-                .await_startup_status(Duration::from_secs(1))
-                .await
-                .unwrap(),
+            spawned.wait_for_startup().await.unwrap(),
             ExecStartupOutcome::TargetExecSucceeded
         );
         assert_eq!(spawned.child.wait().await.unwrap().code(), Some(0));
     }
 
-    #[test]
-    fn helper_rejects_forbidden_env_before_target_spawn() {
+    #[tokio::test]
+    async fn helper_rejects_forbidden_env_before_target_spawn() {
         let fixture = tempfile::tempdir().unwrap();
         let spec = ExecSpec {
             cgroup_procs: fixture.path().join("cgroup.procs"),
@@ -212,7 +200,9 @@ mod linux_exec_helper {
         let error = match spawn_exec_helper(
             PathBuf::from(env!("CARGO_BIN_EXE_agent-runtime-exec")).as_path(),
             &spec,
-        ) {
+        )
+        .await
+        {
             Ok(_) => panic!("forbidden environment unexpectedly spawned"),
             Err(error) => error,
         };
@@ -238,18 +228,15 @@ mod linux_exec_helper {
         spec.args[0].push_str(&"x".repeat(missing));
         assert_eq!(serde_json::to_vec(&spec).unwrap().len(), 524_288);
         let binary = PathBuf::from(env!("CARGO_BIN_EXE_agent-runtime-exec"));
-        let mut spawned = spawn_exec_helper(&binary, &spec).unwrap();
+        let mut spawned = spawn_exec_helper(&binary, &spec).await.unwrap();
         assert_eq!(
-            spawned
-                .await_startup_status(Duration::from_secs(1))
-                .await
-                .unwrap(),
+            spawned.wait_for_startup().await.unwrap(),
             ExecStartupOutcome::TargetExecSucceeded
         );
         assert_eq!(spawned.child.wait().await.unwrap().code(), Some(0));
 
         spec.args[0].push('x');
-        let error = match spawn_exec_helper(&binary, &spec) {
+        let error = match spawn_exec_helper(&binary, &spec).await {
             Ok(_) => panic!("oversized exec spec unexpectedly spawned"),
             Err(error) => error,
         };
@@ -308,12 +295,10 @@ mod linux_exec_helper {
             PathBuf::from(env!("CARGO_BIN_EXE_agent-runtime-exec")).as_path(),
             &spec,
         )
+        .await
         .unwrap();
         assert_eq!(
-            spawned
-                .await_startup_status(Duration::from_secs(1))
-                .await
-                .unwrap(),
+            spawned.wait_for_startup().await.unwrap(),
             ExecStartupOutcome::TargetExecSucceeded
         );
         assert_eq!(spawned.child.wait().await.unwrap().code(), Some(0));
@@ -380,18 +365,16 @@ mod linux_exec_helper {
                 && control_safe != status_safe
         );
         assert_eq!(unsafe { libc::close(status_pipe[0]) }, 0);
-        assert_eq!(
-            unsafe { libc::dup2(config_safe, config_target) },
-            config_target
-        );
-        assert_eq!(
-            unsafe { libc::dup2(control_safe, control_target) },
-            control_target
-        );
-        assert_eq!(
-            unsafe { libc::dup2(status_safe, status_target) },
-            status_target
-        );
+        for (source, target) in [
+            (config_safe, config_target),
+            (control_safe, control_target),
+            (status_safe, status_target),
+        ] {
+            assert_eq!(
+                unsafe { libc::dup3(source, target, libc::O_CLOEXEC) },
+                target
+            );
+        }
         for fd in 3..64 {
             if fd != config_target && fd != control_target && fd != status_target {
                 unsafe {
@@ -451,7 +434,8 @@ mod linux_exec_helper {
             assert_eq!(flags & libc::FD_CLOEXEC, 0);
         }
         for fd in 6..64 {
-            assert_fd_closed(fd);
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(flags == -1 || flags & libc::FD_CLOEXEC != 0, "{fd}");
         }
     }
 
@@ -461,11 +445,6 @@ mod linux_exec_helper {
                 libc::close(fd);
             }
         }
-    }
-
-    fn assert_fd_closed(fd: i32) {
-        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
-        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
     }
 
     fn run_child(test: impl FnOnce() + Send + 'static) {

@@ -1,4 +1,3 @@
-#[cfg(any(test, target_os = "linux"))]
 use super::SupervisorError;
 use std::{
     collections::HashMap,
@@ -9,11 +8,8 @@ use tokio::sync::{Notify, watch};
 
 const DISABLED_SUMMARY: &str = "bash is disabled in the configuration of the runtime";
 const SHUTDOWN_SUMMARY: &str = "bash unavailable: runtime is shutting down";
-#[cfg(any(test, target_os = "linux"))]
 const CLEANUP_SUMMARY: &str = "bash unavailable: command cleanup failed";
-#[cfg(any(test, target_os = "linux"))]
 const SELF_CHECK_SUMMARY: &str = "bash unavailable: self-check failed";
-#[cfg(any(test, target_os = "linux"))]
 const ENFORCEMENT_SUMMARY: &str = "bash unavailable: command enforcement failed";
 
 #[derive(Clone)]
@@ -26,7 +22,6 @@ struct HealthInner {
     drained: Notify,
     became_unavailable: Notify,
     /// Whether the first failure is logged.
-    #[cfg_attr(all(not(test), not(target_os = "linux")), allow(dead_code))]
     log: bool,
 }
 
@@ -47,12 +42,10 @@ struct Unavailable {
 struct HealthState {
     unavailable: Option<Unavailable>,
     shutting_down: bool,
-    #[cfg(any(test, target_os = "linux"))]
     next_command_id: u64,
     active: HashMap<u64, watch::Sender<bool>>,
 }
 
-#[cfg(any(test, target_os = "linux"))]
 pub(crate) struct ActiveCommandLease {
     command_id: u64,
     inner: Arc<HealthInner>,
@@ -83,7 +76,6 @@ impl BashHealth {
     }
 
     /// For a self-check, whose caller reports the failure.
-    #[cfg(target_os = "linux")]
     pub(super) fn unlogged() -> Self {
         Self::with_state(None, false)
     }
@@ -112,7 +104,6 @@ impl BashHealth {
                 state: Mutex::new(HealthState {
                     unavailable,
                     shutting_down: false,
-                    #[cfg(any(test, target_os = "linux"))]
                     next_command_id: 0,
                     active: HashMap::new(),
                 }),
@@ -160,7 +151,6 @@ impl BashHealth {
         self.inner.state().active.len()
     }
 
-    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn register(
         &self,
         cancel: watch::Sender<bool>,
@@ -178,28 +168,32 @@ impl BashHealth {
         })
     }
 
+    /// Takes over the reason of a later attempt to set up bash.
+    pub(crate) fn set_up_failed(&self, failure: &Self) {
+        let unavailable = failure.inner.state().unavailable.clone();
+        if let Some(unavailable) = unavailable {
+            self.make_unavailable(unavailable);
+        }
+    }
+
     pub(super) fn begin_shutdown(&self) {
         self.inner.state().shutting_down = true;
         self.make_unavailable(Unavailable::new("shutdown", SHUTDOWN_SUMMARY, ""));
     }
 
-    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn latch_cleanup_failure(&self, detail: impl Into<String>) {
         self.latch(Unavailable::new("cleanup", CLEANUP_SUMMARY, detail));
     }
 
-    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn latch_enforcement_failure(&self, detail: impl Into<String>) {
         self.latch(Unavailable::new("enforcement", ENFORCEMENT_SUMMARY, detail));
     }
 
-    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn latch_self_check_failure(&self, detail: impl Into<String>) {
         self.latch(Unavailable::new("self_check", SELF_CHECK_SUMMARY, detail));
     }
 
     /// Makes bash available again. Does nothing while the runtime shuts down.
-    #[cfg(target_os = "linux")]
     pub(crate) fn recover(&self) {
         let mut state = self.inner.state();
         if !state.shutting_down {
@@ -207,7 +201,6 @@ impl BashHealth {
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) async fn wait_until_unavailable(&self) {
         loop {
             let became_unavailable = self.inner.became_unavailable.notified();
@@ -218,7 +211,6 @@ impl BashHealth {
         }
     }
 
-    #[cfg(any(test, target_os = "linux"))]
     fn latch(&self, failure: Unavailable) {
         if self.make_unavailable(failure.clone()) && self.inner.log {
             tracing::error!(
@@ -229,14 +221,22 @@ impl BashHealth {
         }
     }
 
-    /// Cancels all commands. Returns whether bash was ready before; the first reason is kept.
+    /// Cancels all commands. Returns whether bash was ready before. The first reason is kept, but
+    /// as long as bash has not worked yet, the latest attempt counts.
     fn make_unavailable(&self, unavailable: Unavailable) -> bool {
         let mut state = self.inner.state();
         for cancel in state.active.values() {
             let _ = cancel.send(true);
         }
         let first = state.unavailable.is_none();
-        state.unavailable.get_or_insert(unavailable);
+        let current = state.unavailable.get_or_insert_with(|| unavailable.clone());
+        if matches!(current.category, "startup" | "self_check") {
+            let since = current.since;
+            *current = Unavailable {
+                since,
+                ..unavailable
+            };
+        }
         self.inner.became_unavailable.notify_waiters();
         first
     }
@@ -252,7 +252,6 @@ impl BashHealth {
     }
 }
 
-#[cfg(any(test, target_os = "linux"))]
 impl Drop for ActiveCommandLease {
     fn drop(&mut self) {
         let mut state = self.inner.state();

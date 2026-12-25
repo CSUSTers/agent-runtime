@@ -1,23 +1,16 @@
 #[cfg(target_os = "linux")]
 use agent_runtime::fetch_broker::FetchBroker;
 use agent_runtime::{
-    audit::{
-        AuditCompletion, AuditError, AuditFuture, AuditHealth, AuditSink, AuditStart,
-        AuditTransaction,
-    },
+    audit::{AuditStart, AuditWriter, JsonlAuditSink},
+    fetch_auth::CommandIdentity,
     fetch_broker::{
         BodyStream, BrokerConfig, BrokerState, ConnectError, PeerCred, PinnedConnector,
         ResolveError, Resolver, ReviewedRequest, UpstreamResponse, serve_connection,
     },
     fetch_policy::ApprovedTarget,
-    runtime_security::RuntimeFetchSecurity,
+    runtime_security::{RuntimeFetchSecurity, RuntimeSecurityError},
 };
-use std::{
-    net::{IpAddr, SocketAddr},
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{future::pending, io, net::IpAddr, sync::Arc};
 
 const KEY: &[u8] = b"a sufficiently long runtime security test key";
 const OTHER_KEY: &[u8] = b"a different sufficiently long security key";
@@ -29,24 +22,66 @@ const PEER: PeerCred = PeerCred {
 #[tokio::test]
 async fn broker_probe_requires_peer_credentials_hmac_policy_and_healthy_audit() {
     let protocol = agent_runtime::fetch_protocol::FETCH_PROTOCOL_VERSION;
-    assert!(probe(PEER, KEY, protocol, "policy-v1", AuditHealth::Healthy).await);
-    assert!(
-        !probe(
-            PeerCred {
-                uid: 10002,
-                gid: PEER.gid
-            },
-            KEY,
-            protocol,
-            "policy-v1",
-            AuditHealth::Healthy
-        )
-        .await
+    let stranger = PeerCred {
+        uid: 10002,
+        gid: PEER.gid,
+    };
+    assert_eq!(
+        probe(PEER, KEY, protocol, "policy-v1", true).await,
+        Ok(String::new())
     );
-    assert!(!probe(PEER, OTHER_KEY, protocol, "policy-v1", AuditHealth::Healthy).await);
-    assert!(!probe(PEER, KEY, protocol, "policy-v2", AuditHealth::Healthy).await);
-    assert!(!probe(PEER, KEY, protocol + 1, "policy-v1", AuditHealth::Healthy).await);
-    assert!(!probe(PEER, KEY, protocol, "policy-v1", AuditHealth::Unhealthy).await);
+    for (result, reason) in [
+        (
+            probe(stranger, KEY, protocol, "policy-v1", true).await,
+            "UID",
+        ),
+        (
+            probe(PEER, OTHER_KEY, protocol, "policy-v1", true).await,
+            "different keys",
+        ),
+        (
+            probe(PEER, KEY, protocol, "policy-v2", true).await,
+            "different policy versions",
+        ),
+        (
+            probe(PEER, KEY, protocol + 1, "policy-v1", true).await,
+            "protocol",
+        ),
+        (
+            probe(PEER, KEY, protocol, "policy-v1", false).await,
+            "audit log",
+        ),
+        // Somebody without the key does not learn about the rest.
+        (
+            probe(PEER, OTHER_KEY, protocol, "policy-v2", false).await,
+            "different keys",
+        ),
+    ] {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(reason), "{reason}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn the_probe_names_the_limits_that_only_the_broker_lowers() {
+    let mut config = broker_config();
+    config.max_requests = 10;
+    let state = BrokerState::new(
+        config,
+        &[KEY],
+        NoopResolver,
+        NoopConnector,
+        audit(true).await,
+    );
+    let security = RuntimeFetchSecurity::new("/unused.sock", KEY, super::limits()).unwrap();
+    let (mut client, server) = tokio::io::duplex(16 * 1024);
+    let session = serve_connection(server, PEER, Arc::new(state.unwrap()), pending());
+    let (warning, session) = tokio::join!(security.probe_stream(&mut client), session);
+    session.unwrap();
+    assert_eq!(
+        warning.unwrap(),
+        "AGENT_FETCH_MAX_REQUESTS is 10, the runtime has 20"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -60,10 +95,10 @@ async fn runtime_probe_uses_the_real_unix_peer_credential_path() {
     config.peer_gid = unsafe { libc::getegid() };
     let broker = FetchBroker::with_components(
         config,
-        KEY,
+        &[KEY],
         NoopResolver,
         NoopConnector,
-        FixedAudit(AuditHealth::Healthy),
+        audit(true).await,
     )
     .unwrap();
     let server = tokio::spawn(async move { broker.serve().await });
@@ -71,7 +106,7 @@ async fn runtime_probe_uses_the_real_unix_peer_credential_path() {
         if socket.exists() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     assert!(socket.exists(), "broker did not bind its Unix socket");
 
@@ -88,7 +123,7 @@ async fn runtime_probe_uses_the_real_unix_peer_credential_path() {
         },
     )
     .unwrap();
-    assert!(security.probe().await);
+    security.probe().await.unwrap();
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
 }
@@ -98,20 +133,20 @@ async fn probe(
     runtime_key: &[u8],
     runtime_protocol: u16,
     runtime_policy: &str,
-    audit_health: AuditHealth,
-) -> bool {
+    audit_healthy: bool,
+) -> Result<String, RuntimeSecurityError> {
     let state = Arc::new(
         BrokerState::new(
             broker_config(),
-            KEY,
+            &[KEY],
             NoopResolver,
             NoopConnector,
-            FixedAudit(audit_health),
+            audit(audit_healthy).await,
         )
         .unwrap(),
     );
     let (mut client, server) = tokio::io::duplex(16 * 1024);
-    let task = tokio::spawn(async move { serve_connection(server, peer, state).await });
+    let task = tokio::spawn(serve_connection(server, peer, state, pending()));
     let security = RuntimeFetchSecurity::new(
         "/run/agent-fetch/broker.sock",
         runtime_key,
@@ -125,58 +160,44 @@ async fn probe(
         },
     )
     .unwrap();
-    let ready = security.probe_stream(&mut client).await.is_ok();
+    let ready = security.probe_stream(&mut client).await;
     drop(client);
     task.await.unwrap().unwrap();
     ready
 }
 
 fn broker_config() -> BrokerConfig {
-    BrokerConfig {
-        socket_path: PathBuf::from("unused.sock"),
-        peer_uid: PEER.uid,
-        peer_gid: PEER.gid,
-        hmac_key_file: PathBuf::from("unused.key"),
-        deny_cidrs: vec!["127.0.0.0/8".parse().unwrap(), "::1/128".parse().unwrap()],
-        dns_servers: vec![SocketAddr::from(([1, 1, 1, 1], 53))],
-        request_header_max_bytes: 32 * 1024,
-        request_body_max_bytes: 8 * 1024 * 1024,
-        response_header_max_bytes: 32 * 1024,
-        response_network_max_bytes: 16 * 1024 * 1024,
-        response_decoded_max_bytes: 32 * 1024 * 1024,
-        max_decompression_ratio: 20,
-        dns_timeout: Duration::from_millis(100),
-        connect_timeout: Duration::from_millis(100),
-        first_byte_timeout: Duration::from_millis(100),
-        total_timeout: Duration::from_millis(500),
-        pre_auth_connections: 64,
-        handshake_timeout: Duration::from_secs(2),
-        max_concurrency: 2,
-        max_requests: 20,
-        max_redirects: 5,
-        audit_path: PathBuf::from("unused.jsonl"),
-        policy_version: "policy-v1".to_string(),
+    let environment = std::collections::HashMap::from([
+        ("AGENT_FETCH_SOCKET", "/unused.sock"),
+        ("AGENT_FETCH_PEER_UID", "10001"),
+        ("AGENT_FETCH_PEER_GID", "10001"),
+        ("AGENT_FETCH_HMAC_KEY_FILE", "/unused.key"),
+        ("AGENT_FETCH_DNS_SERVERS", "8.8.8.8:53"),
+        ("AGENT_FETCH_AUDIT_PATH", "/unused.jsonl"),
+        ("AGENT_FETCH_POLICY_VERSION", "policy-v1"),
+    ]);
+    BrokerConfig::from_env(|name| environment.get(name).map(ToString::to_string)).unwrap()
+}
+
+struct FixedAudit(bool);
+
+impl AuditWriter for FixedAudit {
+    fn append(&mut self, _record: &[u8]) -> io::Result<()> {
+        if self.0 {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::StorageFull.into())
+        }
     }
 }
 
-struct FixedAudit(AuditHealth);
-
-impl AuditSink for FixedAudit {
-    fn begin(&self, _start: AuditStart) -> AuditFuture<'_, AuditTransaction> {
-        Box::pin(async { Err(AuditError::Unhealthy) })
-    }
-
-    fn complete(
-        &self,
-        _transaction: AuditTransaction,
-        _completion: AuditCompletion,
-    ) -> AuditFuture<'_, ()> {
-        Box::pin(async { Err(AuditError::Unhealthy) })
-    }
-
-    fn health(&self) -> AuditHealth {
-        self.0
-    }
+/// A sink only knows that it cannot write after it has tried to.
+async fn audit(healthy: bool) -> JsonlAuditSink {
+    let sink = JsonlAuditSink::with_writer(FixedAudit(healthy));
+    let command = CommandIdentity::new("namespace", "run", "command");
+    let start = AuditStart::new(&command, "GET", None, [], "policy-v1", "public");
+    assert_eq!(sink.begin(start).await.is_ok(), healthy);
+    sink
 }
 
 struct NoopResolver;

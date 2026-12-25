@@ -33,8 +33,7 @@ async fn status_lists_skipped_skills_and_stays_ok() {
     let root = state.skills_root.clone().unwrap();
     let app = app(state);
 
-    let response = app.clone().oneshot(get_request("/v1/status")).await;
-    let status = error_body(response.unwrap()).await;
+    let (_, status) = get(&app, "/v1/status").await;
     assert_eq!(status["ok"], true);
     assert_eq!(
         status["skills_skipped"],
@@ -55,8 +54,7 @@ async fn status_lists_skipped_skills_and_stays_ok() {
     assert!(!skipped.contains("marker"));
     assert!(!skipped.contains(root.to_str().unwrap()));
 
-    let response = app.oneshot(get_request("/v1/skills")).await.unwrap();
-    let skills = error_body(response).await;
+    let (_, skills) = get(&app, "/v1/skills").await;
     assert_eq!(skills["skills"].as_array().unwrap().len(), 1);
     assert!(skills.get("skills_skipped").is_none());
 }

@@ -43,6 +43,20 @@ async fn temporary_shortage_does_not_make_bash_unavailable() {
     }
 }
 
+/// The kernel uses the same error for its limits for namespaces and for a full disk.
+#[tokio::test]
+async fn full_disk_is_told_apart_from_the_limits_for_namespaces() {
+    let (error, ready) = start_failing(ExecInitStage::NamespaceEnter, libc::ENOSPC).await;
+    assert!(matches!(error, SupervisorError::Busy(_)), "{error}");
+    assert!(ready);
+
+    for errno in [libc::ENOSPC, libc::EDQUOT] {
+        let (error, ready) = start_failing(ExecInitStage::MountRoot, errno).await;
+        assert!(matches!(error, SupervisorError::DiskFull(_)), "{error}");
+        assert!(ready, "{errno}");
+    }
+}
+
 #[tokio::test]
 async fn problem_of_the_request_does_not_make_bash_unavailable() {
     let (error, ready) = start_failing(ExecInitStage::WorkingDirectory, libc::ENOENT).await;

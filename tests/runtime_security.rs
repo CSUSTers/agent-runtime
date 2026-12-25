@@ -1,6 +1,6 @@
 use agent_runtime::{
     config::FetchClaimLimits,
-    fetch_auth::{BrokerAuthCaps, TokenVerifier},
+    fetch_auth::{BrokerAuthCaps, EffectiveLimits, TokenVerifier},
     fetch_protocol::FETCH_PROTOCOL_VERSION,
     runtime_fetch_proxy::RuntimeFetchProxy,
     runtime_security::{IssuedFetchCommand, RuntimeFetchSecurity, SHELL_PATH},
@@ -33,12 +33,13 @@ fn verifier() -> TokenVerifier {
     TokenVerifier::new(
         KEY,
         BrokerAuthCaps {
-            protocol_version: FETCH_PROTOCOL_VERSION,
             policy_version: "policy-v1".to_string(),
-            max_concurrency: 2,
-            max_requests: 20,
-            max_request_bytes: 8 * 1024 * 1024,
-            max_response_bytes: 32 * 1024 * 1024,
+            limits: EffectiveLimits {
+                max_concurrency: 2,
+                max_requests: 20,
+                max_request_bytes: 8 * 1024 * 1024,
+                max_response_bytes: 32 * 1024 * 1024,
+            },
             max_future_iat: Duration::from_secs(5),
         },
     )
@@ -49,11 +50,18 @@ fn issue(
     security: &RuntimeFetchSecurity,
     namespace: &str,
     run_id: &str,
+    command_id: &str,
     now: SystemTime,
 ) -> IssuedFetchCommand {
-    let command_id = security.new_command_id().unwrap();
     security
-        .issue_for_command(namespace, run_id, command_id, Duration::from_secs(7), now)
+        .issue_for_command(
+            namespace,
+            run_id,
+            command_id.to_string(),
+            "public",
+            Duration::from_secs(7),
+            now,
+        )
         .unwrap()
 }
 
@@ -63,16 +71,15 @@ fn command_tokens_bind_identity_caps_and_effective_timeout() {
         RuntimeFetchSecurity::new("/run/agent-fetch/broker.sock", KEY, limits()).unwrap();
     let now = UNIX_EPOCH + Duration::from_secs(2_000_000);
 
-    let first = issue(&security, "namespace-a", "run-a", now);
-    let second = issue(&security, "namespace-a", "run-a", now);
-    let other_run = issue(&security, "namespace-a", "run-b", now);
-    let other_namespace = issue(&security, "namespace-b", "run-a", now);
+    let first = issue(&security, "namespace-a", "run-a", "command-a", now);
+    let second = issue(&security, "namespace-a", "run-a", "command-b", now);
+    let other_run = issue(&security, "namespace-a", "run-b", "command-a", now);
+    let other_namespace = issue(&security, "namespace-b", "run-a", "command-a", now);
 
     assert_eq!(
         first.claims.expires_at_unix - first.claims.issued_at_unix,
         17
     );
-    assert_ne!(first.claims.command_id, second.claims.command_id);
     assert_ne!(first.token.expose_secret(), second.token.expose_secret());
     assert_ne!(first.token.expose_secret(), other_run.token.expose_secret());
     assert_ne!(
@@ -81,6 +88,7 @@ fn command_tokens_bind_identity_caps_and_effective_timeout() {
     );
     assert_eq!(first.claims.namespace, "namespace-a");
     assert_eq!(first.claims.run_id, "run-a");
+    assert_eq!(first.claims.command_id, "command-a");
     assert_eq!(first.claims.max_concurrency, 2);
     assert_eq!(first.claims.max_requests, 20);
     assert_eq!(first.claims.max_request_bytes, 8 * 1024 * 1024);
@@ -88,6 +96,33 @@ fn command_tokens_bind_identity_caps_and_effective_timeout() {
     verifier()
         .verify(&first.token, now + Duration::from_secs(1))
         .unwrap();
+}
+
+/// An older broker accepts the first version only and does not know policies.
+#[test]
+fn only_a_token_with_a_policy_has_the_second_version() {
+    let security =
+        RuntimeFetchSecurity::new("/run/agent-fetch/broker.sock", KEY, limits()).unwrap();
+    let claims = |policy| {
+        let timeout = Duration::from_secs(7);
+        let issued = security
+            .issue_for_command(
+                "namespace",
+                "run",
+                "command".to_string(),
+                policy,
+                timeout,
+                SystemTime::now(),
+            )
+            .unwrap();
+        serde_json::to_value(issued.claims).unwrap()
+    };
+    let public = claims("public");
+    assert_eq!(public["protocol_version"], 1);
+    assert!(public.get("policy").is_none());
+    let named = claims("github");
+    assert_eq!(named["protocol_version"], 2);
+    assert_eq!(named["policy"], "github");
 }
 
 #[test]
@@ -229,6 +264,7 @@ fn token_and_security_debug_output_never_contains_secrets() {
         &security,
         "namespace",
         "run",
+        "command",
         UNIX_EPOCH + Duration::from_secs(5_000_000),
     );
 

@@ -1,7 +1,8 @@
+use crate::jsonl_file::JsonlFile;
 use std::{
-    fs::{File, OpenOptions, create_dir_all, rename},
-    io::{self, Read as _, Seek as _, SeekFrom, Write as _},
-    path::{Path, PathBuf},
+    fs::create_dir_all,
+    io,
+    path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -16,87 +17,14 @@ pub struct JsonlTraceSink {
 }
 
 struct TraceSinkInner {
-    path: PathBuf,
-    max_bytes: u64,
-    max_files: u32,
     state: Mutex<SinkState>,
     write_failures: AtomicU64,
 }
 
-#[derive(Default)]
 struct SinkState {
-    file: Option<CachedTraceFile>,
+    file: JsonlFile,
     /// Records that were lost since the last successful write.
     lost: u64,
-}
-
-struct CachedTraceFile {
-    file: File,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-}
-
-impl CachedTraceFile {
-    fn open(path: &PathBuf) -> io::Result<Self> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            create_dir_all(parent)?;
-        }
-        // A failed write can leave half a record. Finish that line, or the next record would
-        // become a part of it.
-        let unfinished = ends_with_unfinished_line(path);
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        if unfinished {
-            file.write_all(b"\n")?;
-        }
-        #[cfg(unix)]
-        let (dev, ino) = {
-            use std::os::unix::fs::MetadataExt as _;
-            let meta = file.metadata()?;
-            (meta.dev(), meta.ino())
-        };
-        Ok(Self {
-            file,
-            #[cfg(unix)]
-            dev,
-            #[cfg(unix)]
-            ino,
-        })
-    }
-
-    fn matches_path(&self, path: &PathBuf) -> bool {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            match std::fs::metadata(path) {
-                Ok(meta) => meta.dev() == self.dev && meta.ino() == self.ino,
-                Err(_) => false,
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            true
-        }
-    }
-}
-
-fn ends_with_unfinished_line(path: &Path) -> bool {
-    // Opening a FIFO here would block.
-    if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
-        return false;
-    }
-    let mut last = *b"\n";
-    File::open(path)
-        .and_then(|mut file| {
-            file.seek(SeekFrom::End(-1))?;
-            file.read_exact(&mut last)
-        })
-        .is_ok()
-        && last != *b"\n"
 }
 
 impl JsonlTraceSink {
@@ -105,10 +33,12 @@ impl JsonlTraceSink {
     pub fn new(path: PathBuf, max_bytes: u64, max_files: u32) -> Self {
         Self {
             inner: Some(Arc::new(TraceSinkInner {
-                path,
-                max_bytes,
-                max_files,
-                state: Mutex::default(),
+                state: Mutex::new(SinkState {
+                    file: JsonlFile::new(path, max_bytes, max_files, |error| {
+                        warn!(%error, "trace file cannot be renamed; it grows beyond its limit");
+                    }),
+                    lost: 0,
+                }),
                 write_failures: AtomicU64::new(0),
             })),
         }
@@ -138,15 +68,16 @@ impl JsonlTraceSink {
     }
 
     #[cfg(test)]
-    pub(crate) fn path(&self) -> &Path {
-        &self.inner.as_ref().unwrap().path
+    pub(crate) fn path(&self) -> PathBuf {
+        let state = self.inner.as_ref().unwrap().state.lock().unwrap();
+        state.file.path().to_path_buf()
     }
 }
 
 impl TraceSinkInner {
     fn append(&self, record: &[u8]) -> io::Result<()> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let result = self.write(&mut state.file, record);
+        let result = write(&mut state.file, record);
         match &result {
             Ok(()) if state.lost > 0 => {
                 warn!(lost = state.lost, "trace records are written again");
@@ -154,7 +85,6 @@ impl TraceSinkInner {
             }
             Ok(()) => {}
             Err(error) => {
-                state.file = None;
                 if state.lost == 0 {
                     warn!(%error, "trace record cannot be written; further failures are not logged");
                 }
@@ -164,44 +94,23 @@ impl TraceSinkInner {
         }
         result
     }
+}
 
-    fn write(&self, file: &mut Option<CachedTraceFile>, record: &[u8]) -> io::Result<()> {
-        // An external log rotation may have moved the file away.
-        if !file
-            .as_ref()
-            .is_some_and(|cached| cached.matches_path(&self.path))
-        {
-            *file = Some(CachedTraceFile::open(&self.path)?);
-        }
-        let mut cached = file.as_mut().expect("opened above");
-        let size = cached.file.metadata()?.len();
-        if self.max_bytes > 0 && size > 0 && size + record.len() as u64 > self.max_bytes {
-            self.rotate()?;
-            cached = file.insert(CachedTraceFile::open(&self.path)?);
-        }
-        cached.file.write_all(record)
+fn write(file: &mut JsonlFile, record: &[u8]) -> io::Result<()> {
+    match file.append(record) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        result => return result.map(drop),
     }
-
-    fn rotate(&self) -> io::Result<()> {
-        for number in (1..self.max_files).rev() {
-            match rename(self.old_path(number), self.old_path(number + 1)) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => {}
-            }
-        }
-        rename(&self.path, self.old_path(1))
+    if let Some(parent) = file.path().parent() {
+        create_dir_all(parent)?;
     }
-
-    fn old_path(&self, number: u32) -> PathBuf {
-        let mut path = self.path.clone().into_os_string();
-        path.push(format!(".{number}"));
-        path.into()
-    }
+    file.append(record).map(drop)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use tokio::fs;
 
     fn assert_complete_trace_jsonl(bytes: &[u8], expected_count: usize) {
@@ -290,6 +199,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trace_file_that_cannot_be_rotated_yet_is_used_further() {
+        let temp = tempfile::tempdir().unwrap();
+        let sink = JsonlTraceSink::new(temp.path().join("trace.jsonl"), 100, 1);
+        // A file cannot replace a directory.
+        let old_path = temp.path().join("trace.jsonl.1");
+        std::fs::create_dir(&old_path).unwrap();
+        for _ in 0..50 {
+            sink.append_record(b"{\"id\":10}".to_vec()).await.unwrap();
+        }
+        assert_eq!(count_lines(&sink.path()), 50);
+        assert_eq!(sink.write_failures(), 0);
+
+        std::fs::remove_dir(&old_path).unwrap();
+        sink.append_record(b"{\"id\":10}".to_vec()).await.unwrap();
+        assert_eq!(count_lines(&old_path), 50);
+        assert_eq!(count_lines(&sink.path()), 1);
+    }
+
+    #[tokio::test]
     async fn half_a_record_does_not_damage_the_next_one() {
         let temp = tempfile::tempdir().unwrap();
         let sink = JsonlTraceSink::new(temp.path().join("trace.jsonl"), 0, 5);
@@ -313,6 +241,6 @@ mod tests {
         std::fs::remove_dir(sink.path()).unwrap();
         sink.append_record(b"{}".to_vec()).await.unwrap();
         assert_eq!(sink.write_failures(), 3);
-        assert_eq!(count_lines(sink.path()), 1);
+        assert_eq!(count_lines(&sink.path()), 1);
     }
 }

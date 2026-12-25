@@ -7,6 +7,7 @@ use super::{
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -30,7 +31,8 @@ pub enum CgroupMode {
 impl CgroupMode {
     /// Returns the directory for the cgroups of the commands and the limits of the parent. Without
     /// `allow_unlimited`, a parent without limits is an error. The commands leave `output_bytes`
-    /// for the output of ended execs, unless a single command needs that memory.
+    /// for the output of ended execs, unless a single command needs that memory. Can be repeated
+    /// after a failure.
     pub fn prepare(
         &self,
         limits: &CommandLimits,
@@ -44,7 +46,10 @@ impl CgroupMode {
                 Ok((topology.commands_root.clone(), parent))
             }
             Self::Delegated => {
-                let topology = divide(own_cgroup()?)?;
+                // Dividing it moves this process to a child, which must not be divided again.
+                static STARTED_IN: OnceLock<PathBuf> = OnceLock::new();
+                let own = own_cgroup()?;
+                let topology = divide(STARTED_IN.get_or_init(|| own).clone())?;
                 let mut parent = topology.validate_runtime(limits, allow_unlimited)?;
                 parent.output_bytes = output_bytes;
                 parent.limit_commands(&topology.commands_root, limits)?;

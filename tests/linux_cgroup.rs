@@ -1,4 +1,8 @@
 #[cfg(target_os = "linux")]
+#[path = "support/sandbox.rs"]
+mod sandbox;
+
+#[cfg(target_os = "linux")]
 mod real_cgroup {
     use agent_runtime::{
         AppState, RuntimeAuth,
@@ -16,13 +20,38 @@ mod real_cgroup {
     use std::{
         env,
         path::{Path, PathBuf},
+        process::Command,
         time::Duration,
     };
+
+    mod delegated;
+    mod fetch;
+    mod full_disk;
+    mod proot;
+    mod read_only_mount;
+    mod shortage;
 
     fn cgroup_root() -> PathBuf {
         env::var_os("AGENT_RUNTIME_TEST_CGROUP_ROOT")
             .expect("AGENT_RUNTIME_TEST_CGROUP_ROOT must name a delegated cgroup v2 subtree")
             .into()
+    }
+
+    /// Runs a test again in a new process with its own mounts, which the shell script `mounts`
+    /// changes. The variable has `path` as its value there and does not exist otherwise.
+    fn run_with_own_mounts(test: &str, mounts: &str, variable: &str, path: &Path) {
+        let script = format!("{mounts} && exec \"$0\" \"$@\"");
+        let output = Command::new("unshare")
+            .args(["--user", "--map-root-user", "--mount", "sh", "-c", &script])
+            .arg(env::current_exe().unwrap())
+            .args(["--exact", test, "--ignored"])
+            .env(variable, path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}{errors}");
+        assert!(text.contains("1 passed"), "{text}");
     }
 
     #[tokio::test]
@@ -124,6 +153,16 @@ mod real_cgroup {
         assert!(!root.join(cgroup_name).exists());
     }
 
+    /// A dead process stays in /proc until its new parent has noticed.
+    async fn wait_until_gone(pid: &str) {
+        assert!(!pid.is_empty());
+        let start = std::time::Instant::now();
+        while Path::new("/proc").join(pid).exists() {
+            assert!(start.elapsed() < Duration::from_secs(5), "{pid} is alive");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     fn supervisor(root: &Path, helper: PathBuf) -> CommandSupervisor {
         let config = CgroupConfig {
             root: root.to_path_buf(),
@@ -161,33 +200,25 @@ mod real_cgroup {
             .expect("the command waits for its background process")
             .unwrap();
 
-        let pid = output.stdout.trim();
-        assert!(!pid.is_empty());
-        assert!(!Path::new("/proc").join(pid).exists());
+        wait_until_gone(output.stdout.trim()).await;
         assert!(!cgroup.exists());
     }
 
     #[tokio::test]
     #[ignore = "requires an empty delegated cgroup v2 subtree owned by the test UID"]
     async fn timeout_before_the_launcher_joined_the_cgroup_leaves_no_process() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let root = cgroup_root();
         let fixture = tempfile::tempdir().unwrap();
         let identity = CommandIdentity::new("probe", "slow-launcher", "command");
         let cgroup = root.join(identity.cgroup_name());
         let started = fixture.path().join("command");
         let helper = fixture.path().join("launcher");
-        std::fs::write(
-            &helper,
-            format!(
-                "#!/bin/sh\nsleep 0.3\necho $$ > {}/cgroup.procs\nsleep 1000 &\necho $! > {}\nwait\n",
-                cgroup.display(),
-                started.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let script = format!(
+            "#!/bin/sh\nsleep 0.3\necho $$ > {}/cgroup.procs\nsleep 1000 &\necho $! > {}\nwait\n",
+            cgroup.display(),
+            started.display()
+        );
+        crate::sandbox::write_script(&helper, &script);
 
         let output = supervisor(&root, helper)
             .start_command(
@@ -309,7 +340,7 @@ mod real_cgroup {
     async fn runtime_state(workspace: &Path, supervisor: CommandSupervisor) -> AppState {
         let workspace_budget = WorkspaceBudget::new(workspace, 1024 * 1024).unwrap();
         let helper = Path::new(env!("CARGO_BIN_EXE_agent-runtime-exec"));
-        let probe = probe_sandbox(workspace, helper, LandlockPolicy::Auto).await;
+        let probe = probe_sandbox(workspace, helper).await;
         let mode = ConfiguredSandboxMode::Namespace;
         AppState {
             workspace_root: workspace.to_path_buf(),
@@ -323,6 +354,7 @@ mod real_cgroup {
             bash_sandbox: resolve_sandbox(mode, LandlockPolicy::Auto, probe).unwrap(),
             bash_health: supervisor.health(),
             command_supervisor: Some(supervisor),
+            late_bash: Default::default(),
             fetch_proxy: RuntimeFetchProxy::disabled(workspace_budget.clone()),
             require_fetch_for_readiness: false,
             workspace_budget,
@@ -369,9 +401,9 @@ mod real_cgroup {
             names.filter(|name| name.starts_with("cmd-")).count()
         };
         // The kernel kills the monitor of a sandbox when the thread that started it ends. The
-        // threads for blocking work end soon here.
+        // threads for blocking work end soon here, but not before the monitor has asked for that.
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .thread_keep_alive(Duration::from_millis(20))
+            .thread_keep_alive(Duration::from_millis(200))
             .enable_all()
             .build()
             .unwrap();
@@ -605,6 +637,7 @@ mod real_cgroup {
             .unwrap()
             .local_addr()
             .unwrap();
+        let log = fixture.path().join("log");
         // A second process, like the init of a container.
         let script = "echo $$ > \"$0/cgroup.procs\" && { sleep 1000 & exec \"$1\"; }";
         let mut runtime = Command::new("bash")
@@ -619,7 +652,9 @@ mod real_cgroup {
             .env("AGENT_RUNTIME_CGROUP_MODE", "delegated")
             .env("AGENT_RUNTIME_BASH_SANDBOX", "namespace")
             .env("AGENT_RUNTIME_COMMAND_MEMORY_MAX_BYTES", "536870912")
-            .stdout(std::process::Stdio::null())
+            // The default fits a user that runs nothing else. Here other tests count too.
+            .env("AGENT_RUNTIME_COMMAND_NPROC", "10000")
+            .stdout(fs::File::create(&log).unwrap())
             .process_group(0)
             .spawn()
             .unwrap();
@@ -651,7 +686,8 @@ mod real_cgroup {
         }
 
         assert!(status.contains(r#""ok":true"#), "{status}");
-        assert!(output.contains(r#""stdout":"42\n""#), "{output}");
+        let log = fs::read_to_string(log).unwrap();
+        assert!(output.contains(r#""stdout":"42\n""#), "{output}\n{log}");
         assert_eq!(service.lines().count(), 2, "{service}");
         assert_eq!(pids, "168\n");
         // Without 64 MiB for the runtime and 64 MiB for the output of execs.

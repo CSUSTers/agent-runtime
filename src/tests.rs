@@ -15,33 +15,41 @@ mod deletion;
 mod errors;
 #[cfg(unix)]
 mod exec_workspace;
+mod fetch_policy;
 mod file_management;
 mod file_replacement;
 mod file_transfer;
 mod grep;
 mod health_endpoints;
+#[cfg(target_os = "linux")]
+mod late_set_up;
 mod metrics;
 mod namespace_lease;
 mod openapi;
 #[cfg(target_os = "linux")]
 mod proot_sandbox;
+#[cfg(unix)]
 mod quota;
 #[cfg(target_os = "linux")]
 mod recovery;
 mod request_body;
+#[cfg(unix)]
 mod reset;
+#[path = "../tests/support/sandbox.rs"]
+pub(crate) mod sandbox_support;
 #[cfg(target_os = "linux")]
 mod skill_links;
 #[cfg(unix)]
 mod skills_visibility;
 mod text_ranges;
 mod trace;
+#[cfg(unix)]
 mod workspaces;
 use super::*;
 #[cfg(unix)]
 use crate::bash::shell_exec_target;
 use crate::{
-    bash::run_bash,
+    bash::start_bash,
     error::ErrorCode,
     fetch_protocol::SecretString,
     identity::{RuntimeIdentity, command_jail_root},
@@ -53,6 +61,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
 };
+use sandbox_support::proot_available;
 use serde_json::json;
 use std::path::Path;
 use tempfile::tempdir;
@@ -89,6 +98,11 @@ async fn call(
 ) -> (StatusCode, serde_json::Value) {
     let request = request_in_ns(path, extra);
     let response = app.clone().oneshot(request).await.unwrap();
+    (response.status(), error_body(response).await)
+}
+
+async fn get(app: &Router, path: &str) -> (StatusCode, serde_json::Value) {
+    let response = app.clone().oneshot(get_request(path)).await.unwrap();
     (response.status(), error_body(response).await)
 }
 
@@ -181,6 +195,7 @@ fn test_state() -> AppState {
             ..Default::default()
         },
         command_supervisor: Some(command_supervisor),
+        late_bash: Default::default(),
         bash_health,
         fetch_proxy,
         require_fetch_for_readiness: false,
@@ -196,6 +211,12 @@ fn test_state() -> AppState {
         execs: Default::default(),
         metrics: Default::default(),
     }
+}
+
+fn protected_app() -> Router {
+    let mut state = test_state();
+    state.auth = RuntimeAuth::Token(SecretString::new("secret"));
+    app(state)
 }
 
 fn get_request(path: &str) -> Request<Body> {
@@ -227,11 +248,15 @@ async fn run_bash_for_test(
     req: &BashRequest,
 ) -> Result<BashResponse, RuntimeError> {
     let identity = valid_identity(&req.common);
-    let use_lease = state
-        .namespace_gate
-        .acquire_use(identity.namespace_key())
-        .await;
-    run_bash(state, req, &identity, use_lease).await
+    let (_cancel, canceled) = tokio::sync::watch::channel(false);
+    let command = start_bash(state, req, &identity, canceled.clone()).await?;
+    command.finish(state, canceled).await
+}
+
+async fn run_command(state: &AppState, command: &str) -> BashResponse {
+    let request = json!({"namespace": "ns", "run_id": "run", "command": command});
+    let request = serde_json::from_value(request).unwrap();
+    run_bash_for_test(state, &request).await.unwrap()
 }
 
 #[cfg(target_os = "linux")]
@@ -293,16 +318,6 @@ fn create_dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn create_dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     std::os::windows::fs::symlink_dir(target, link)
-}
-
-#[cfg(unix)]
-fn create_file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(windows)]
-fn create_file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::windows::fs::symlink_file(target, link)
 }
 
 #[test]
@@ -497,9 +512,7 @@ async fn write_read_and_grep_are_namespace_isolated() {
 
 #[tokio::test]
 async fn status_requires_auth_when_configured() {
-    let mut state = test_state();
-    state.auth = RuntimeAuth::Token(SecretString::new("secret"));
-    let app = app(state);
+    let app = protected_app();
 
     let denied = app
         .clone()
@@ -724,8 +737,7 @@ fn sandbox_resolution_respects_explicit_backends_and_required_landlock() {
         namespace_ok,
         namespace_error: (!namespace_ok).then(|| "namespace denied".into()),
         probe_error: None,
-        landlock_ok,
-        landlock_abi: 6,
+        landlock_abi: if landlock_ok { 6 } else { 0 },
         landlock_error: (!landlock_ok).then(|| "Landlock denied".into()),
         loopback_error: None,
         proot_ok,
@@ -755,20 +767,26 @@ fn sandbox_resolution_respects_explicit_backends_and_required_landlock() {
         assert!(resolve_sandbox(Namespace, policy, probe(false, false, true)).is_err());
         assert!(resolve_sandbox(Auto, policy, probe(false, false, false)).is_err());
         assert!(resolve_sandbox(Proot, policy, probe(true, true, false)).is_err());
-        for configured in [Auto, Proot] {
-            let sandbox =
-                resolve_sandbox(configured, policy, probe(configured == Proot, true, true))
-                    .unwrap();
+        for (configured, landlock_ok) in [(Auto, true), (Auto, false), (Proot, true)] {
+            let probe = probe(configured == Proot, landlock_ok, true);
+            let sandbox = resolve_sandbox(configured, policy, probe).unwrap();
             assert_eq!(sandbox.effective, BashSandboxMode::Proot);
             assert!(!sandbox.ptrace_blocked);
-            assert_eq!(sandbox.landlock_abi, 0);
+            let used = policy != Off;
+            assert_eq!(
+                sandbox.landlock_abi,
+                if used && landlock_ok { 6 } else { 0 }
+            );
+            assert_eq!(
+                sandbox.landlock_error.as_deref(),
+                (used && !landlock_ok).then_some("Landlock denied")
+            );
             assert_eq!(
                 sandbox.fallback_reason.as_deref(),
                 (configured == Auto).then_some("namespace denied")
             );
         }
     }
-    assert!(resolve_sandbox(Proot, Required, probe(true, true, true)).is_err());
 
     // A probe that did not work is no reason to use the weaker sandbox.
     let failed = || SandboxProbeResult {
@@ -783,6 +801,7 @@ fn sandbox_resolution_respects_explicit_backends_and_required_landlock() {
     assert!(resolve_sandbox(Proot, LandlockPolicy::Auto, failed()).is_ok());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn status_reports_independent_bash_and_fetch_readiness_without_secrets() {
     let mut state = test_state();
@@ -817,7 +836,11 @@ async fn status_reports_independent_bash_and_fetch_readiness_without_secrets() {
     assert_eq!(status["fetch_enabled"], true);
     assert_eq!(status["fetch_ready"], false);
     assert_eq!(status["policy_version"], "policy-v1");
-    assert_eq!(status["readiness_error"], "fetch broker unavailable");
+    let error = status["readiness_error"].as_str().unwrap();
+    assert!(
+        error.starts_with("fetch broker unavailable: cannot connect to "),
+        "{error}"
+    );
     let serialized = String::from_utf8(body.to_vec()).unwrap();
     assert!(!serialized.contains("runtime unit test key"));
     assert!(!serialized.contains("AGENT_FETCH_TOKEN"));
@@ -1164,6 +1187,7 @@ async fn write_rejects_symlinked_missing_parent_escape() {
     assert!(!escaped_file.exists());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn write_and_edit_reject_final_symlink_escape() {
     let state = test_state();
@@ -1172,12 +1196,7 @@ async fn write_and_edit_reject_final_symlink_escape() {
     let sentinel = outside.join("sentinel.txt");
     fs::create_dir_all(&workspace).await.unwrap();
     fs::write(&sentinel, b"outside sentinel\n").await.unwrap();
-    if let Err(error) = create_file_symlink(&sentinel, &workspace.join("link.txt")) {
-        if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied {
-            return;
-        }
-        panic!("create file symlink: {error}");
-    }
+    std::os::unix::fs::symlink(&sentinel, workspace.join("link.txt")).unwrap();
     let app = app(state);
 
     let write_response = app
@@ -1218,6 +1237,7 @@ async fn write_and_edit_reject_final_symlink_escape() {
     assert_eq!(fs::read(&sentinel).await.unwrap(), b"outside sentinel\n");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn read_and_grep_reject_final_and_parent_symlink_escapes() {
     let state = test_state();
@@ -1226,18 +1246,8 @@ async fn read_and_grep_reject_final_and_parent_symlink_escapes() {
     let secret = outside.join("secret.txt");
     fs::create_dir_all(&workspace).await.unwrap();
     fs::write(&secret, b"outside-only-secret\n").await.unwrap();
-    if let Err(error) = create_file_symlink(&secret, &workspace.join("final-link.txt")) {
-        if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied {
-            return;
-        }
-        panic!("create file symlink: {error}");
-    }
-    if let Err(error) = create_dir_symlink(&outside, &workspace.join("parent-link")) {
-        if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied {
-            return;
-        }
-        panic!("create directory symlink: {error}");
-    }
+    std::os::unix::fs::symlink(&secret, workspace.join("final-link.txt")).unwrap();
+    std::os::unix::fs::symlink(&outside, workspace.join("parent-link")).unwrap();
     let app = app(state);
 
     for path in [
@@ -1575,6 +1585,7 @@ async fn spawned_shell_receives_approved_environment_without_host_secrets() {
         bash_env_version: None,
         env: Default::default(),
         skill_env: Vec::new(),
+        fetch_policy: None,
     };
 
     let response = run_bash_for_test(&state, &req).await.unwrap();
@@ -1747,6 +1758,7 @@ async fn bash_concurrently_drains_and_truncates_large_streams() {
         bash_env_version: None,
         env: Default::default(),
         skill_env: Vec::new(),
+        fetch_policy: None,
     };
 
     let response = timeout(Duration::from_secs(10), run_bash_for_test(&state, &req))
@@ -1774,21 +1786,8 @@ async fn bash_timeout_ends_a_command_without_proot() {
     } else {
         "sleep 2".to_string()
     };
-    let req = BashRequest {
-        common: CommonRequest {
-            namespace: "bot:tg:-1".to_string(),
-            run_id: "run_timeout".to_string(),
-            cwd: "/workspace".to_string(),
-        },
-        command,
-        timeout: String::new(),
-        timeout_ms: None,
-        bash_env_version: None,
-        env: Default::default(),
-        skill_env: Vec::new(),
-    };
 
-    let response = run_bash_for_test(&state, &req).await.unwrap();
+    let response = run_command(&state, &command).await;
 
     assert_eq!(response.termination, "timeout");
 }
@@ -1798,22 +1797,10 @@ async fn bash_timeout_ends_a_command_without_proot() {
 async fn bash_timeout_cleans_up_background_process_group() {
     let mut state = test_state();
     state.command_timeout = Duration::from_millis(100);
-    let pid_file = test_workspace(&state, "bot:tg:-1").join("timeout-background.pid");
-    let req = BashRequest {
-        common: CommonRequest {
-            namespace: "bot:tg:-1".to_string(),
-            run_id: "run_timeout_background".to_string(),
-            cwd: "/workspace".to_string(),
-        },
-        command: "sleep 30 & echo $! > timeout-background.pid; wait".to_string(),
-        timeout: String::new(),
-        timeout_ms: None,
-        bash_env_version: None,
-        env: Default::default(),
-        skill_env: Vec::new(),
-    };
+    let pid_file = test_workspace(&state, "ns").join("timeout-background.pid");
+    let command = "sleep 30 & echo $! > timeout-background.pid; wait";
 
-    let response = run_bash_for_test(&state, &req).await.unwrap();
+    let response = run_command(&state, command).await;
 
     assert_eq!(response.termination, "timeout");
     assert_background_process_exits(&pid_file).await;
@@ -1823,22 +1810,10 @@ async fn bash_timeout_cleans_up_background_process_group() {
 #[tokio::test]
 async fn bash_normal_exit_cleans_up_redirected_background_process() {
     let state = test_state();
-    let pid_file = test_workspace(&state, "bot:tg:-1").join("normal-background.pid");
-    let req = BashRequest {
-        common: CommonRequest {
-            namespace: "bot:tg:-1".to_string(),
-            run_id: "run_normal_background".to_string(),
-            cwd: "/workspace".to_string(),
-        },
-        command: "sleep 30 >/dev/null 2>&1 & echo $! > normal-background.pid; exit 0".to_string(),
-        timeout: String::new(),
-        timeout_ms: None,
-        bash_env_version: None,
-        env: Default::default(),
-        skill_env: Vec::new(),
-    };
+    let pid_file = test_workspace(&state, "ns").join("normal-background.pid");
+    let command = "sleep 30 >/dev/null 2>&1 & echo $! > normal-background.pid; exit 0";
 
-    let response = run_bash_for_test(&state, &req).await.unwrap();
+    let response = run_command(&state, command).await;
 
     assert_eq!(response.exit_code, 0);
     assert_background_process_exits(&pid_file).await;
@@ -1862,6 +1837,7 @@ async fn bash_blocks_setsid_process_group_escape() {
         bash_env_version: None,
         env: Default::default(),
         skill_env: Vec::new(),
+        fetch_policy: None,
     };
 
     let result = run_bash_for_test(&state, &req).await;
@@ -1905,25 +1881,6 @@ async fn bash_command_text_is_not_security_scanned() {
     let parsed: BashResponse = serde_json::from_slice(&body).unwrap();
     assert_eq!(parsed.exit_code, 0);
     assert_eq!(parsed.stdout.trim(), "text-gate-disabled");
-}
-
-fn proot_available() -> bool {
-    use std::io::Write as _;
-
-    if std::process::Command::new("proot")
-        .arg("--version")
-        .output()
-        .is_ok()
-    {
-        return true;
-    }
-    assert!(
-        std::env::var_os("AGENT_RUNTIME_TEST_REQUIRE_PROOT").is_none(),
-        "AGENT_RUNTIME_TEST_REQUIRE_PROOT is set, but proot is not installed"
-    );
-    // Unlike eprintln!, this is visible without --nocapture.
-    let _ = writeln!(std::io::stderr(), "SKIP: proot is not installed");
-    false
 }
 
 #[tokio::test]
@@ -2034,6 +1991,7 @@ async fn read_bytes_streams_binary_file_with_content_length() {
     assert_eq!(body.as_ref(), payload.as_slice());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn read_bytes_rejects_oversized_directory_skills_and_traversal() {
     let state = test_state();

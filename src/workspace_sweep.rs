@@ -8,7 +8,7 @@ use crate::{
     },
     workspaces::sweep_metadata,
 };
-use std::{ffi::OsString, fs::File, io, path::Path};
+use std::{ffi::OsString, fs::File, io, path::Path, time::Duration};
 use walkdir::WalkDir;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -17,25 +17,17 @@ struct Removed {
     bytes: u64,
 }
 
-/// Shows that this process uses the workspace root. The kernel releases it when the process ends.
-pub struct WorkspaceRootLock {
-    _root: File,
-}
-
 /// Removes old command directories, deleted directories, unfinished uploads and the metadata of
 /// missing workspaces, and then measures the workspaces. Call it before requests are accepted, and
 /// after the commands of the previous process were killed.
 ///
-/// Returns `None` and removes nothing when another runtime uses the same root.
-pub async fn sweep(budget: &WorkspaceBudget) -> Option<WorkspaceRootLock> {
-    let lock = match lock_root(budget.root()) {
-        Ok(root) => Some(WorkspaceRootLock { _root: root }),
-        Err(error) => {
-            tracing::warn!(%error, "the workspace root is locked, probably by another runtime; two runtimes must not share it; leftovers are not removed");
-            None
-        }
-    };
-    if lock.is_some() {
+/// Returns the lock of the root, which shows other runtimes that this one uses it. When another one
+/// has it, this returns `None` and removes nothing.
+pub async fn sweep(budget: &WorkspaceBudget) -> Option<File> {
+    let lock = lock_root(budget.root());
+    if let Err(error) = &lock {
+        tracing::warn!(%error, "the workspace root is locked, probably by another runtime; two runtimes must not share it; leftovers are not removed");
+    } else {
         let root = budget.root().to_path_buf();
         let (commands, trash, uploads) = tokio::task::spawn_blocking(move || {
             if let Err(error) = sweep_metadata(&root) {
@@ -61,9 +53,22 @@ pub async fn sweep(budget: &WorkspaceBudget) -> Option<WorkspaceRootLock> {
     }
     let budget = budget.clone();
     let _ = tokio::task::spawn_blocking(move || budget.measure()).await;
-    lock
+    lock.ok()
 }
 
+/// Waits until the other runtime has ended, and returns the lock. It is too late to sweep then,
+/// because this runtime has uploads and commands of its own.
+pub async fn wait_for_lock(root: &Path) -> File {
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if let Ok(lock) = lock_root(root) {
+            tracing::info!("no other runtime uses the workspace root any more");
+            return lock;
+        }
+    }
+}
+
+/// The kernel releases the lock when the process ends.
 #[cfg(unix)]
 fn lock_root(root: &Path) -> io::Result<File> {
     use rustix::fs::{FlockOperation, flock};

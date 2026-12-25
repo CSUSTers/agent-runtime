@@ -1,16 +1,33 @@
 use ipnet::IpNet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-pub(crate) fn is_restricted(address: IpAddr, configured: &[IpNet]) -> bool {
-    if configured.iter().any(|network| network.contains(&address)) {
+/// Clouds have services at these addresses that are only meant for the machine itself. The other
+/// ones are link-local.
+const METADATA_SERVICES: [IpAddr; 7] = [
+    IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+    IpAddr::V4(Ipv4Addr::new(168, 63, 129, 16)),
+    IpAddr::V6(Ipv6Addr::new(0xfd00, 0x100, 0, 0, 0, 0, 0x100, 0x200)),
+    IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
+    IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x23)),
+    IpAddr::V6(Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254)),
+    IpAddr::V6(Ipv6Addr::new(0xfd00, 0xc1, 0, 0, 0, 0, 0xa9fe, 0xa9fe)),
+];
+
+pub(crate) fn is_restricted(address: IpAddr, configured: &[IpNet], open: &[IpNet]) -> bool {
+    if configured.iter().any(|network| network.contains(&address))
+        || METADATA_SERVICES.contains(&address)
+    {
         return true;
+    }
+    if open.iter().any(|network| network.contains(&address)) {
+        return false;
     }
     match address {
         IpAddr::V4(address) => is_restricted_v4(address),
         IpAddr::V6(address) => {
             embedded_v4(address)
                 .into_iter()
-                .any(|embedded| is_restricted(IpAddr::V4(embedded), configured))
+                .any(|embedded| is_restricted(IpAddr::V4(embedded), configured, &[]))
                 || is_restricted_v6_enclosing(address)
         }
     }

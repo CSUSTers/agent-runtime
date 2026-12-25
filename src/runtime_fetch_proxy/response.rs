@@ -1,39 +1,32 @@
 use super::{
-    CommandBindingPhase, LocalResponseState, OutputCommitGuard, RuntimeFetchProxyError,
-    session::protocol_error,
-    state_error,
-    terminal::{LocalTerminalWriter, SessionTaskResult},
+    OutputCommitGuard, RuntimeFetchProxyError, binding::CommandContext, session::SessionError,
+    socket::LocalStream, state_error,
 };
-use crate::{
-    fetch_protocol::{
-        BrokerFrame, ClientFrame, LocalClientFrame, LocalResponseEnd, LocalRuntimeFrame,
-        read_broker_frame, read_local_client_frame, write_client_frame,
-    },
-    workspace_budget::WorkspaceBudget,
+use crate::fetch_protocol::{
+    BrokerFrame, ClientFrame, FetchResponseEnd, FrameReader, FrameWriter, LocalClientFrame,
+    LocalResponseEnd, LocalRuntimeFrame, write_client_frame,
 };
 use bytes::Bytes;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio_util::sync::CancellationToken;
 
 struct AsyncOutputCommitGuard {
+    /// Missing after a write that has panicked or was dropped. The session ends then.
     guard: Option<OutputCommitGuard>,
 }
 
 impl AsyncOutputCommitGuard {
     async fn open(
-        namespace_key: String,
+        context: Arc<CommandContext>,
         output_path: String,
-        budget: WorkspaceBudget,
-        phase: Arc<Mutex<CommandBindingPhase>>,
     ) -> Result<Self, RuntimeFetchProxyError> {
         let guard = tokio::task::spawn_blocking(move || {
             OutputCommitGuard::with_namespace_key(
-                budget.root(),
-                &namespace_key,
+                context.workspace_budget.root(),
+                &context.namespace_key,
                 &output_path,
-                &budget,
-                phase,
+                &context.workspace_budget,
+                context.lifecycle.clone(),
             )
         })
         .await
@@ -42,10 +35,7 @@ impl AsyncOutputCommitGuard {
     }
 
     async fn write_chunk(&mut self, bytes: Bytes) -> Result<(), RuntimeFetchProxyError> {
-        let mut guard = self
-            .guard
-            .take()
-            .ok_or_else(|| RuntimeFetchProxyError::new("output commit guard is unavailable"))?;
+        let mut guard = self.guard.take().expect("the last write has ended");
         let (guard, result) = tokio::task::spawn_blocking(move || {
             let result = guard.write_chunk(&bytes);
             (guard, result)
@@ -57,14 +47,10 @@ impl AsyncOutputCommitGuard {
     }
 
     async fn commit_if_active(mut self) -> Result<(), RuntimeFetchProxyError> {
-        let guard = self
-            .guard
-            .take()
-            .ok_or_else(|| RuntimeFetchProxyError::new("output commit guard is unavailable"))?;
+        let guard = self.guard.take().expect("the last write has ended");
         tokio::task::spawn_blocking(move || guard.commit_if_active())
             .await
-            .map_err(|_| RuntimeFetchProxyError::new("proxy output commit task failed"))??;
-        Ok(())
+            .map_err(|_| RuntimeFetchProxyError::new("proxy output commit task failed"))?
     }
 
     async fn abort(mut self) {
@@ -77,153 +63,107 @@ impl AsyncOutputCommitGuard {
 impl Drop for AsyncOutputCommitGuard {
     fn drop(&mut self) {
         if let Some(guard) = self.guard.take() {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn_blocking(move || drop(guard));
-            } else {
-                drop(guard);
-            }
+            tokio::task::spawn_blocking(move || drop(guard));
         }
     }
 }
 
-async fn abort_output(output: &mut Option<AsyncOutputCommitGuard>) {
-    if let Some(guard) = output.take() {
-        guard.abort().await;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn relay_response(
-    local_reader: &mut OwnedReadHalf,
-    terminal: &mut LocalTerminalWriter<OwnedWriteHalf>,
-    mut broker_reader: OwnedReadHalf,
-    mut broker_writer: OwnedWriteHalf,
+    local_reader: &mut FrameReader<&LocalStream>,
+    writer: &mut FrameWriter<&LocalStream>,
+    broker_reader: FrameReader<OwnedReadHalf>,
+    broker_writer: OwnedWriteHalf,
     output_path: Option<String>,
     check_status: bool,
-    phase: Arc<Mutex<CommandBindingPhase>>,
-    namespace_key: &str,
-    budget: &WorkspaceBudget,
-    cancel: CancellationToken,
-) -> SessionTaskResult {
-    let mut response_state = LocalResponseState::default();
+    context: &Arc<CommandContext>,
+) -> Result<(), SessionError> {
     let mut output = match output_path {
-        Some(path) => Some(
-            AsyncOutputCommitGuard::open(
-                namespace_key.to_string(),
-                path,
-                budget.clone(),
-                Arc::clone(&phase),
-            )
-            .await?,
-        ),
+        Some(path) => Some(AsyncOutputCommitGuard::open(Arc::clone(context), path).await?),
         None => None,
     };
-    let mut response_status = None;
-    let mut response_bytes = 0_u64;
+    let received = receive_response(
+        local_reader,
+        writer,
+        broker_reader,
+        broker_writer,
+        output.as_mut(),
+    )
+    .await;
+    let keep_output = matches!(received, Ok((_, status)) if !check_status || status < 400);
+    let output_committed = match output {
+        Some(output) if keep_output => {
+            output.commit_if_active().await?;
+            true
+        }
+        // The temporary file is gone before the command gets the answer.
+        Some(output) => {
+            output.abort().await;
+            false
+        }
+        None => false,
+    };
+    let (end, _) = received?;
+    let end = LocalRuntimeFrame::ResponseEnd(LocalResponseEnd {
+        protocol_version: end.protocol_version,
+        body_bytes: end.body_bytes,
+        output_committed,
+    });
+    Ok(writer.send_local(&end).await?)
+}
+
+/// Forwards the response up to its end, and returns the end and the status.
+async fn receive_response(
+    local_reader: &mut FrameReader<&LocalStream>,
+    writer: &mut FrameWriter<&LocalStream>,
+    mut broker_reader: FrameReader<OwnedReadHalf>,
+    mut broker_writer: OwnedWriteHalf,
+    mut output: Option<&mut AsyncOutputCommitGuard>,
+) -> Result<(FetchResponseEnd, u16), SessionError> {
+    let mut status = None;
+    let mut received = 0_u64;
     loop {
         let frame = tokio::select! {
             biased;
-            _ = cancel.cancelled() => {
+            local_frame = local_reader.local_client_frame() => {
                 let _ = write_client_frame(&mut broker_writer, &ClientFrame::Cancel).await;
-                abort_output(&mut output).await;
-                return Err(RuntimeFetchProxyError::network("local session was revoked"));
-            }
-            local_frame = read_local_client_frame(local_reader) => {
-                let _ = write_client_frame(&mut broker_writer, &ClientFrame::Cancel).await;
-                abort_output(&mut output).await;
-                return match local_frame {
+                return Err(match local_frame {
                     Ok(LocalClientFrame::Cancel) => {
-                        Err(RuntimeFetchProxyError::network("local session was canceled"))
+                        RuntimeFetchProxyError::network("local session was canceled")
                     }
-                    _ => Err(state_error("local request frame follows BodyEnd")),
-                };
-            }
-            frame = read_broker_frame(&mut broker_reader) => match frame {
-                Ok(frame) => frame,
-                Err(error) => {
-                    abort_output(&mut output).await;
-                    return Err(protocol_error(error));
+                    _ => state_error("local request frame follows BodyEnd"),
                 }
-            },
+                .into());
+            }
+            frame = broker_reader.broker_frame() => frame?,
         };
-        match frame {
-            BrokerFrame::ResponseHead(head) => {
-                if let Err(error) = response_state.response_head() {
-                    abort_output(&mut output).await;
-                    return Err(error);
-                }
-                response_status = Some(head.status);
-                if let Err(error) = terminal
-                    .send_nonterminal(&LocalRuntimeFrame::ResponseHead(head))
-                    .await
-                {
-                    abort_output(&mut output).await;
-                    return Err(error);
-                }
+        match (frame, status) {
+            (BrokerFrame::ResponseHead(head), None) => {
+                status = Some(head.status);
+                writer
+                    .send_local(&LocalRuntimeFrame::ResponseHead(head))
+                    .await?;
             }
-            BrokerFrame::ResponseChunk(bytes) => {
-                if let Err(error) = response_state.response_chunk(bytes.len()) {
-                    abort_output(&mut output).await;
-                    return Err(error);
-                }
-                response_bytes = match response_bytes.checked_add(bytes.len() as u64) {
-                    Some(total) => total,
+            (BrokerFrame::ResponseChunk(bytes), Some(_)) => {
+                received += bytes.len() as u64;
+                match &mut output {
+                    Some(output) => output.write_chunk(bytes).await?,
                     None => {
-                        abort_output(&mut output).await;
-                        return Err(RuntimeFetchProxyError::new(
-                            "broker response length overflow",
-                        ));
+                        writer
+                            .send_local(&LocalRuntimeFrame::ResponseChunk(bytes))
+                            .await?
                     }
-                };
-                if let Some(guard) = output.as_mut() {
-                    if let Err(error) = guard.write_chunk(bytes).await {
-                        abort_output(&mut output).await;
-                        return Err(error);
-                    }
-                } else if let Err(error) = terminal
-                    .send_nonterminal(&LocalRuntimeFrame::ResponseChunk(bytes))
-                    .await
-                {
-                    abort_output(&mut output).await;
-                    return Err(error);
                 }
             }
-            BrokerFrame::ResponseEnd(end) => {
-                if end.body_bytes != response_bytes {
-                    abort_output(&mut output).await;
-                    return Err(state_error(
-                        "broker response length does not match streamed body",
-                    ));
-                }
-                let should_commit =
-                    !check_status || response_status.is_some_and(|status| status < 400);
-                let output_committed = if should_commit && let Some(guard) = output.take() {
-                    guard.commit_if_active().await?;
-                    true
-                } else {
-                    abort_output(&mut output).await;
-                    false
-                };
-                response_state.response_end()?;
-                return Ok(terminal
-                    .send_terminal(&LocalRuntimeFrame::ResponseEnd(LocalResponseEnd {
-                        protocol_version: end.protocol_version,
-                        body_bytes: end.body_bytes,
-                        output_committed,
-                    }))
-                    .await);
+            (BrokerFrame::ResponseEnd(end), Some(status)) if end.body_bytes == received => {
+                return Ok((end, status));
             }
-            BrokerFrame::Error(error) => {
-                abort_output(&mut output).await;
-                response_state.error()?;
-                return Ok(terminal
-                    .send_terminal(&LocalRuntimeFrame::Error(error))
-                    .await);
+            (BrokerFrame::ResponseEnd(_), Some(_)) => {
+                return Err(
+                    state_error("broker response length does not match streamed body").into(),
+                );
             }
-            _ => {
-                abort_output(&mut output).await;
-                return Err(state_error("broker response frame is out of order"));
-            }
+            (BrokerFrame::Error(error), _) => return Err(SessionError::Broker(error)),
+            _ => return Err(state_error("broker response frame is out of order").into()),
         }
     }
 }

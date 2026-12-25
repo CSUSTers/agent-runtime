@@ -2,44 +2,47 @@ mod budget;
 mod header;
 mod ip;
 mod redirect;
+mod rules;
 mod target;
 
 pub use budget::BudgetTracker;
-pub use header::{DEFAULT_USER_AGENT, HeaderPolicy, ReviewedHeaders};
-pub use redirect::{BodyReplay, RedirectDecision, RedirectPolicy};
-pub use target::{
-    ApprovedTarget, NeedsFreshResolution, Origin, RetryTarget, ReviewedTarget, TargetHost,
-    TargetPolicy,
-};
+pub(crate) use header::sensitive_names;
+pub use header::{DEFAULT_USER_AGENT, HeaderPolicy};
+pub(crate) use redirect::is_followed;
+pub use redirect::{RedirectDecision, RedirectPolicy};
+pub use rules::{Policies, PolicyRules};
+pub(crate) use rules::{RuntimeUser, default_policies, load_policies};
+pub use target::{ApprovedTarget, ReviewedTarget, TargetHost, TargetPolicy};
 
+use http::{HeaderName, HeaderValue};
 use ipnet::IpNet;
 use std::{error::Error, fmt};
+
+/// Applies when neither the request nor the configuration names a policy.
+pub const PUBLIC_POLICY: &str = "public";
+/// No access to the network at all. The runtime enforces it, the broker never sees it.
+pub const NO_FETCH_POLICY: &str = "none";
+
+pub fn valid_policy_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyConfig {
     pub deny_cidrs: Vec<IpNet>,
-    pub credential_header_names: Vec<String>,
+    /// In addition to the built-in names. The audit marks them.
+    pub credential_header_names: Vec<HeaderName>,
+    /// In addition to the built-in names, these follow a redirect to another origin.
+    pub redirect_keep_headers: Vec<HeaderName>,
+    pub user_agent: HeaderValue,
     pub request_header_bytes: u64,
     pub response_header_bytes: u64,
     pub response_network_bytes: u64,
     pub response_decoded_bytes: u64,
-    pub max_decompression_ratio: u64,
     pub max_redirects: u8,
-}
-
-impl PolicyConfig {
-    pub fn approved_defaults() -> Self {
-        Self {
-            deny_cidrs: Vec::new(),
-            credential_header_names: Vec::new(),
-            request_header_bytes: 32 * 1024,
-            response_header_bytes: 32 * 1024,
-            response_network_bytes: 16 * 1024 * 1024,
-            response_decoded_bytes: 32 * 1024 * 1024,
-            max_decompression_ratio: 20,
-            max_redirects: 5,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,15 +54,14 @@ pub enum PolicyCode {
     InvalidPort,
     EmptyAnswers,
     RestrictedAddress,
-    AnswerMismatch,
+    HostNotAllowed,
+    TunnelNotAllowed,
     InvalidHeader,
     ForbiddenHeader,
     BudgetExceeded,
-    DecompressionRatioExceeded,
     TooManyRedirects,
     HttpsDowngrade,
     BodyNotReplayable,
-    UnsupportedRedirectStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

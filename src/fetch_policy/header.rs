@@ -1,42 +1,28 @@
 use super::{PolicyCode, PolicyConfig, PolicyError, budget::header_wire_bytes, policy_error};
 use http::{HeaderMap, HeaderName, HeaderValue};
-use std::collections::HashSet;
 
-pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+pub const DEFAULT_USER_AGENT: &str = concat!(
+    "agent-runtime/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/CSUSTers/agent-runtime)"
+);
 
-#[derive(Clone, Debug)]
-pub struct ReviewedHeaders {
-    pub headers: HeaderMap,
-    pub wire_bytes: u64,
-    sensitive: HashSet<HeaderName>,
-}
+/// There is no complete list of the headers that carry credentials, so only these follow a
+/// redirect to another origin.
+const SAFE_FOR_OTHER_ORIGINS: [&str; 4] = ["accept", "accept-language", "range", "user-agent"];
 
-impl ReviewedHeaders {
-    pub fn contains(&self, name: &str) -> bool {
-        HeaderName::from_bytes(name.as_bytes())
-            .ok()
-            .is_some_and(|name| self.headers.contains_key(name))
-    }
-
-    pub fn is_sensitive(&self, name: &str) -> bool {
-        HeaderName::from_bytes(name.as_bytes())
-            .ok()
-            .is_some_and(|name| self.sensitive.contains(&name))
-    }
-
-    pub(crate) fn strip_sensitive_with(
-        mut self,
-        configured: &[String],
-    ) -> Result<Self, PolicyError> {
-        for raw in configured {
-            self.sensitive.insert(parse_name(raw)?);
+pub(super) fn keep_for_other_origin(headers: HeaderMap, configured: &[HeaderName]) -> HeaderMap {
+    let mut kept = HeaderMap::new();
+    let mut current = None;
+    for (name, value) in headers {
+        // The name comes only with the first of several values.
+        current = name.or(current);
+        let name = current.as_ref().expect("the first value has a name");
+        if SAFE_FOR_OTHER_ORIGINS.contains(&name.as_str()) || configured.contains(name) {
+            kept.append(name.clone(), value);
         }
-        for name in &self.sensitive {
-            self.headers.remove(name);
-        }
-        self.wire_bytes = map_wire_bytes(&self.headers);
-        Ok(self)
     }
+    kept
 }
 
 #[derive(Clone, Debug)]
@@ -49,15 +35,20 @@ impl HeaderPolicy {
         Self { config }
     }
 
-    pub fn review(&self, raw: &[(String, String)]) -> Result<ReviewedHeaders, PolicyError> {
-        let sensitive = sensitive_names(&self.config)?;
+    /// Whether the value of the header is probably a credential.
+    pub fn is_sensitive(&self, name: &str) -> bool {
+        sensitive_names(&self.config.credential_header_names)
+            .any(|known| name.eq_ignore_ascii_case(known))
+    }
+
+    pub fn review(&self, raw: &[(String, String)]) -> Result<HeaderMap, PolicyError> {
         let mut headers = HeaderMap::new();
         for (raw_name, raw_value) in raw {
             let name = parse_name(raw_name)?;
             if is_forbidden(&name) {
                 return Err(policy_error(
                     PolicyCode::ForbiddenHeader,
-                    "transport and proxy headers are not allowed",
+                    "transport headers are not allowed",
                 ));
             }
             let value = parse_value(raw_value)?;
@@ -70,27 +61,20 @@ impl HeaderPolicy {
         if !headers.contains_key("user-agent") {
             headers.insert(
                 HeaderName::from_static("user-agent"),
-                HeaderValue::from_static(DEFAULT_USER_AGENT),
+                self.config.user_agent.clone(),
             );
         }
-        let wire_bytes = map_wire_bytes(&headers);
+        let wire_bytes = headers
+            .iter()
+            .map(|(name, value)| header_wire_bytes(name.as_str().as_bytes(), value.as_bytes()))
+            .sum::<u64>();
         if wire_bytes > self.config.request_header_bytes {
             return Err(policy_error(
                 PolicyCode::BudgetExceeded,
                 "request headers exceed the byte limit",
             ));
         }
-        Ok(ReviewedHeaders {
-            headers,
-            wire_bytes,
-            sensitive,
-        })
-    }
-}
-
-impl Default for HeaderPolicy {
-    fn default() -> Self {
-        Self::new(PolicyConfig::approved_defaults())
+        Ok(headers)
     }
 }
 
@@ -100,16 +84,6 @@ fn parse_name(raw: &str) -> Result<HeaderName, PolicyError> {
 }
 
 fn parse_value(raw: &str) -> Result<HeaderValue, PolicyError> {
-    if raw
-        .as_bytes()
-        .iter()
-        .any(|byte| *byte != b'\t' && (*byte < 0x20 || *byte == 0x7f))
-    {
-        return Err(policy_error(
-            PolicyCode::InvalidHeader,
-            "header value contains forbidden control bytes",
-        ));
-    }
     HeaderValue::from_bytes(raw.as_bytes()).map_err(|_| {
         policy_error(
             PolicyCode::InvalidHeader,
@@ -118,18 +92,21 @@ fn parse_value(raw: &str) -> Result<HeaderValue, PolicyError> {
     })
 }
 
-fn sensitive_names(config: &PolicyConfig) -> Result<HashSet<HeaderName>, PolicyError> {
-    let mut sensitive = ["authorization", "cookie", "x-api-key"]
-        .into_iter()
-        .map(HeaderName::from_static)
-        .collect::<HashSet<_>>();
-    for raw in &config.credential_header_names {
-        sensitive.insert(parse_name(raw)?);
-    }
-    Ok(sensitive)
+pub(crate) fn sensitive_names(configured: &[HeaderName]) -> impl Iterator<Item = &str> {
+    [
+        "authorization",
+        "cookie",
+        "x-api-key",
+        "api-key",
+        "private-token",
+        "x-auth-token",
+        "x-goog-api-key",
+    ]
+    .into_iter()
+    .chain(configured.iter().map(HeaderName::as_str))
 }
 
-fn is_forbidden(name: &HeaderName) -> bool {
+pub(super) fn is_forbidden(name: &HeaderName) -> bool {
     let name = name.as_str();
     matches!(
         name,
@@ -144,15 +121,5 @@ fn is_forbidden(name: &HeaderName) -> bool {
             | "proxy-authenticate"
             | "proxy-connection"
             | "keep-alive"
-            | "forwarded"
-            | "via"
-            | "x-real-ip"
-    ) || name.starts_with("x-forwarded-")
-}
-
-fn map_wire_bytes(headers: &HeaderMap) -> u64 {
-    headers
-        .iter()
-        .map(|(name, value)| header_wire_bytes(name.as_str().as_bytes(), value.as_bytes()))
-        .sum()
+    )
 }

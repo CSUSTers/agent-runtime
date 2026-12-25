@@ -2,14 +2,16 @@
 //! sandbox relies on the kernel not to let the command go to the new parent directory.
 #![cfg(target_os = "linux")]
 
+#[path = "support/sandbox.rs"]
+mod sandbox;
+
 use agent_runtime::{
     config::LandlockPolicy,
     exec::{ExecSandboxSpec, ExecSpec, NamespaceSandboxSpec, RlimitSpec, spawn_exec_helper},
-    sandbox::namespace::{ensure_anchored_jail_dir, probe_sandbox},
+    sandbox::namespace::ensure_anchored_jail_dir,
 };
 use std::{
     fs,
-    io::Write as _,
     path::Path,
     time::{Duration, Instant},
 };
@@ -19,21 +21,11 @@ const HELPER: &str = env!("CARGO_BIN_EXE_agent-runtime-exec");
 
 #[tokio::test]
 async fn command_in_a_deleted_directory_cannot_go_to_its_new_parent() {
-    let root = tempfile::tempdir().unwrap();
-    let root = root.path();
-    let probe = probe_sandbox(root, Path::new(HELPER), LandlockPolicy::Auto).await;
-    if let Some(reason) = probe.namespace_error.as_deref()
-        && reason.starts_with("NamespaceEnter: unshare:")
-        && std::env::var_os("AGENT_RUNTIME_TEST_REQUIRE_NAMESPACE").is_none()
-    {
-        // Unlike eprintln!, this is visible without --nocapture.
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIP: unprivileged namespaces unavailable: {reason}"
-        );
+    if !sandbox::namespace_available() {
         return;
     }
-    assert!(probe.namespace_ok, "{:?}", probe.namespace_error);
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
     fs::create_dir_all(root.join("workspace/dir/sub")).unwrap();
     fs::create_dir(root.join(".runtime-trash")).unwrap();
     fs::create_dir(root.join("other")).unwrap();
@@ -71,7 +63,7 @@ async fn command_in_a_deleted_directory_cannot_go_to_its_new_parent() {
         env: vec![("PATH".into(), "/bin:/usr/bin".into())],
         rlimits: RlimitSpec::approved_defaults(),
     };
-    let mut spawned = spawn_exec_helper(Path::new(HELPER), &spec).unwrap();
+    let mut spawned = spawn_exec_helper(Path::new(HELPER), &spec).await.unwrap();
     let start = Instant::now();
     while !root.join("workspace/dir/sub/started").exists() {
         assert!(start.elapsed() < Duration::from_secs(10));

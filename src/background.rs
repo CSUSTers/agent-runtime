@@ -2,7 +2,7 @@
 
 use crate::{
     AppState, BashRequest, RuntimeError,
-    bash::{CancelOnDrop, new_command_id, start_command},
+    bash::{CancelOnDrop, count_command, new_command_id, start_command},
     error::ErrorCode,
     exec::{
         CommandOptions, CommandOutput, LiveOutput, NewOutput, OutputCursor, OutputMode,
@@ -85,10 +85,17 @@ pub(crate) struct Exec {
 }
 
 struct Progress {
-    /// When the process was created, and its timeout. Until then nobody else sees this exec.
-    started: Option<(Instant, Duration)>,
+    /// Set when the process was created. Until then nobody else sees this exec.
+    started: Option<Started>,
     used_until: tokio::time::Instant,
     end: Option<End>,
+}
+
+#[derive(Clone)]
+struct Started {
+    at: Instant,
+    timeout: Duration,
+    fetch_policy: String,
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +111,7 @@ pub(crate) struct ExecStatus {
     state: &'static str,
     duration_ms: u64,
     timeout_ms: u64,
+    fetch_policy: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     termination: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -147,7 +155,7 @@ impl BackgroundExecs {
         identity: RuntimeIdentity,
         lease: NamespaceLease,
     ) -> Result<ExecStatus, RuntimeError> {
-        let id = new_command_id(state)?;
+        let id = new_command_id()?;
         let exec = self.register(id, identity.namespace_key(), &req.command)?;
         let mut caller = CancelOnDrop::new(exec.cancel.clone());
         let (created, wait_until_created) = oneshot::channel();
@@ -303,7 +311,7 @@ async fn run(
     created: oneshot::Sender<Result<(), RuntimeError>>,
 ) {
     let limits = state.execs.limits;
-    let mut canceled = exec.cancel.subscribe();
+    let canceled = exec.cancel.subscribe();
     let options = CommandOptions {
         timeout: limits.timeout,
         output: OutputMode::Live(Arc::clone(&exec.output)),
@@ -318,14 +326,17 @@ async fn run(
         Err(error) => return state.execs.give_up(&exec, created, error),
     };
     *exec.stdin.lock().await = command.handle.take_stdin();
-    let runs = tokio::select! {
-        runs = command.handle.wait_until_started() => runs,
-        _ = canceled.wait_for(|canceled| *canceled) => false,
+    let runs = command.wait_until_started(canceled.clone()).await;
+    let started = Started {
+        at: command.started,
+        timeout: command.timeout,
+        fetch_policy: command.fetch_policy.clone(),
     };
-    let started = (command.started, command.timeout);
     let mut created = Some(created);
     if runs {
-        exec.progress().started = Some(started);
+        // Nobody could use it while it was in the queue.
+        exec.keep_for(Duration::ZERO);
+        exec.progress().started = Some(started.clone());
         let _ = created.take().map(|created| created.send(Ok(())));
     }
     let result = {
@@ -350,8 +361,9 @@ async fn run(
     };
     let error = result.as_ref().err();
     let termination = result.as_ref().ok().map(|output| exec.termination(output));
+    count_command(&state, termination);
     let truncated = exec.output.has_dropped_bytes();
-    let mut record = trace_record(&req.common, "exec_end", started.0, error, truncated);
+    let mut record = trace_record(&req.common, "exec_end", started.at, error, truncated);
     record.command_id_hash = Some(crate::hash(&exec.id));
     record.exit_code = termination.map(Termination::exit_code);
     record.termination = termination.map(|termination| termination.as_str().to_string());
@@ -393,17 +405,19 @@ impl Exec {
 
     fn status(&self) -> ExecStatus {
         let progress = self.progress();
-        let (started, timeout) = progress
+        let started = progress
             .started
+            .as_ref()
             .expect("only execs that have started are shown");
         let end = progress.end;
-        let duration = end.map_or_else(Instant::now, |end| end.at) - started;
+        let duration = end.map_or_else(Instant::now, |end| end.at) - started.at;
         let termination = end.and_then(|end| end.termination);
         ExecStatus {
             exec_id: self.id.clone(),
             state: if end.is_some() { "exited" } else { "running" },
             duration_ms: duration.as_millis() as u64,
-            timeout_ms: timeout.as_millis() as u64,
+            timeout_ms: started.timeout.as_millis() as u64,
+            fetch_policy: started.fetch_policy.clone(),
             termination: end.map(|_| termination.map_or("error", Termination::as_str)),
             exit_code: end.map(|_| termination.map_or(-1, Termination::exit_code)),
             signal: termination.and_then(Termination::signal),

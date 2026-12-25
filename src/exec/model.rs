@@ -19,12 +19,6 @@ impl RlimitSpec {
     }
 }
 
-impl Default for RlimitSpec {
-    fn default() -> Self {
-        Self::approved_defaults()
-    }
-}
-
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DotenvMaskKind {
@@ -57,11 +51,19 @@ pub struct NamespaceSandboxSpec {
     pub landlock: crate::config::LandlockPolicy,
 }
 
+/// The files of the host that a command in proot needs.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostPaths {
+    pub writable: Vec<PathBuf>,
+    pub readonly: Vec<PathBuf>,
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExecSandboxSpec {
     Proot {
         landlock: crate::config::LandlockPolicy,
+        files: HostPaths,
     },
     Namespace(NamespaceSandboxSpec),
 }
@@ -69,7 +71,8 @@ pub enum ExecSandboxSpec {
 impl Default for ExecSandboxSpec {
     fn default() -> Self {
         Self::Proot {
-            landlock: Default::default(),
+            landlock: crate::config::LandlockPolicy::Off,
+            files: Default::default(),
         }
     }
 }
@@ -84,6 +87,20 @@ pub struct ExecSpec {
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
     pub rlimits: RlimitSpec,
+}
+
+impl ExecSpec {
+    /// What the launcher reads. An error means that the request is not valid.
+    pub(super) fn to_config(&self) -> Result<Vec<u8>, ExecError> {
+        crate::runtime_env::validate_final_environment(&self.env)
+            .map_err(|_| ExecError::new("runtime_env_invalid_environment"))?;
+        let config =
+            serde_json::to_vec(self).map_err(|_| ExecError::new("serialize exec spec failed"))?;
+        if config.len() > MAX_EXEC_SPEC_BYTES {
+            return Err(ExecError::too_large());
+        }
+        Ok(config)
+    }
 }
 
 impl fmt::Debug for ExecSpec {
@@ -135,7 +152,6 @@ impl CommandOptions {
         }
     }
 
-    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn stdio(&self) -> Stdio {
         if self.stdin {
             Stdio::piped()
@@ -222,7 +238,6 @@ impl ExecError {
         }
     }
 
-    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn too_large() -> Self {
         Self {
             too_large: true,
@@ -264,6 +279,8 @@ pub enum SupervisorError {
     Unavailable(String),
     /// The system has no processes, memory or file descriptors left right now.
     Busy(String),
+    /// There is no space for the files of the sandbox.
+    DiskFull(String),
     /// Too many commands run already.
     TooManyCommands,
     /// Shown to the caller.
@@ -277,11 +294,13 @@ pub enum SupervisorError {
 }
 
 impl SupervisorError {
-    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn with_detail(mut self, detail: &str) -> Self {
         const MAX_DETAIL_CHARS: usize = 1000;
 
-        if let Self::Unavailable(message) | Self::Busy(message) | Self::Command(message) = &mut self
+        if let Self::Unavailable(message)
+        | Self::Busy(message)
+        | Self::DiskFull(message)
+        | Self::Command(message) = &mut self
             && !detail.trim().is_empty()
         {
             message.push_str("; ");
@@ -296,6 +315,7 @@ impl fmt::Display for SupervisorError {
         match self {
             Self::Unavailable(message)
             | Self::Busy(message)
+            | Self::DiskFull(message)
             | Self::TooLarge(message)
             | Self::Spawn(message)
             | Self::Command(message)
@@ -310,7 +330,6 @@ impl fmt::Display for SupervisorError {
 
 impl std::error::Error for SupervisorError {}
 
-#[cfg(any(test, target_os = "linux"))]
 impl From<ExecError> for SupervisorError {
     /// For errors that say nothing about the isolation of commands.
     fn from(error: ExecError) -> Self {

@@ -357,7 +357,7 @@ mod export {
     use std::{
         collections::BTreeMap,
         ffi::OsStr,
-        io::{Read as _, Write as _},
+        io::Read as _,
         os::unix::{ffi::OsStrExt as _, fs::PermissionsExt as _, fs::symlink},
         process::Command,
     };
@@ -509,8 +509,7 @@ mod export {
 
         let version = Command::new("tar").arg("--version").output();
         if !version.is_ok_and(|output| output.stdout.starts_with(b"tar (GNU tar)")) {
-            let _ = writeln!(std::io::stderr(), "SKIP: GNU tar is not installed");
-            return;
+            return sandbox_support::skip("GNU tar is not installed");
         }
         let target = tempfile::tempdir().unwrap();
         std::fs::write(target.path().join("archive"), &archive).unwrap();

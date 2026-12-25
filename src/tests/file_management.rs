@@ -559,6 +559,7 @@ async fn quota_is_free_after_a_delete_and_not_needed_for_a_move() {
     assert_eq!(upload.await.unwrap(), StatusCode::OK);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn move_replaces_only_files_and_only_when_asked() {
     let state = test_state();
@@ -611,6 +612,7 @@ async fn move_replaces_only_files_and_only_when_asked() {
 
 /// Uploads, moves and deletes of the same directories must neither lose a file that was reported as
 /// written nor count one wrongly.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_changes_keep_the_size_correct() {
     let state = test_state();

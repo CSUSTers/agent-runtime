@@ -1,4 +1,4 @@
-use std::{fmt, io, time::Duration};
+use std::{fmt, io, pin::Pin, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 pub const EXEC_STATUS_RECORD_BYTES: usize = 4;
@@ -9,33 +9,31 @@ const EXEC_STATUS_FAILURE_KIND: u8 = 1;
 const EXEC_STATUS_READY_KIND: u8 = 2;
 pub(super) const EXEC_STATUS_READY: [u8; EXEC_STATUS_RECORD_BYTES] =
     [EXEC_STATUS_VERSION, EXEC_STATUS_READY_KIND, 0, 0];
-pub(super) const EXEC_STATUS_READ_BYTES: usize = EXEC_STATUS_RECORD_BYTES * 2 + 1;
+const EXEC_STATUS_READ_BYTES: usize = EXEC_STATUS_RECORD_BYTES * 2 + 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ExecInitStage {
     StatusCloexec = 1,
-    ConfigRead = 2,
-    ConfigDecode = 3,
-    ConfigClose = 4,
-    CgroupJoin = 5,
-    Rlimit = 6,
-    CloseInheritedFds = 7,
-    NoNewPrivs = 8,
-    Seccomp = 9,
-    TargetExec = 10,
-    NamespaceEnter = 11,
-    MountRoot = 12,
-    Landlock = 13,
-    WorkingDirectory = 14,
+    ConfigRead,
+    ConfigDecode,
+    CgroupJoin,
+    Rlimit,
+    CloseInheritedFds,
+    NoNewPrivs,
+    Seccomp,
+    TargetExec,
+    NamespaceEnter,
+    MountRoot,
+    Landlock,
+    WorkingDirectory,
 }
 
 impl ExecInitStage {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 13] = [
         Self::StatusCloexec,
         Self::ConfigRead,
         Self::ConfigDecode,
-        Self::ConfigClose,
         Self::CgroupJoin,
         Self::Rlimit,
         Self::CloseInheritedFds,
@@ -125,6 +123,13 @@ impl fmt::Display for ExecStartupChannelError {
 
 impl std::error::Error for ExecStartupChannelError {}
 
+/// The status pipe of a launcher, and how long the launcher may take.
+pub(super) struct StartupStatus {
+    pub(super) pipe: Pin<Box<dyn AsyncRead + Send>>,
+    pub(super) timeout: Duration,
+}
+
+/// Reads until the end, because only that shows that the target has replaced the launcher.
 pub async fn await_exec_status<R>(
     reader: &mut R,
     deadline: Duration,
@@ -132,14 +137,12 @@ pub async fn await_exec_status<R>(
 where
     R: AsyncRead + Unpin,
 {
-    tokio::time::timeout(deadline, read_async_to_eof(reader))
+    tokio::time::timeout(deadline, read_to_eof(reader))
         .await
         .map_err(|_| ExecStartupChannelError::Timeout)?
 }
 
-pub(super) async fn read_async_to_eof<R>(
-    reader: &mut R,
-) -> Result<ExecStartupOutcome, ExecStartupChannelError>
+async fn read_to_eof<R>(reader: &mut R) -> Result<ExecStartupOutcome, ExecStartupChannelError>
 where
     R: AsyncRead + Unpin,
 {
@@ -161,9 +164,7 @@ where
     decode_payload(&payload[..length])
 }
 
-pub(super) fn decode_payload(
-    payload: &[u8],
-) -> Result<ExecStartupOutcome, ExecStartupChannelError> {
+fn decode_payload(payload: &[u8]) -> Result<ExecStartupOutcome, ExecStartupChannelError> {
     if payload.is_empty() {
         return Err(ExecStartupChannelError::PrematureExit);
     }
@@ -183,25 +184,10 @@ pub(super) fn decode_payload(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn write_exec_status(
-    fd: std::os::fd::RawFd,
-    payload: [u8; EXEC_STATUS_RECORD_BYTES],
-) -> io::Result<()> {
-    loop {
-        let written = unsafe { libc::write(fd, payload.as_ptr().cast(), payload.len()) };
-        if written < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        if usize::try_from(written).ok() != Some(payload.len()) {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "exec status record write was not atomic",
-            ));
-        }
-        return Ok(());
-    }
+pub(super) fn write_exec_status(record: [u8; EXEC_STATUS_RECORD_BYTES]) -> io::Result<()> {
+    use std::{fs::File, io::Write as _, mem::ManuallyDrop, os::fd::FromRawFd as _};
+
+    // Not closed here, because the runtime waits for the end of the pipe.
+    let mut pipe = ManuallyDrop::new(unsafe { File::from_raw_fd(super::EXEC_STATUS_FD) });
+    pipe.write_all(&record)
 }

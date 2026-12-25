@@ -1,58 +1,43 @@
 use super::super::BrokerState;
 use crate::{
-    audit::{AuditBodyDigest, AuditSensitiveHeader, AuditStart},
+    audit::{AuditSensitiveHeader, AuditStart},
     fetch_auth::VerifiedClaims,
     fetch_broker::transport::ReviewedRequest,
-    fetch_protocol::{AuthMetadata, FETCH_PROTOCOL_VERSION, FetchRequestHead},
+    fetch_policy::PolicyRules,
+    fetch_protocol::FetchRequestHead,
 };
 use http::Method;
-use sha2::{Digest as _, Sha256};
-use std::{
-    sync::{Arc, Mutex},
-    time::{Duration, SystemTime},
-};
+use std::{sync::Arc, time::Duration};
+use url::Url;
 
-use super::outcome::Failure;
+use super::outcome::{DEADLINE, Failure};
 
-pub(super) fn verify_auth<R, C, A>(
-    state: &BrokerState<R, C, A>,
-    auth: &AuthMetadata,
-) -> Result<VerifiedClaims, Failure> {
-    if auth.protocol_version != FETCH_PROTOCOL_VERSION {
-        return Err(Failure::Protocol);
-    }
-    state
-        .verifier
-        .verify(&auth.token, SystemTime::now())
-        .map_err(|_| Failure::Auth)
-}
+const UNKNOWN_POLICY: &str = "the fetch policy of this command is not defined in the broker";
+pub(super) const BODY_TOO_LARGE: &str = "request body exceeds the byte limit";
 
-pub(super) fn review_request<R, C, A>(
-    state: &BrokerState<R, C, A>,
+pub(super) fn review_request<R, C>(
+    state: &BrokerState<R, C>,
     claims: &VerifiedClaims,
     head: FetchRequestHead,
 ) -> Result<SessionRequest, Failure> {
-    if head.protocol_version != FETCH_PROTOCOL_VERSION {
-        return Err(Failure::Protocol);
-    }
-    let method = Method::from_bytes(head.method.as_bytes()).map_err(|_| Failure::Policy)?;
+    let method = Method::from_bytes(head.method.as_bytes())
+        .map_err(|_| Failure::Policy("the request method is invalid"))?;
+    let rules = state
+        .config
+        .policies
+        .get(&claims.policy)
+        .ok_or(Failure::Policy(UNKNOWN_POLICY))?;
+    let target = state.targets.normalize(&head.url)?;
     if method == Method::CONNECT {
-        return Err(Failure::Policy);
+        rules.check_tunnel(&target)?;
     }
-    let target = state
-        .targets
-        .normalize(&head.url)
-        .map_err(|_| Failure::Policy)?;
-    let headers = state
-        .headers
-        .review(&head.headers)
-        .map_err(|_| Failure::Policy)?;
+    let headers = state.headers.review(&head.headers)?;
     let max_body = claims.effective_limits.max_request_bytes;
     if head
         .declared_body_bytes
         .is_some_and(|bytes| bytes > max_body)
     {
-        return Err(Failure::Policy);
+        return Err(Failure::Policy(BODY_TOO_LARGE));
     }
     Ok(SessionRequest {
         request: ReviewedRequest {
@@ -60,6 +45,7 @@ pub(super) fn review_request<R, C, A>(
             target,
             headers,
         },
+        rules: Arc::clone(rules),
         follow: head.follow,
         declared_body_bytes: head.declared_body_bytes,
         timeout_ms: head.timeout_ms,
@@ -68,86 +54,48 @@ pub(super) fn review_request<R, C, A>(
     })
 }
 
-pub(super) fn audit_start<R, C, A>(
+/// Also describes requests that are rejected afterwards, so it uses the request as it is.
+pub(super) fn audit_start<R, C>(
     claims: &VerifiedClaims,
-    request: &SessionRequest,
-    state: &BrokerState<R, C, A>,
+    head: &FetchRequestHead,
+    state: &BrokerState<R, C>,
 ) -> AuditStart {
-    let sensitive = request
-        .request
-        .headers
+    let method = Method::from_bytes(head.method.as_bytes());
+    let url = Url::parse(&head.url);
+    let sensitive = head
         .headers
         .iter()
-        .filter(|(name, _)| request.request.headers.is_sensitive(name.as_str()))
-        .map(|(name, value)| AuditSensitiveHeader::new(name.as_str(), value.as_bytes()));
+        .filter(|(name, _)| state.headers.is_sensitive(name))
+        .map(|(name, value)| AuditSensitiveHeader::new(name, value.as_bytes()));
     AuditStart::new(
-        &claims.identity.namespace,
-        &claims.identity.run_id,
-        &claims.identity.command_id,
-        request.request.method.as_str(),
-        request.request.target.url.as_str(),
-        request
-            .request
-            .target
-            .url
-            .query()
-            .unwrap_or_default()
-            .as_bytes(),
-        &[],
+        &claims.identity,
+        method.as_ref().map_or("invalid-method", Method::as_str),
+        url.as_ref().ok(),
         sensitive,
         &state.config.policy_version,
+        &claims.policy,
     )
 }
 
-pub(super) fn request_timeout<R, C, A>(
-    state: &BrokerState<R, C, A>,
+/// The time for the request and the failure at its end.
+pub(super) fn request_timeout<R, C>(
+    state: &BrokerState<R, C>,
     request: &SessionRequest,
-) -> Duration {
-    request
-        .timeout_ms
-        .map(Duration::from_millis)
-        .unwrap_or(state.config.total_timeout)
-        .min(state.config.total_timeout)
-}
-
-#[derive(Default)]
-pub(super) struct RequestBodyDigest {
-    hasher: Sha256,
-    bytes: u64,
-}
-
-impl RequestBodyDigest {
-    pub(super) fn record(&mut self, chunk: &[u8]) -> Result<(), Failure> {
-        self.bytes = self
-            .bytes
-            .checked_add(chunk.len() as u64)
-            .ok_or(Failure::Policy)?;
-        self.hasher.update(chunk);
-        Ok(())
+) -> (Duration, Failure) {
+    let limit = state.config.total_timeout;
+    match request.timeout_ms.map(Duration::from_millis) {
+        Some(timeout) if timeout > limit => (
+            limit,
+            Failure::Timeout("the broker does not allow more time for a request"),
+        ),
+        timeout => (timeout.unwrap_or(limit), Failure::Timeout(DEADLINE)),
     }
-
-    fn snapshot(&self) -> AuditBodyDigest {
-        AuditBodyDigest::from_sha256(self.bytes, self.hasher.clone().finalize())
-    }
-}
-
-pub(super) fn digest_record(
-    digest: &Arc<Mutex<RequestBodyDigest>>,
-    chunk: &[u8],
-) -> Result<(), Failure> {
-    digest.lock().map_err(|_| Failure::Network)?.record(chunk)
-}
-
-pub(super) fn digest_snapshot(digest: &Arc<Mutex<RequestBodyDigest>>) -> AuditBodyDigest {
-    digest
-        .lock()
-        .map(|digest| digest.snapshot())
-        .unwrap_or_else(|_| AuditBodyDigest::empty())
 }
 
 #[derive(Clone)]
 pub(super) struct SessionRequest {
     pub(super) request: ReviewedRequest,
+    pub(super) rules: Arc<PolicyRules>,
     pub(super) follow: bool,
     pub(super) declared_body_bytes: Option<u64>,
     pub(super) timeout_ms: Option<u64>,

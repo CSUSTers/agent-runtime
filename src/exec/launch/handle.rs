@@ -12,53 +12,28 @@ impl CommandHandle {
     }
 
     pub async fn wait(mut self) -> Result<CommandOutput, SupervisorError> {
-        let result = self
-            .result
-            .take()
-            .expect("the result is taken only by methods that consume the handle");
-        result.await.map_err(|error| {
-            SupervisorError::Command(format!("command supervisor failed: {error}"))
-        })?
+        self.output().await
     }
 
     pub async fn cancel(mut self) -> Result<CommandOutput, SupervisorError> {
-        if let Some(cancel) = self.cancel.take() {
-            let _ = cancel.send(true);
-        }
-        self.wait().await
+        self.cancel.send_replace(true);
+        self.output().await
     }
 
+    /// Cancels the command when `caller_drop` becomes true.
     pub async fn wait_or_caller_drop(
         mut self,
-        mut caller_drop: tokio::sync::watch::Receiver<bool>,
+        mut caller_drop: watch::Receiver<bool>,
     ) -> Result<CommandOutput, SupervisorError> {
-        let mut result = self
-            .result
-            .take()
-            .expect("the result is taken only by methods that consume the handle");
-        let completed = loop {
-            if *caller_drop.borrow() {
-                break None;
-            }
-            tokio::select! {
-                completed = &mut result => break Some(completed),
-                changed = caller_drop.changed() => {
-                    if changed.is_err() || *caller_drop.borrow() {
-                        break None;
-                    }
-                }
-            }
-        };
-        let output = match completed {
-            Some(output) => output,
-            None => {
-                if let Some(cancel) = self.cancel.take() {
-                    let _ = cancel.send(true);
-                }
-                result.await
-            }
-        };
-        output.map_err(|error| {
+        tokio::select! {
+            output = self.output() => return output,
+            _ = caller_drop.wait_for(|gone| *gone) => {}
+        }
+        self.cancel().await
+    }
+
+    async fn output(&mut self) -> Result<CommandOutput, SupervisorError> {
+        (&mut self.result).await.map_err(|error| {
             SupervisorError::Command(format!("command supervisor failed: {error}"))
         })?
     }
@@ -66,8 +41,6 @@ impl CommandHandle {
 
 impl Drop for CommandHandle {
     fn drop(&mut self) {
-        if let Some(cancel) = self.cancel.take() {
-            let _ = cancel.send(true);
-        }
+        self.cancel.send_replace(true);
     }
 }

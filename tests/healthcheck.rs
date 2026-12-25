@@ -1,3 +1,6 @@
+// Windows programs need some variables of the environment.
+#![cfg(unix)]
+
 use agent_runtime::{
     AppState, ResolvedSandbox, RuntimeAuth, app, exec::BashHealth, namespace_gate::NamespaceGate,
     runtime_fetch_proxy::RuntimeFetchProxy, skills::FrozenSkillSnapshot, trace::JsonlTraceSink,
@@ -19,6 +22,7 @@ async fn start_runtime(root: &std::path::Path) -> SocketAddr {
         trace_sink: JsonlTraceSink::disabled(),
         bash_sandbox: ResolvedSandbox::default(),
         command_supervisor: None,
+        late_bash: Default::default(),
         bash_health: BashHealth::unavailable("bash unavailable", "test"),
         fetch_proxy: RuntimeFetchProxy::disabled(workspace_budget.clone()),
         require_fetch_for_readiness: false,

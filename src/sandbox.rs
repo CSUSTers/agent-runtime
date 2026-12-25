@@ -142,11 +142,15 @@ pub(crate) struct UntrustedSeccomp {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn build_untrusted_seccomp(profile: SeccompProfile) -> anyhow::Result<UntrustedSeccomp> {
+    let mut missing = seccompiler::BpfProgram::new();
+    #[cfg(target_arch = "x86_64")]
+    missing.extend(x32_is_missing());
+    missing.extend(seccomp_filter(
+        missing_seccomp_rules(profile),
+        seccompiler::SeccompAction::Errno(libc::ENOSYS as u32),
+    )?);
     Ok(UntrustedSeccomp {
-        missing: seccomp_filter(
-            missing_seccomp_rules(profile),
-            seccompiler::SeccompAction::Errno(libc::ENOSYS as u32),
-        )?,
+        missing,
         full: seccomp_filter(
             untrusted_seccomp_rules(profile)?,
             seccompiler::SeccompAction::Errno(libc::EPERM as u32),
@@ -156,6 +160,28 @@ pub(crate) fn build_untrusted_seccomp(profile: SeccompProfile) -> anyhow::Result
             seccompiler::SeccompAction::Errno(0),
         )?,
     })
+}
+
+/// The start of a filter that refuses the x32 ABI, which has its own number for every system call.
+/// Hardly any program uses it, and many kernels do not have it either.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn x32_is_missing() -> [seccompiler::sock_filter; 3] {
+    use libc::{BPF_ABS, BPF_JGE, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, SECCOMP_RET_ERRNO};
+
+    const FIRST_X32_NUMBER: u32 = 0x4000_0000;
+    // `skip` is the number of steps to leave out if a condition is false.
+    let step = |code: u32, k, skip| seccompiler::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf: skip,
+        k,
+    };
+    [
+        // The number is at the start of the data that a filter sees.
+        step(BPF_LD | BPF_W | BPF_ABS, 0, 0),
+        step(BPF_JMP | BPF_JGE | BPF_K, FIRST_X32_NUMBER, 1),
+        step(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | libc::ENOSYS as u32, 0),
+    ]
 }
 
 #[cfg(target_os = "linux")]
@@ -249,16 +275,12 @@ fn untrusted_seccomp_rules(
     tgsigqueueinfo_rules.extend(nonpositive_pid_rules(1)?);
 
     let mut rules = BTreeMap::new();
-    insert_syscall(&mut rules, libc::SYS_socket, vec![socket_rule]);
-    insert_syscall(&mut rules, libc::SYS_clone, clone_rules);
+    rules.insert(libc::SYS_socket, vec![socket_rule]);
+    rules.insert(libc::SYS_clone, clone_rules);
 
-    insert_syscall(&mut rules, libc::SYS_tgkill, tgkill_rules);
-    insert_syscall(&mut rules, libc::SYS_rt_sigqueueinfo, sigqueueinfo_rules);
-    insert_syscall(
-        &mut rules,
-        libc::SYS_rt_tgsigqueueinfo,
-        tgsigqueueinfo_rules,
-    );
+    rules.insert(libc::SYS_tgkill, tgkill_rules);
+    rules.insert(libc::SYS_rt_sigqueueinfo, sigqueueinfo_rules);
+    rules.insert(libc::SYS_rt_tgsigqueueinfo, tgsigqueueinfo_rules);
     for syscall in [
         libc::SYS_unshare,
         libc::SYS_setns,
@@ -267,12 +289,12 @@ fn untrusted_seccomp_rules(
         libc::SYS_pidfd_getfd,
         libc::SYS_pidfd_send_signal,
     ] {
-        insert_syscall(&mut rules, syscall, Vec::new());
+        rules.insert(syscall, Vec::new());
     }
     if profile == SeccompProfile::ProotCompat {
-        insert_syscall(&mut rules, libc::SYS_kill, nonpositive_pid_rules(0)?);
+        rules.insert(libc::SYS_kill, nonpositive_pid_rules(0)?);
         for syscall in [libc::SYS_setsid, libc::SYS_setpgid, libc::SYS_tkill] {
-            insert_syscall(&mut rules, syscall, Vec::new());
+            rules.insert(syscall, Vec::new());
         }
     }
     if profile == SeccompProfile::StrictNamespace {
@@ -293,12 +315,7 @@ fn untrusted_seccomp_rules(
             libc::SYS_userfaultfd,
             libc::SYS_keyctl,
         ] {
-            insert_syscall(&mut rules, syscall, Vec::new());
-        }
-        // x32 assigns separate compat numbers to ptrace and process_vm_{readv,writev}.
-        #[cfg(target_arch = "x86_64")]
-        for compat in [521, 539, 540] {
-            rules.insert(compat | 0x4000_0000, Vec::new());
+            rules.insert(syscall, Vec::new());
         }
     }
     Ok(rules)
@@ -328,23 +345,26 @@ fn ignored_seccomp_rules() -> anyhow::Result<BTreeMap<i64, Vec<seccompiler::Secc
 #[cfg(target_os = "linux")]
 fn missing_seccomp_rules(profile: SeccompProfile) -> BTreeMap<i64, Vec<seccompiler::SeccompRule>> {
     let mut rules = BTreeMap::new();
-    insert_syscall(&mut rules, libc::SYS_clone3, Vec::new());
+    rules.insert(libc::SYS_clone3, Vec::new());
     if profile == SeccompProfile::ProotCompat {
-        // proot translates its path only since version 5.3, so `ls -l` found no files.
-        insert_syscall(&mut rules, libc::SYS_statx, Vec::new());
+        // Calls with paths that proot 5.1 does not translate. `ls -l` found no files, for example.
+        for syscall in [
+            libc::SYS_statx,
+            libc::SYS_renameat2,
+            libc::SYS_execveat,
+            libc::SYS_fanotify_mark,
+            libc::SYS_open_tree,
+            libc::SYS_openat2,
+            libc::SYS_faccessat2,
+        ]
+        .into_iter()
+        // fchmodat2 and whatever newer kernels add.
+        .chain(451..512)
+        {
+            rules.insert(syscall, Vec::new());
+        }
     }
     rules
-}
-
-#[cfg(target_os = "linux")]
-fn insert_syscall(
-    rules: &mut BTreeMap<i64, Vec<seccompiler::SeccompRule>>,
-    syscall: i64,
-    syscall_rules: Vec<seccompiler::SeccompRule>,
-) {
-    rules.insert(syscall, syscall_rules.clone());
-    #[cfg(target_arch = "x86_64")]
-    rules.insert(syscall | 0x4000_0000, syscall_rules);
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -352,7 +372,7 @@ mod tests {
     use super::{missing_seccomp_rules, untrusted_seccomp_rules};
 
     #[test]
-    fn rules_cover_native_and_x32_without_blocking_proot_syscalls() {
+    fn rules_cover_process_control_without_blocking_proot_syscalls() {
         let rules = untrusted_seccomp_rules(super::SeccompProfile::ProotCompat).unwrap();
         for syscall in [
             libc::SYS_socket,
@@ -372,8 +392,6 @@ mod tests {
             libc::SYS_pidfd_send_signal,
         ] {
             assert!(rules.contains_key(&syscall));
-            #[cfg(target_arch = "x86_64")]
-            assert!(rules.contains_key(&(syscall | 0x4000_0000)));
         }
         assert_eq!(rules[&libc::SYS_socket].len(), 1);
         assert_eq!(rules[&libc::SYS_clone].len(), 8);
@@ -389,8 +407,18 @@ mod tests {
 
         let clone3 = missing_seccomp_rules(super::SeccompProfile::ProotCompat);
         assert!(clone3.contains_key(&libc::SYS_clone3));
-        #[cfg(target_arch = "x86_64")]
-        assert!(clone3.contains_key(&(libc::SYS_clone3 | 0x4000_0000)));
+    }
+
+    #[test]
+    fn only_proot_misses_the_calls_that_it_does_not_translate() {
+        let proot = missing_seccomp_rules(super::SeccompProfile::ProotCompat);
+        let namespace = missing_seccomp_rules(super::SeccompProfile::StrictNamespace);
+        for syscall in [libc::SYS_statx, libc::SYS_openat2, libc::SYS_open_tree, 452] {
+            assert!(proot.contains_key(&syscall));
+            assert!(!namespace.contains_key(&syscall));
+        }
+        // The size of a filter is limited.
+        super::build_untrusted_seccomp(super::SeccompProfile::ProotCompat).unwrap();
     }
 
     #[test]

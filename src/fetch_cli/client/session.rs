@@ -1,20 +1,24 @@
-use super::SharedWriter;
+use super::NO_MORE_REQUESTS;
 use crate::{
     fetch_cli::{
         FetchCli, FetchError, FetchErrorKind, body::PreparedBody,
         workspace_io::normalize_output_path,
     },
     fetch_protocol::{
-        ErrorCode, FETCH_PROTOCOL_VERSION, FetchProtocolErrorFrame, FetchRequestHead,
-        LocalRuntimeFrame, ProtocolError, read_local_runtime_frame,
+        ErrorCode, FETCH_PROTOCOL_VERSION, FetchProtocolErrorFrame, FetchRequestHead, FrameReader,
+        LocalRuntimeFrame, ProtocolError,
     },
-    runtime_fetch_proxy::{CommandControlPacket, LocalResponseState},
+    runtime_fetch_proxy::CommandControlPacket,
 };
-use std::{io, sync::Arc};
+use std::{io, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt as _},
-    net::unix::OwnedReadHalf,
+    net::unix::{OwnedReadHalf, OwnedWriteHalf},
+    time::timeout,
 };
+
+/// What the runtime has sent before it closed the session is already there.
+const PENDING_ERROR_TIMEOUT: Duration = Duration::from_millis(100);
 
 pub(super) fn control_packet(
     cli: &FetchCli,
@@ -28,15 +32,12 @@ pub(super) fn control_packet(
             .headers
             .iter()
             .map(|(name, value)| {
-                Ok((
+                (
                     name.as_str().to_string(),
-                    value
-                        .to_str()
-                        .map_err(|_| network("request header is not visible ASCII"))?
-                        .to_string(),
-                ))
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
             })
-            .collect::<Result<_, FetchError>>()?,
+            .collect(),
         follow: cli.follow,
         check_status: cli.check_status,
         timeout_ms: cli.timeout.map(|duration| duration.as_millis() as u64),
@@ -54,7 +55,6 @@ pub(super) fn control_packet(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute<I, O, E>(
     cli: &FetchCli,
     body: PreparedBody,
@@ -62,72 +62,69 @@ pub(super) async fn execute<I, O, E>(
     stdout: &mut O,
     stderr: &mut E,
     reader: &mut OwnedReadHalf,
-    writer: Arc<SharedWriter>,
+    writer: &mut OwnedWriteHalf,
 ) -> Result<(), FetchError>
 where
     I: AsyncRead + Unpin,
     O: AsyncWrite + Unpin,
     E: AsyncWrite + Unpin,
 {
-    match read_local_runtime_frame(reader).await.map_err(protocol)? {
-        LocalRuntimeFrame::Continue => writer.continued().await?,
+    let mut reader = FrameReader::new(reader);
+    match reader
+        .local_runtime_frame()
+        .await
+        .map_err(closed_without_reply)?
+    {
+        LocalRuntimeFrame::Continue => {}
         LocalRuntimeFrame::Error(error) => return Err(server_error(error)),
         _ => return Err(network("runtime did not accept request metadata")),
     }
-    body.send(stdin, &writer).await?;
+    tokio::select! {
+        biased;
+        early = reader.local_runtime_frame() => {
+            return Err(match early.map_err(protocol)? {
+                LocalRuntimeFrame::Error(error) => server_error(error),
+                _ => network("runtime answered before the end of the request"),
+            });
+        }
+        sent = body.send(stdin, writer) => if let Err(error) = sent {
+            // If the runtime has given up, its reason is more useful than the failed write.
+            if error.kind() == FetchErrorKind::NetworkProtocol
+                && let Ok(Ok(LocalRuntimeFrame::Error(reason))) =
+                    timeout(PENDING_ERROR_TIMEOUT, reader.local_runtime_frame()).await
+            {
+                return Err(server_error(reason));
+            }
+            return Err(error);
+        },
+    }
 
-    let mut response_state = LocalResponseState::default();
-    let head = match read_local_runtime_frame(reader).await.map_err(protocol)? {
-        LocalRuntimeFrame::ResponseHead(head) => {
-            response_state.response_head().map_err(state_error)?;
-            head
-        }
-        LocalRuntimeFrame::Error(error) => {
-            response_state.error().map_err(state_error)?;
-            return Err(server_error(error));
-        }
-        LocalRuntimeFrame::ResponseChunk(chunk) => {
-            response_state
-                .response_chunk(chunk.len())
-                .map_err(state_error)?;
-            return Err(network(
-                "runtime sent response bytes before the response head",
-            ));
-        }
-        LocalRuntimeFrame::ResponseEnd(_) => {
-            response_state.response_end().map_err(state_error)?;
-            return Err(network(
-                "runtime ended the response before the response head",
-            ));
-        }
-        LocalRuntimeFrame::Continue => return Err(network("runtime sent a duplicate Continue")),
+    let head = match reader.local_runtime_frame().await.map_err(protocol)? {
+        LocalRuntimeFrame::ResponseHead(head) => head,
+        LocalRuntimeFrame::Error(error) => return Err(server_error(error)),
+        _ => return Err(network("runtime did not send the response head")),
     };
     if cli.show_headers {
-        stderr
-            .write_all(format!("HTTP {} {}\n", head.status, head.reason).as_bytes())
-            .await
-            .map_err(output_io)?;
+        let mut text = format!("HTTP {} {}\n", head.status, head.reason);
         for (name, value) in &head.headers {
-            stderr
-                .write_all(format!("{name}: {value}\n").as_bytes())
-                .await
-                .map_err(output_io)?;
+            text += &format!("{name}: {value}\n");
         }
-        stderr.write_all(b"\n").await.map_err(output_io)?;
+        text += "\n";
+        inform(stderr, &text).await;
     }
 
     let runtime_output = cli.output.is_some();
     let expected_output_commit = runtime_output && !(cli.check_status && head.status >= 400);
-    receive_body(
-        reader,
-        stdout,
-        runtime_output,
-        expected_output_commit,
-        &mut response_state,
-    )
-    .await?;
+    let body_bytes =
+        receive_body(&mut reader, stdout, runtime_output, expected_output_commit).await?;
     if cli.output.is_none() {
         stdout.flush().await.map_err(output_io)?;
+    }
+    if body_bytes > 0
+        && let Some(encoding) = remaining_encoding(&head.headers)
+    {
+        let note = format!("fetch: note: the body is still encoded ({encoding})\n");
+        inform(stderr, &note).await;
     }
     if cli.check_status && head.status >= 400 {
         return Err(FetchError::new(
@@ -138,18 +135,35 @@ where
     Ok(())
 }
 
+/// The result does not depend on whether somebody reads this.
+pub(super) async fn inform(stderr: &mut (impl AsyncWrite + Unpin), text: &str) {
+    let _ = stderr.write_all(text.as_bytes()).await;
+    let _ = stderr.flush().await;
+}
+
+/// The broker removes `Content-Encoding` from the head when it decodes the body.
+fn remaining_encoding(headers: &[(String, String)]) -> Option<&str> {
+    headers
+        .iter()
+        .filter(|(name, _)| name == "content-encoding")
+        .map(|(_, value)| value.as_str())
+        .find(|value| {
+            value
+                .split(',')
+                .any(|part| !matches!(part.trim().to_ascii_lowercase().as_str(), "" | "identity"))
+        })
+}
+
 async fn receive_body<O: AsyncWrite + Unpin>(
-    reader: &mut OwnedReadHalf,
+    reader: &mut FrameReader<&mut OwnedReadHalf>,
     stdout: &mut O,
     runtime_output: bool,
     expected_output_commit: bool,
-    state: &mut LocalResponseState,
-) -> Result<(), FetchError> {
+) -> Result<u64, FetchError> {
     let mut received = 0_u64;
     loop {
-        match read_local_runtime_frame(reader).await.map_err(protocol)? {
+        match reader.local_runtime_frame().await.map_err(protocol)? {
             LocalRuntimeFrame::ResponseChunk(chunk) => {
-                state.response_chunk(chunk.len()).map_err(state_error)?;
                 if runtime_output {
                     return Err(network(
                         "runtime sent response body bytes for a committed output",
@@ -158,18 +172,9 @@ async fn receive_body<O: AsyncWrite + Unpin>(
                 received = received
                     .checked_add(chunk.len() as u64)
                     .ok_or_else(|| network("response length overflow"))?;
-                if let Err(error) = stdout.write_all(&chunk).await {
-                    if error.kind() == io::ErrorKind::BrokenPipe {
-                        return Err(FetchError::new(
-                            FetchErrorKind::BrokenPipe,
-                            "downstream pipe closed",
-                        ));
-                    }
-                    return Err(output_io(error));
-                }
+                stdout.write_all(&chunk).await.map_err(output_io)?;
             }
             LocalRuntimeFrame::ResponseEnd(end) => {
-                state.response_end().map_err(state_error)?;
                 if end.output_committed != expected_output_commit {
                     return Err(network(
                         "runtime output commit result does not match request metadata",
@@ -180,54 +185,66 @@ async fn receive_body<O: AsyncWrite + Unpin>(
                         "runtime response length does not match streamed body",
                     ));
                 }
-                return Ok(());
+                return Ok(end.body_bytes);
             }
-            LocalRuntimeFrame::Error(error) => {
-                state.error().map_err(state_error)?;
-                return Err(server_error(error));
-            }
-            LocalRuntimeFrame::ResponseHead(_) => {
-                state.response_head().map_err(state_error)?;
-                return Err(network("runtime sent a duplicate response head"));
-            }
-            LocalRuntimeFrame::Continue => {
-                return Err(network("runtime sent a duplicate Continue"));
+            LocalRuntimeFrame::Error(error) => return Err(server_error(error)),
+            _ => {
+                return Err(network(
+                    "runtime sent a frame that is not part of the response",
+                ));
             }
         }
     }
 }
 
-fn server_error(error: FetchProtocolErrorFrame) -> FetchError {
+pub(super) fn server_error(error: FetchProtocolErrorFrame) -> FetchError {
     let kind = match error.code {
-        ErrorCode::Auth => FetchErrorKind::Auth,
+        ErrorCode::Auth | ErrorCode::Quota => FetchErrorKind::Auth,
         ErrorCode::Policy => FetchErrorKind::Policy,
         ErrorCode::Timeout => FetchErrorKind::Timeout,
         ErrorCode::Network | ErrorCode::Protocol => FetchErrorKind::NetworkProtocol,
         ErrorCode::Internal => FetchErrorKind::OutputIo,
     };
-    FetchError::new(
-        kind,
-        format!("fetch runtime rejected request: {}", error.message),
-    )
+    // The text is the same whoever notices first that the time is over.
+    let message = match error.code {
+        ErrorCode::Timeout => error.message,
+        _ => format!("fetch runtime rejected request: {}", error.message),
+    };
+    FetchError::new(kind, message)
 }
 
-fn protocol(error: ProtocolError) -> FetchError {
+/// The runtime answers every request that it has read, unless it has gone itself.
+pub(super) fn closed_without_reply(error: ProtocolError) -> FetchError {
+    match &error {
+        ProtocolError::Io(io_error)
+            if matches!(
+                io_error.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            network(NO_MORE_REQUESTS)
+        }
+        _ => protocol(error),
+    }
+}
+
+pub(super) fn protocol(error: ProtocolError) -> FetchError {
     network(format!("fetch protocol failed: {error}"))
-}
-
-fn state_error(error: impl std::fmt::Display) -> FetchError {
-    network(format!("fetch protocol state failed: {error}"))
 }
 
 fn network(message: impl Into<String>) -> FetchError {
     FetchError::new(FetchErrorKind::NetworkProtocol, message)
 }
 
+/// The next program of a pipeline may stop reading when it has seen enough.
 fn output_io(error: io::Error) -> FetchError {
-    FetchError::new(
-        FetchErrorKind::OutputIo,
-        format!("output I/O failed: {error}"),
-    )
+    let kind = match error.kind() {
+        io::ErrorKind::BrokenPipe => FetchErrorKind::BrokenPipe,
+        _ => FetchErrorKind::OutputIo,
+    };
+    FetchError::new(kind, format!("output I/O failed: {error}"))
 }
 
 #[cfg(test)]
@@ -241,6 +258,7 @@ mod tests {
             (ErrorCode::Internal, 70),
             (ErrorCode::Timeout, 28),
             (ErrorCode::Auth, 69),
+            (ErrorCode::Quota, 69),
             (ErrorCode::Network, 69),
             (ErrorCode::Protocol, 69),
         ] {

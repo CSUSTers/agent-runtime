@@ -1,0 +1,47 @@
+# Installation: docs/fetch.md, "用 systemd 部署".
+[Unit]
+Description=Fetch broker of the agent runtime
+Documentation=https://github.com/CSUSTers/agent-runtime
+Wants=network-online.target
+After=network-online.target
+Before=agent-runtime.service
+
+[Service]
+# The group is the one of the runtime, which may use the socket.
+User=agent-fetch
+Group=agent-runtime
+ExecStart=/usr/local/bin/agent-fetch-broker
+# Contains AGENT_FETCH_PEER_UID and AGENT_FETCH_PEER_GID, too.
+EnvironmentFile=/etc/agent-fetch/broker.env
+Environment=AGENT_FETCH_SOCKET=/run/agent-fetch/fetch.sock
+Environment=AGENT_FETCH_HMAC_KEY_FILE=/etc/agent-fetch/hmac.key
+Environment=AGENT_FETCH_AUDIT_PATH=/var/log/agent-fetch/audit.jsonl
+# Must be the same as in the drop-in of the runtime.
+Environment=AGENT_FETCH_POLICY_VERSION=1
+
+TasksMax=128
+CPUQuota=100%
+# Has to fit AGENT_FETCH_MAX_SESSIONS in broker.env, which explains the relation.
+MemoryMax=512M
+MemorySwapMax=0
+LimitNOFILE=4096
+Restart=on-failure
+RestartSec=5
+
+RuntimeDirectory=agent-fetch
+RuntimeDirectoryMode=0750
+LogsDirectory=agent-fetch
+LogsDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

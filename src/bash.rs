@@ -1,16 +1,17 @@
 use crate::{
     AppState, BashRequest, BashResponse, BashSandboxMode, ResolvedSandbox, RuntimeError,
     cgroup::CommandIdentity,
+    config::LandlockPolicy,
     duration::parse_duration,
     error::ErrorCode,
     exec::{
         BashHealth, CommandHandle, CommandOptions, CommandOutput, DotenvMaskKind, DotenvMaskSpec,
-        ExecSandboxSpec, ExecTarget, MAX_COMMAND_BYTES, ReadonlyPath, SupervisorError,
+        ExecSandboxSpec, ExecTarget, HostPaths, MAX_COMMAND_BYTES, ReadonlyPath, SupervisorError,
+        Termination, cleanup_directory, is_disk_full,
     },
+    fetch_policy::valid_policy_name,
     identity::{RuntimeIdentity, command_jail_root},
-    metrics,
-    namespace_gate::NamespaceLease,
-    runtime_env,
+    metrics, runtime_env,
     sandbox::ETC_PATHS,
     skills::hidden_paths,
     workspace_budget::RunningCommand,
@@ -52,69 +53,20 @@ impl Drop for CancelOnDrop {
     }
 }
 
-pub(crate) async fn run_bash(
+/// Starts the command of `/v1/bash`.
+pub(crate) async fn start_bash(
     state: &AppState,
     req: &BashRequest,
     runtime_identity: &RuntimeIdentity,
-    use_lease: NamespaceLease,
-) -> Result<BashResponse, RuntimeError> {
-    let (cancel, canceled) = watch::channel(false);
-    let mut caller = CancelOnDrop::new(cancel);
-    let owner = tokio::spawn(run_bash_owner(
-        state.clone(),
-        req.clone(),
-        runtime_identity.clone(),
-        use_lease,
-        canceled,
-    ));
-    let result = owner
-        .await
-        .map_err(|error| RuntimeError::internal("bash command owner failed", error))?;
-    caller.disarm();
-    result
-}
-
-async fn run_bash_owner(
-    state: AppState,
-    req: BashRequest,
-    runtime_identity: RuntimeIdentity,
-    use_lease: NamespaceLease,
     canceled: watch::Receiver<bool>,
-) -> Result<BashResponse, RuntimeError> {
-    let _use_lease = use_lease;
-    let command_id = new_command_id(&state)?;
+) -> Result<RequestCommand, RuntimeError> {
+    let command_id = new_command_id()?;
     let options = CommandOptions::new(state.command_timeout, state.max_output_chars);
-    let command = start_command(
-        &state,
-        &req,
-        &runtime_identity,
-        command_id,
-        canceled.clone(),
-        options,
-    )
-    .await?;
-    let started = command.started;
-    let timeout = command.timeout;
-    let output = command.wait(&state, canceled).await?;
-    Ok(BashResponse {
-        bash_env_version: runtime_env::BASH_ENV_VERSION,
-        termination: output.termination.as_str().to_string(),
-        exit_code: output.termination.exit_code(),
-        signal: output.termination.signal(),
-        stdout: output.stdout,
-        stderr: output.stderr,
-        duration_ms: started.elapsed().as_millis(),
-        timeout_ms: timeout.as_millis() as u64,
-        truncated: output.stdout_dropped_bytes > 0 || output.stderr_dropped_bytes > 0,
-        stdout_dropped_bytes: output.stdout_dropped_bytes,
-        stderr_dropped_bytes: output.stderr_dropped_bytes,
-    })
+    start_command(state, req, runtime_identity, command_id, canceled, options).await
 }
 
-pub(crate) fn new_command_id(state: &AppState) -> Result<String, RuntimeError> {
-    state
-        .fetch_proxy
-        .new_command_id()
+pub(crate) fn new_command_id() -> Result<String, RuntimeError> {
+    crate::runtime_security::random_command_id()
         .map_err(|error| RuntimeError::internal("create command id failed", error))
 }
 
@@ -123,25 +75,71 @@ pub(crate) struct RequestCommand {
     pub(crate) handle: CommandHandle,
     pub(crate) started: Instant,
     pub(crate) timeout: Duration,
+    /// The one that really applies.
+    pub(crate) fetch_policy: String,
     _running: RunningCommand,
     _slot: OwnedSemaphorePermit,
 }
 
 impl RequestCommand {
+    /// Waits until the command runs. `false` if it never will, or if it is canceled before that.
+    pub(crate) async fn wait_until_started(&mut self, mut canceled: watch::Receiver<bool>) -> bool {
+        tokio::select! {
+            runs = self.handle.wait_until_started() => runs,
+            _ = canceled.wait_for(|canceled| *canceled) => false,
+        }
+    }
+
     /// Returns after everything that the command used has been cleaned up.
     pub(crate) async fn wait(
         self,
         state: &AppState,
         canceled: watch::Receiver<bool>,
     ) -> Result<CommandOutput, RuntimeError> {
-        let result = self.handle.wait_or_caller_drop(canceled).await;
-        let ending = match &result {
-            Ok(output) => output.termination.as_str(),
-            Err(_) => "error",
-        };
-        state.metrics.increment(&metrics::COMMANDS, &[ending]);
-        result.map_err(|error| supervisor_runtime_error(&state.bash_health, error))
+        self.handle
+            .wait_or_caller_drop(canceled)
+            .await
+            .map_err(|error| supervisor_runtime_error(&state.bash_health, error))
     }
+
+    /// Waits as well, and returns the answer of `/v1/bash`.
+    pub(crate) async fn finish(
+        mut self,
+        state: &AppState,
+        canceled: watch::Receiver<bool>,
+    ) -> Result<BashResponse, RuntimeError> {
+        let started = self.started;
+        let timeout = self.timeout;
+        let fetch_policy = self.fetch_policy.clone();
+        let runs = self.wait_until_started(canceled.clone()).await;
+        let output = self.wait(state, canceled).await;
+        let termination = output.as_ref().ok().map(|output| output.termination);
+        // The time can be over before the command runs.
+        if runs || termination.is_some() {
+            count_command(state, termination);
+        }
+        let output = output?;
+        Ok(BashResponse {
+            bash_env_version: runtime_env::BASH_ENV_VERSION,
+            termination: output.termination.as_str().to_string(),
+            exit_code: output.termination.exit_code(),
+            signal: output.termination.signal(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+            duration_ms: started.elapsed().as_millis(),
+            timeout_ms: timeout.as_millis() as u64,
+            truncated: output.stdout_dropped_bytes > 0 || output.stderr_dropped_bytes > 0,
+            stdout_dropped_bytes: output.stdout_dropped_bytes,
+            stderr_dropped_bytes: output.stderr_dropped_bytes,
+            fetch_policy,
+        })
+    }
+}
+
+/// Counts how a command ended that has run, `None` if the runtime itself has failed.
+pub(crate) fn count_command(state: &AppState, termination: Option<Termination>) {
+    let result = termination.map_or("error", Termination::as_str);
+    state.metrics.increment(&metrics::COMMANDS, &[result]);
 }
 
 /// Starts the command of `/v1/bash` or `/v1/exec`. The caller keeps the namespace in use until the
@@ -188,18 +186,35 @@ pub(crate) async fn start_command(
         .unwrap_or(options.timeout)
         .min(options.timeout);
     let timeout = options.timeout;
+    let mut fetch_proxy = state.fetch_proxy.clone();
+    if let Some(policy) = &req.fetch_policy {
+        if !valid_policy_name(policy) {
+            return Err(RuntimeError::new(
+                ErrorCode::InvalidArgument,
+                "fetch_policy must consist of at most 64 letters, digits, '-', '_' or '.'",
+            ));
+        }
+        fetch_proxy = fetch_proxy.with_policy(policy);
+    }
+    let mut internal_environment = state.fetch_proxy.shell_environment();
+    match state.sandbox().effective {
+        BashSandboxMode::Namespace => fetch_proxy = fetch_proxy.with_tunnels(),
+        BashSandboxMode::Proot => internal_environment.push(runtime_env::proot_variable()),
+        _ => {}
+    }
+    let fetch_policy = fetch_proxy.policy().to_string();
     let environment = runtime_env::resolve_environment(
         req.bash_env_version,
         &req.env,
         &req.skill_env,
         &state.skill_snapshot,
-        state.fetch_proxy.shell_environment(),
+        internal_environment,
     )
     .map_err(RuntimeError::from)?;
     if !state.bash_health.is_ready() {
         return Err(bash_unavailable(&state.bash_health).with_source(state.bash_health.reason()));
     }
-    let supervisor = state.command_supervisor.as_ref().ok_or_else(|| {
+    let supervisor = state.supervisor().ok_or_else(|| {
         RuntimeError::new(
             ErrorCode::BashUnavailable,
             "bash unavailable: cgroup v2 delegation is not ready",
@@ -241,11 +256,11 @@ pub(crate) async fn start_command(
     )
     .await?;
     if *canceled.borrow() {
-        cleanup_unstarted_bash(cleanup_dir).await?;
+        cleanup_directory(cleanup_dir.as_deref())
+            .await
+            .map_err(|error| RuntimeError::internal("cleanup canceled command failed", error))?;
         return Err(caller_gone());
     }
-    let fetch_proxy = state.fetch_proxy.clone();
-    let fetch_health = supervisor.health();
     let namespace = runtime_identity.namespace().to_string();
     let run_id = runtime_identity.run_id().to_string();
     let handle = supervisor
@@ -253,18 +268,10 @@ pub(crate) async fn start_command(
             identity,
             target,
             move || {
-                let binding = fetch_proxy
-                    .bind_command(
-                        &namespace,
-                        &run_id,
-                        command_id.clone(),
-                        timeout,
-                        fetch_health,
-                    )
+                let mut launch = fetch_proxy
+                    .bind_command(&namespace, &run_id, command_id.clone(), timeout)
                     .map_err(|error| error.to_string())?;
-                let mut launch = binding
-                    .into_launch(environment)
-                    .map_err(|error| error.to_string())?;
+                launch.environment = environment;
                 launch.sandbox = sandbox;
                 Ok(launch)
             },
@@ -277,6 +284,7 @@ pub(crate) async fn start_command(
         handle,
         started,
         timeout,
+        fetch_policy,
         _running: running,
         _slot: slot,
     })
@@ -328,7 +336,8 @@ async fn prepare_bash_cwd(
                     .map(|_| ())
             })
             .await
-            .map_err(|error| RuntimeError::internal("create cwd task failed", error))??;
+            .map_err(|error| RuntimeError::internal("create cwd task failed", error))?
+            .map_err(explain_full_disk)?;
             Ok((host_cwd, virtual_cwd))
         }
         VirtualTarget::Skills(components) => {
@@ -349,30 +358,6 @@ async fn prepare_bash_cwd(
     }
 }
 
-async fn cleanup_unstarted_bash(cleanup_dir: Option<PathBuf>) -> Result<(), RuntimeError> {
-    cleanup_bash_directory(cleanup_dir.as_deref())
-        .await
-        .map_err(|error| RuntimeError::internal("cleanup canceled command failed", error))
-}
-
-async fn cleanup_bash_directory(directory: Option<&Path>) -> io::Result<()> {
-    #[cfg(any(test, target_os = "linux"))]
-    {
-        crate::exec::cleanup_directory(directory).await
-    }
-    #[cfg(all(not(test), not(target_os = "linux")))]
-    {
-        let Some(directory) = directory else {
-            return Ok(());
-        };
-        match tokio::fs::remove_dir_all(directory).await {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-}
-
 fn supervisor_runtime_error(health: &BashHealth, error: SupervisorError) -> RuntimeError {
     let code = match &error {
         SupervisorError::TooLarge(_) => ErrorCode::CommandTooLarge,
@@ -387,6 +372,7 @@ fn supervisor_runtime_error(health: &BashHealth, error: SupervisorError) -> Runt
             )
             .with_source(error);
         }
+        SupervisorError::DiskFull(_) => return disk_full(error),
         SupervisorError::WorkingDirectory(source) => {
             let code = match source.kind() {
                 io::ErrorKind::NotFound => ErrorCode::PathNotFound,
@@ -402,6 +388,23 @@ fn supervisor_runtime_error(health: &BashHealth, error: SupervisorError) -> Runt
         }
     };
     RuntimeError::new(code, error.to_string())
+}
+
+/// The directories of a command are on the disk of the workspaces.
+fn disk_full(source: impl ToString) -> RuntimeError {
+    RuntimeError::new(
+        ErrorCode::DiskFull,
+        "command could not be started because the disk of the workspaces is full; delete files \
+         with /v1/delete, or ask the operator for more space",
+    )
+    .with_source(source)
+}
+
+fn explain_full_disk(error: RuntimeError) -> RuntimeError {
+    match error.code {
+        ErrorCode::DiskFull => disk_full(error.message),
+        _ => error,
+    }
 }
 
 /// The full reason names host paths. It stays in the log and in `/v1/status`.
@@ -420,17 +423,12 @@ pub(crate) async fn shell_exec_target(
     real_cwd: &Path,
     virtual_cwd: &str,
 ) -> Result<(ExecTarget, ExecSandboxSpec, Option<PathBuf>), RuntimeError> {
-    match state.bash_sandbox.effective {
+    match state.sandbox().effective {
         BashSandboxMode::Unavailable => Err(RuntimeError::new(
             ErrorCode::BashUnavailable,
             "bash sandbox unavailable",
         )),
-        #[cfg(not(target_os = "linux"))]
-        BashSandboxMode::Namespace => Err(RuntimeError::new(
-            ErrorCode::BashUnavailable,
-            "namespace sandbox requires Linux",
-        )),
-        _ if cfg!(windows) => Ok((
+        _ if cfg!(all(test, windows)) => Ok((
             ExecTarget {
                 program: PathBuf::from("cmd"),
                 args: vec!["/C".to_string(), command.to_string()],
@@ -449,11 +447,7 @@ pub(crate) async fn shell_exec_target(
             ExecSandboxSpec::default(),
             None,
         )),
-        #[cfg(target_os = "linux")]
-        BashSandboxMode::Namespace => {
-            sandboxed_shell_command(state, identity, command_id, command, virtual_cwd).await
-        }
-        BashSandboxMode::Proot => {
+        BashSandboxMode::Namespace | BashSandboxMode::Proot => {
             sandboxed_shell_command(state, identity, command_id, command, virtual_cwd).await
         }
     }
@@ -476,10 +470,18 @@ async fn sandboxed_shell_command(
     let virtual_cwd = virtual_cwd.to_string();
     #[cfg(target_os = "linux")]
     let command_id = command_id.to_string();
-    let sandbox = state.bash_sandbox.clone();
+    let sandbox = state.sandbox().clone();
+    let directory = jail_root.clone();
 
-    tokio::task::spawn_blocking(move || {
-        open_workspace_namespace_nofollow(&workspace_root, &namespace_key, true)?;
+    let prepared = tokio::task::spawn_blocking(move || {
+        let failed = |error: io::Error| {
+            if is_disk_full(&error) {
+                return disk_full(error);
+            }
+            RuntimeError::internal("create sandbox root failed", error)
+        };
+        open_workspace_namespace_nofollow(&workspace_root, &namespace_key, true)
+            .map_err(explain_full_disk)?;
         let skills_root = match skills_root {
             Some(root) => match std::fs::symlink_metadata(&root) {
                 Ok(_) => Some(root),
@@ -495,6 +497,10 @@ async fn sandboxed_shell_command(
             .map(|root| hidden_paths(root, &skill_snapshot))
             .transpose()?
             .unwrap_or_default();
+        let landlock = match sandbox.landlock_policy {
+            LandlockPolicy::Auto if sandbox.landlock_error.is_some() => LandlockPolicy::Off,
+            policy => policy,
+        };
         #[cfg(target_os = "linux")]
         {
             crate::sandbox::namespace::ensure_anchored_jail_dir(
@@ -502,7 +508,7 @@ async fn sandboxed_shell_command(
                 &namespace_key,
                 &command_id,
             )
-            .map_err(|error| RuntimeError::internal("create sandbox root failed", error))?;
+            .map_err(failed)?;
             if sandbox.effective == BashSandboxMode::Namespace {
                 let target = ExecTarget {
                     program: "/bin/bash".into(),
@@ -517,18 +523,12 @@ async fn sandboxed_shell_command(
                     skills_host: skills_root,
                     skills_dotenv_masks: masks,
                     readonly_paths: sandbox.readonly_paths,
-                    landlock: if sandbox.landlock_policy == crate::config::LandlockPolicy::Auto
-                        && sandbox.landlock_error.is_some()
-                    {
-                        crate::config::LandlockPolicy::Off
-                    } else {
-                        sandbox.landlock_policy
-                    },
+                    landlock,
                 };
                 return Ok((target, ExecSandboxSpec::Namespace(spec), Some(jail_root)));
             }
         }
-        let target = prepare_proot_target_blocking(
+        let (target, files) = prepare_proot_target_blocking(
             &jail_root,
             &workspace,
             skills_root.as_deref(),
@@ -536,14 +536,20 @@ async fn sandboxed_shell_command(
             &sandbox,
             command,
             virtual_cwd,
-        )?;
-        let sandbox = ExecSandboxSpec::Proot {
-            landlock: sandbox.landlock_policy,
-        };
+        )
+        .map_err(failed)?;
+        let sandbox = ExecSandboxSpec::Proot { landlock, files };
         Ok((target, sandbox, Some(jail_root)))
     })
     .await
-    .map_err(|error| RuntimeError::internal("prepare sandbox task failed", error))?
+    .map_err(|error| RuntimeError::internal("prepare sandbox task failed", error))?;
+    // Nobody else would remove it before the next start.
+    if prepared.is_err()
+        && let Err(error) = cleanup_directory(Some(&directory)).await
+    {
+        tracing::warn!(%error, "the directory of a command that cannot start is still there");
+    }
+    prepared
 }
 
 fn prepare_proot_target_blocking(
@@ -554,7 +560,7 @@ fn prepare_proot_target_blocking(
     sandbox: &ResolvedSandbox,
     command: String,
     virtual_cwd: String,
-) -> Result<ExecTarget, RuntimeError> {
+) -> io::Result<(ExecTarget, HostPaths)> {
     for dir in [
         "bin",
         "usr",
@@ -565,14 +571,10 @@ fn prepare_proot_target_blocking(
         "tmp",
         "dev",
     ] {
-        std::fs::create_dir_all(jail_root.join(dir))
-            .map_err(|e| RuntimeError::internal("create sandbox root failed", e))?;
+        std::fs::create_dir_all(jail_root.join(dir))?;
     }
-    let jail_dev_null = jail_root.join("dev/null");
-    if std::fs::symlink_metadata(&jail_dev_null).is_err() {
-        std::fs::write(&jail_dev_null, b"")
-            .map_err(|e| RuntimeError::internal("create sandbox null failed", e))?;
-    }
+    let dev_null = Path::new("/dev/null");
+    create_mountpoint(jail_root, dev_null, dev_null)?;
 
     let mut target = ExecTarget {
         program: PathBuf::from("proot"),
@@ -582,11 +584,16 @@ fn prepare_proot_target_blocking(
     if sandbox.proot_kill_on_exit {
         target.args.push("--kill-on-exit".to_string());
     }
-    add_proot_bind_arg(&mut target, Path::new("/bin"), "/bin");
-    add_proot_bind_arg(&mut target, Path::new("/usr"), "/usr");
-    add_proot_bind_arg(&mut target, Path::new("/lib"), "/lib");
-    if Path::new("/lib64").exists() {
-        add_proot_bind_arg(&mut target, Path::new("/lib64"), "/lib64");
+    let mut files = HostPaths {
+        // proot 5.1 always puts its loader into /tmp.
+        writable: vec![jail_root.into(), workspace.into(), "/tmp".into()],
+        readonly: Vec::new(),
+    };
+    for path in ["/bin", "/usr", "/lib", "/lib64"] {
+        if Path::new(path).exists() {
+            add_proot_bind_arg(&mut target, Path::new(path), path);
+            files.readonly.push(path.into());
+        }
     }
     let etc = ETC_PATHS
         .map(|name| Path::new("/etc").join(name))
@@ -600,46 +607,30 @@ fn prepare_proot_target_blocking(
         })
         .chain(readonly_paths)
     {
-        create_mountpoint(jail_root, &host, &sandbox)
-            .map_err(|e| RuntimeError::internal("create sandbox mountpoint failed", e))?;
+        create_mountpoint(jail_root, &host, &sandbox)?;
         add_proot_bind_arg(&mut target, &host, &sandbox.to_string_lossy());
+        files.readonly.push(host);
     }
     add_proot_bind_arg(&mut target, workspace, "/workspace");
     if let Some(skills_root) = skills_root {
         add_proot_bind_arg(&mut target, skills_root, "/skills");
-        let empty_dir_mask = jail_root.join(".empty-dotenv-mask");
-        let mut created_empty_dir = false;
+        files.readonly.push(skills_root.into());
+        let empty_dir = jail_root.join(".empty-dotenv-mask");
         for mask in dotenv_masks {
+            let source = match mask.kind {
+                DotenvMaskKind::File => dev_null,
+                DotenvMaskKind::Directory => {
+                    std::fs::create_dir_all(&empty_dir)?;
+                    &empty_dir
+                }
+            };
             let guest_path = join_virtual_path("/skills", Path::new(&mask.relative_path));
-            let mountpoint = jail_root.join("skills").join(&mask.relative_path);
-            if mask.kind == DotenvMaskKind::Directory {
-                if !created_empty_dir {
-                    std::fs::create_dir_all(&empty_dir_mask)
-                        .map_err(|e| RuntimeError::internal("create skill mask dir failed", e))?;
-                    created_empty_dir = true;
-                }
-                std::fs::create_dir_all(&mountpoint).map_err(|e| {
-                    RuntimeError::internal("create skill mask mountpoint failed", e)
-                })?;
-                add_proot_bind_arg(&mut target, &empty_dir_mask, &guest_path);
-            } else if Path::new("/dev/null").exists() {
-                if let Some(parent) = mountpoint.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| {
-                        RuntimeError::internal("create skill mask parent failed", e)
-                    })?;
-                }
-                if std::fs::symlink_metadata(&mountpoint).is_err() {
-                    std::fs::write(&mountpoint, b"")
-                        .map_err(|e| RuntimeError::internal("create skill mask file failed", e))?;
-                }
-                add_proot_bind_arg(&mut target, Path::new("/dev/null"), &guest_path);
-            }
+            create_mountpoint(jail_root, source, Path::new(&guest_path))?;
+            add_proot_bind_arg(&mut target, source, &guest_path);
         }
     }
     add_proot_bind_arg(&mut target, &jail_root.join("tmp"), "/tmp");
-    if Path::new("/dev/null").exists() {
-        add_proot_bind_arg(&mut target, Path::new("/dev/null"), "/dev/null");
-    }
+    add_proot_bind_arg(&mut target, dev_null, "/dev/null");
     target.args.extend([
         "-w".to_string(),
         virtual_cwd,
@@ -647,7 +638,7 @@ fn prepare_proot_target_blocking(
         "-lc".to_string(),
         command,
     ]);
-    Ok(target)
+    Ok((target, files))
 }
 
 fn create_mountpoint(jail_root: &Path, host: &Path, guest: &Path) -> io::Result<()> {

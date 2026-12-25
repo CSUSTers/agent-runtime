@@ -1,0 +1,3 @@
+# Users of the two units: systemd-sysusers deploy/systemd/agent-runtime.sysusers
+u agent-runtime - "Agent runtime"
+u agent-fetch - "Fetch broker of the agent runtime"

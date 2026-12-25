@@ -1,11 +1,5 @@
 use super::*;
 
-fn protected_app() -> Router {
-    let mut state = test_state();
-    state.auth = RuntimeAuth::Token(SecretString::new("secret"));
-    app(state)
-}
-
 fn request(method: &str, path: &str, token: Option<&str>, body: Body) -> Request<Body> {
     let mut request = Request::builder()
         .method(method)

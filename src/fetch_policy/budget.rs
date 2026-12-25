@@ -42,17 +42,7 @@ impl BudgetTracker {
             bytes,
             self.config.response_decoded_bytes,
             "decoded response exceeds the byte limit",
-        )?;
-        let ratio_limit = self
-            .response_network
-            .saturating_mul(self.config.max_decompression_ratio);
-        if self.response_decoded > ratio_limit {
-            return Err(policy_error(
-                PolicyCode::DecompressionRatioExceeded,
-                "decoded response exceeds the decompression ratio",
-            ));
-        }
-        Ok(())
+        )
     }
 }
 

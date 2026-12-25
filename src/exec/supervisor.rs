@@ -11,21 +11,16 @@ pub struct CommandSupervisor {
 }
 
 pub(super) struct SupervisorInner {
-    #[cfg_attr(all(not(test), not(target_os = "linux")), allow(dead_code))]
     pub(super) backend: Arc<SupervisorBackend>,
     pub(super) health: BashHealth,
-    #[cfg(any(test, target_os = "linux"))]
     pub(super) leftovers: Leftovers,
 }
 
 pub(super) enum SupervisorBackend {
     #[cfg(target_os = "linux")]
     Production(ProductionBackend),
-    #[cfg(test)]
+    #[cfg(any(test, not(target_os = "linux")))]
     Direct(DirectBackend),
-    #[cfg(all(not(target_os = "linux"), not(test)))]
-    #[allow(dead_code)]
-    Unsupported,
 }
 
 #[cfg(target_os = "linux")]
@@ -35,8 +30,9 @@ pub(super) struct ProductionBackend {
     pub(super) rlimits: RlimitSpec,
 }
 
-/// Runs the target without the exec helper and its sandbox.
-#[cfg(test)]
+/// Runs the target without the exec helper and its sandbox. Only tests can create it; elsewhere than
+/// on Linux it takes the place of the production backend, so that everything around it compiles.
+#[cfg(any(test, not(target_os = "linux")))]
 pub(super) struct DirectBackend {
     pub(super) cgroups: Option<CgroupManager>,
     pub(super) cpu_budget: Duration,
@@ -44,46 +40,18 @@ pub(super) struct DirectBackend {
 }
 
 /// What the supervisor reads from the startup status pipe.
-#[cfg(test)]
+#[cfg(any(test, not(target_os = "linux")))]
 pub(super) enum DirectExecStatus {
     Payload(Vec<u8>),
     Pending,
     ReadError,
 }
 
-#[cfg(test)]
-pub(super) struct PendingExecStatus;
-
-#[cfg(test)]
-pub(super) struct ErrorExecStatus;
-
-#[cfg(test)]
-impl AsyncRead for PendingExecStatus {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _context: &mut std::task::Context<'_>,
-        _buffer: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::task::Poll::Pending
-    }
-}
-
-#[cfg(test)]
-impl AsyncRead for ErrorExecStatus {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _context: &mut std::task::Context<'_>,
-        _buffer: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::task::Poll::Ready(Err(io::Error::other("injected status read failure")))
-    }
-}
-
 pub struct CommandHandle {
-    pub(super) cancel: Option<watch::Sender<bool>>,
+    pub(super) cancel: watch::Sender<bool>,
     pub(super) started: oneshot::Receiver<()>,
     pub(super) stdin: Option<ChildStdin>,
-    pub(super) result: Option<JoinHandle<Result<CommandOutput, SupervisorError>>>,
+    pub(super) result: JoinHandle<Result<CommandOutput, SupervisorError>>,
 }
 
 impl CommandSupervisor {
@@ -135,7 +103,6 @@ impl CommandSupervisor {
         }
     }
 
-    #[cfg(any(test, target_os = "linux"))]
     fn new(inner: SupervisorInner) -> Self {
         Self {
             inner: Arc::new(inner),
@@ -164,6 +131,15 @@ impl CommandSupervisor {
         self.inner.health.clone()
     }
 
+    pub(crate) fn with_health(mut self, health: BashHealth) -> Self {
+        self.inner = Arc::new(SupervisorInner {
+            backend: Arc::clone(&self.inner.backend),
+            health,
+            leftovers: self.inner.leftovers.clone(),
+        });
+        self
+    }
+
     /// Rejects new commands, cancels the running ones and waits until they are cleaned up.
     pub async fn shutdown(&self) {
         self.inner.health.begin_shutdown();
@@ -171,7 +147,6 @@ impl CommandSupervisor {
     }
 
     /// Runs commands in the same way, but their failures do not affect the health of this one.
-    #[cfg(target_os = "linux")]
     pub(crate) fn for_self_check(&self) -> Self {
         Self::new(SupervisorInner {
             backend: Arc::clone(&self.inner.backend),
@@ -181,23 +156,19 @@ impl CommandSupervisor {
     }
 
     /// Makes sure that the directory is removed at some time, also if the caller is canceled.
-    #[cfg(target_os = "linux")]
     pub(crate) fn own_directory(&self, directory: PathBuf) -> CommandResources {
         CommandResources::new(self.inner.leftovers.clone(), Some(directory))
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) async fn wait_for_leftovers(&self) {
         self.inner.leftovers.wait_until_added().await;
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) async fn clean_up_leftovers(&self) -> Result<(), String> {
         self.inner.leftovers.clean_up().await
     }
 
     /// Whether processes of an earlier command may still run.
-    #[cfg(target_os = "linux")]
     pub(crate) fn leftovers_may_run(&self) -> bool {
         self.inner.leftovers.may_run()
     }
@@ -205,26 +176,17 @@ impl CommandSupervisor {
     /// Removes what is left of commands that nobody runs any more: cgroups of an earlier runtime
     /// and what could not be removed when a command ended.
     pub async fn recover_stale(&self) -> Result<(), SupervisorError> {
-        #[cfg(any(test, target_os = "linux"))]
-        {
-            let cgroups = match &*self.inner.backend {
-                #[cfg(target_os = "linux")]
-                SupervisorBackend::Production(backend) => backend
-                    .cgroups
-                    .recover_stale()
-                    .await
-                    .map_err(|error| SupervisorError::Cleanup(error.to_string())),
-                #[cfg(test)]
-                SupervisorBackend::Direct(_) => Ok(()),
-            };
-            let leftovers = self.inner.leftovers.clean_up().await;
-            cgroups.and(leftovers.map_err(SupervisorError::Cleanup))
-        }
-        #[cfg(all(not(target_os = "linux"), not(test)))]
-        {
-            Err(SupervisorError::Unavailable(
-                "agent runtime production execution requires Linux".to_string(),
-            ))
-        }
+        let cgroups = match &*self.inner.backend {
+            #[cfg(target_os = "linux")]
+            SupervisorBackend::Production(backend) => backend
+                .cgroups
+                .recover_stale()
+                .await
+                .map_err(|error| SupervisorError::Cleanup(error.to_string())),
+            #[cfg(any(test, not(target_os = "linux")))]
+            SupervisorBackend::Direct(_) => Ok(()),
+        };
+        let leftovers = self.inner.leftovers.clean_up().await;
+        cgroups.and(leftovers.map_err(SupervisorError::Cleanup))
     }
 }

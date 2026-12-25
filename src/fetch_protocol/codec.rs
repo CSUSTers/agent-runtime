@@ -1,6 +1,7 @@
 use super::*;
+use bytes::{Buf, BufMut as _, BytesMut};
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, io::IoSlice};
+use std::{borrow::Cow, ops::RangeInclusive};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 const FRAME_HEADER_BYTES: usize = 5;
@@ -12,10 +13,7 @@ pub async fn write_client_frame<W: AsyncWrite + Unpin>(
     let (kind, payload) = match frame {
         ClientFrame::Hello(value) => metadata(CLIENT_HELLO, value)?,
         ClientFrame::Auth(value) => metadata(CLIENT_AUTH, value)?,
-        ClientFrame::Request(value) => {
-            validate_headers(&value.headers)?;
-            metadata(CLIENT_REQUEST, value)?
-        }
+        ClientFrame::Request(value) => metadata(CLIENT_REQUEST, value)?,
         ClientFrame::BodyChunk(bytes) => (CLIENT_BODY_CHUNK, body(bytes)?),
         ClientFrame::BodyEnd => (CLIENT_BODY_END, Cow::Borrowed(&[][..])),
         ClientFrame::Cancel => (CLIENT_CANCEL, Cow::Borrowed(&[][..])),
@@ -32,16 +30,10 @@ pub async fn write_broker_frame<W: AsyncWrite + Unpin>(
         BrokerFrame::Hello(value) => metadata(BROKER_HELLO, value)?,
         BrokerFrame::Authenticated => (BROKER_AUTHENTICATED, Cow::Borrowed(&[][..])),
         BrokerFrame::Continue => (BROKER_CONTINUE, Cow::Borrowed(&[][..])),
-        BrokerFrame::ResponseHead(value) => {
-            validate_headers(&value.headers)?;
-            metadata(BROKER_RESPONSE_HEAD, value)?
-        }
+        BrokerFrame::ResponseHead(value) => metadata(BROKER_RESPONSE_HEAD, value)?,
         BrokerFrame::ResponseChunk(bytes) => (BROKER_RESPONSE_CHUNK, body(bytes)?),
         BrokerFrame::ResponseEnd(value) => metadata(BROKER_RESPONSE_END, value)?,
-        BrokerFrame::Error(value) => {
-            validate_error_text(&value.message)?;
-            metadata(BROKER_ERROR, value)?
-        }
+        BrokerFrame::Error(value) => metadata(BROKER_ERROR, value)?,
         BrokerFrame::Ready(value) => metadata(BROKER_READY, value)?,
     };
     write_raw(writer, kind, &payload).await
@@ -50,46 +42,13 @@ pub async fn write_broker_frame<W: AsyncWrite + Unpin>(
 pub async fn read_client_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<ClientFrame, ProtocolError> {
-    let (kind, payload) = read_raw(reader, true).await?;
-    match kind {
-        CLIENT_HELLO => decode_versioned(&payload).map(ClientFrame::Hello),
-        CLIENT_AUTH => decode_versioned(&payload).map(ClientFrame::Auth),
-        CLIENT_REQUEST => {
-            let value: FetchRequestHead = decode_versioned(&payload)?;
-            validate_headers(&value.headers)?;
-            Ok(ClientFrame::Request(value))
-        }
-        CLIENT_BODY_CHUNK => Ok(ClientFrame::BodyChunk(Bytes::from(payload))),
-        CLIENT_BODY_END => empty(payload, ClientFrame::BodyEnd),
-        CLIENT_CANCEL => empty(payload, ClientFrame::Cancel),
-        CLIENT_PROBE => decode_versioned(&payload).map(ClientFrame::Probe),
-        _ => Err(ProtocolError::UnknownFrame(kind)),
-    }
+    FrameReader::new(reader).client_frame().await
 }
 
 pub async fn read_broker_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<BrokerFrame, ProtocolError> {
-    let (kind, payload) = read_raw(reader, false).await?;
-    match kind {
-        BROKER_HELLO => decode_versioned(&payload).map(BrokerFrame::Hello),
-        BROKER_AUTHENTICATED => empty(payload, BrokerFrame::Authenticated),
-        BROKER_CONTINUE => empty(payload, BrokerFrame::Continue),
-        BROKER_RESPONSE_HEAD => {
-            let value: FetchResponseHead = decode_versioned(&payload)?;
-            validate_headers(&value.headers)?;
-            Ok(BrokerFrame::ResponseHead(value))
-        }
-        BROKER_RESPONSE_CHUNK => Ok(BrokerFrame::ResponseChunk(Bytes::from(payload))),
-        BROKER_RESPONSE_END => decode_versioned(&payload).map(BrokerFrame::ResponseEnd),
-        BROKER_ERROR => {
-            let value: FetchProtocolErrorFrame = decode_versioned(&payload)?;
-            validate_error_text(&value.message)?;
-            Ok(BrokerFrame::Error(value))
-        }
-        BROKER_READY => decode_versioned(&payload).map(BrokerFrame::Ready),
-        _ => Err(ProtocolError::UnknownFrame(kind)),
-    }
+    FrameReader::new(reader).broker_frame().await
 }
 
 pub async fn write_local_client_frame<W: AsyncWrite + Unpin>(
@@ -107,13 +66,7 @@ pub async fn write_local_client_frame<W: AsyncWrite + Unpin>(
 pub async fn read_local_client_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<LocalClientFrame, ProtocolError> {
-    let (kind, payload) = read_local_raw(reader, true).await?;
-    match kind {
-        LOCAL_BODY_CHUNK => Ok(LocalClientFrame::BodyChunk(Bytes::from(payload))),
-        LOCAL_BODY_END => empty(payload, LocalClientFrame::BodyEnd),
-        LOCAL_CANCEL => empty(payload, LocalClientFrame::Cancel),
-        _ => Err(ProtocolError::UnknownFrame(kind)),
-    }
+    FrameReader::new(reader).local_client_frame().await
 }
 
 pub async fn write_local_runtime_frame<W: AsyncWrite + Unpin>(
@@ -122,16 +75,10 @@ pub async fn write_local_runtime_frame<W: AsyncWrite + Unpin>(
 ) -> Result<(), ProtocolError> {
     let (kind, payload) = match frame {
         LocalRuntimeFrame::Continue => (LOCAL_CONTINUE, Cow::Borrowed(&[][..])),
-        LocalRuntimeFrame::ResponseHead(value) => {
-            validate_headers(&value.headers)?;
-            metadata(LOCAL_RESPONSE_HEAD, value)?
-        }
+        LocalRuntimeFrame::ResponseHead(value) => metadata(LOCAL_RESPONSE_HEAD, value)?,
         LocalRuntimeFrame::ResponseChunk(bytes) => (LOCAL_RESPONSE_CHUNK, body(bytes)?),
         LocalRuntimeFrame::ResponseEnd(value) => metadata(LOCAL_RESPONSE_END, value)?,
-        LocalRuntimeFrame::Error(value) => {
-            validate_error_text(&value.message)?;
-            metadata(LOCAL_ERROR, value)?
-        }
+        LocalRuntimeFrame::Error(value) => metadata(LOCAL_ERROR, value)?,
     };
     write_raw(writer, kind, &payload).await
 }
@@ -139,23 +86,7 @@ pub async fn write_local_runtime_frame<W: AsyncWrite + Unpin>(
 pub async fn read_local_runtime_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<LocalRuntimeFrame, ProtocolError> {
-    let (kind, payload) = read_local_raw(reader, false).await?;
-    match kind {
-        LOCAL_CONTINUE => empty(payload, LocalRuntimeFrame::Continue),
-        LOCAL_RESPONSE_HEAD => {
-            let value: FetchResponseHead = decode_versioned(&payload)?;
-            validate_headers(&value.headers)?;
-            Ok(LocalRuntimeFrame::ResponseHead(value))
-        }
-        LOCAL_RESPONSE_CHUNK => Ok(LocalRuntimeFrame::ResponseChunk(Bytes::from(payload))),
-        LOCAL_RESPONSE_END => decode_versioned(&payload).map(LocalRuntimeFrame::ResponseEnd),
-        LOCAL_ERROR => {
-            let value: FetchProtocolErrorFrame = decode_versioned(&payload)?;
-            validate_error_text(&value.message)?;
-            Ok(LocalRuntimeFrame::Error(value))
-        }
-        _ => Err(ProtocolError::UnknownFrame(kind)),
-    }
+    FrameReader::new(reader).local_runtime_frame().await
 }
 
 fn decode_versioned<T: for<'de> Deserialize<'de> + Versioned>(
@@ -189,33 +120,7 @@ fn body(bytes: &Bytes) -> Result<Cow<'_, [u8]>, ProtocolError> {
     Ok(Cow::Borrowed(bytes.as_ref()))
 }
 
-fn validate_headers(headers: &[(String, String)]) -> Result<(), ProtocolError> {
-    let size = headers
-        .iter()
-        .map(|(name, value)| name.len() + value.len() + 4)
-        .sum();
-    if size > MAX_METADATA_BYTES {
-        Err(ProtocolError::MetadataTooLarge {
-            size,
-            limit: MAX_METADATA_BYTES,
-        })
-    } else {
-        Ok(())
-    }
-}
-
-fn validate_error_text(message: &str) -> Result<(), ProtocolError> {
-    if message.len() > MAX_ERROR_TEXT_BYTES {
-        Err(ProtocolError::ErrorTextTooLarge {
-            size: message.len(),
-            limit: MAX_ERROR_TEXT_BYTES,
-        })
-    } else {
-        Ok(())
-    }
-}
-
-fn empty<T>(payload: Vec<u8>, value: T) -> Result<T, ProtocolError> {
+fn empty<T>(payload: &[u8], value: T) -> Result<T, ProtocolError> {
     if payload.is_empty() {
         Ok(value)
     } else {
@@ -231,89 +136,144 @@ async fn write_raw<W: AsyncWrite + Unpin>(
     let mut header = [0_u8; FRAME_HEADER_BYTES];
     header[0] = kind;
     header[1..].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    if payload.is_empty() {
-        writer.write_all(&header).await?;
-        return Ok(());
-    }
-    let mut header_offset = 0;
-    let mut payload_offset = 0;
-    while header_offset < header.len() {
-        let bufs = [
-            IoSlice::new(&header[header_offset..]),
-            IoSlice::new(&payload[payload_offset..]),
-        ];
-        let written = writer.write_vectored(&bufs).await?;
-        if written == 0 {
-            return Err(io::Error::from(io::ErrorKind::WriteZero).into());
-        }
-        let header_rem = header.len() - header_offset;
-        if written < header_rem {
-            header_offset += written;
-        } else {
-            header_offset = header.len();
-            payload_offset += written - header_rem;
-        }
-    }
-    if payload_offset < payload.len() {
-        writer.write_all(&payload[payload_offset..]).await?;
-    }
+    let mut frame = Buf::chain(&header[..], payload);
+    writer.write_all_buf(&mut frame).await?;
     Ok(())
 }
 
-async fn read_raw<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    client: bool,
-) -> Result<(u8, Vec<u8>), ProtocolError> {
-    let mut header = [0_u8; FRAME_HEADER_BYTES];
-    reader.read_exact(&mut header).await?;
-    let kind = header[0];
-    let known = if client {
-        (CLIENT_HELLO..=CLIENT_PROBE).contains(&kind)
-    } else {
-        (BROKER_HELLO..=BROKER_READY).contains(&kind)
-    };
-    if !known {
-        return Err(ProtocolError::UnknownFrame(kind));
-    }
-    let size = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
-    let limit = if kind == CLIENT_BODY_CHUNK || kind == BROKER_RESPONSE_CHUNK {
-        MAX_BODY_FRAME_BYTES
-    } else {
-        MAX_METADATA_BYTES
-    };
-    if size > limit {
-        return Err(ProtocolError::FrameTooLarge { size, limit });
-    }
-    let mut payload = vec![0; size];
-    reader.read_exact(&mut payload).await?;
-    Ok((kind, payload))
+/// Writes frames to one connection. When a future of its methods is dropped, for example by a
+/// timeout, the frame may be incomplete: see `interrupted`.
+pub struct FrameWriter<W> {
+    writer: W,
+    interrupted: bool,
 }
 
-async fn read_local_raw<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    client: bool,
-) -> Result<(u8, Vec<u8>), ProtocolError> {
-    let mut header = [0_u8; FRAME_HEADER_BYTES];
-    reader.read_exact(&mut header).await?;
-    let kind = header[0];
-    let known = if client {
-        (LOCAL_BODY_CHUNK..=LOCAL_CANCEL).contains(&kind)
-    } else {
-        (LOCAL_CONTINUE..=LOCAL_ERROR).contains(&kind)
-    };
-    if !known {
-        return Err(ProtocolError::UnknownFrame(kind));
+impl<W: AsyncWrite + Unpin> FrameWriter<W> {
+    pub fn new(writer: W) -> Self {
+        Self {
+            writer,
+            interrupted: false,
+        }
     }
-    let size = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
-    let limit = if kind == LOCAL_BODY_CHUNK || kind == LOCAL_RESPONSE_CHUNK {
-        MAX_BODY_FRAME_BYTES
-    } else {
-        MAX_METADATA_BYTES
-    };
-    if size > limit {
-        return Err(ProtocolError::FrameTooLarge { size, limit });
+
+    pub async fn send(&mut self, frame: &BrokerFrame) -> Result<(), ProtocolError> {
+        self.interrupted = true;
+        let result = write_broker_frame(&mut self.writer, frame).await;
+        self.interrupted = matches!(result, Err(ProtocolError::Io(_)));
+        result
     }
-    let mut payload = vec![0; size];
-    reader.read_exact(&mut payload).await?;
-    Ok((kind, payload))
+
+    pub async fn send_local(&mut self, frame: &LocalRuntimeFrame) -> Result<(), ProtocolError> {
+        self.interrupted = true;
+        let result = write_local_runtime_frame(&mut self.writer, frame).await;
+        self.interrupted = matches!(result, Err(ProtocolError::Io(_)));
+        result
+    }
+
+    /// True after a part of a frame: the peer would read the next frame as the rest of it.
+    pub fn interrupted(&self) -> bool {
+        self.interrupted
+    }
+}
+
+/// Reads frames from one connection. A future of its methods can be dropped, for example by
+/// `select!`: the part of a frame that has arrived is kept for the next call.
+pub struct FrameReader<R> {
+    reader: R,
+    buffer: BytesMut,
+}
+
+impl<R: AsyncRead + Unpin> FrameReader<R> {
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buffer: BytesMut::new(),
+        }
+    }
+
+    pub async fn client_frame(&mut self) -> Result<ClientFrame, ProtocolError> {
+        let (kind, payload) = self.next(CLIENT_HELLO..=CLIENT_PROBE).await?;
+        match kind {
+            CLIENT_HELLO => decode_versioned(&payload).map(ClientFrame::Hello),
+            CLIENT_AUTH => decode_versioned(&payload).map(ClientFrame::Auth),
+            CLIENT_REQUEST => decode_versioned(&payload).map(ClientFrame::Request),
+            CLIENT_BODY_CHUNK => Ok(ClientFrame::BodyChunk(payload)),
+            CLIENT_BODY_END => empty(&payload, ClientFrame::BodyEnd),
+            CLIENT_CANCEL => empty(&payload, ClientFrame::Cancel),
+            CLIENT_PROBE => decode_versioned(&payload).map(ClientFrame::Probe),
+            _ => Err(ProtocolError::UnknownFrame(kind)),
+        }
+    }
+
+    pub async fn broker_frame(&mut self) -> Result<BrokerFrame, ProtocolError> {
+        let (kind, payload) = self.next(BROKER_HELLO..=BROKER_READY).await?;
+        match kind {
+            BROKER_HELLO => decode_versioned(&payload).map(BrokerFrame::Hello),
+            BROKER_AUTHENTICATED => empty(&payload, BrokerFrame::Authenticated),
+            BROKER_CONTINUE => empty(&payload, BrokerFrame::Continue),
+            BROKER_RESPONSE_HEAD => decode_versioned(&payload).map(BrokerFrame::ResponseHead),
+            BROKER_RESPONSE_CHUNK => Ok(BrokerFrame::ResponseChunk(payload)),
+            BROKER_RESPONSE_END => decode_versioned(&payload).map(BrokerFrame::ResponseEnd),
+            BROKER_ERROR => decode_versioned(&payload).map(BrokerFrame::Error),
+            BROKER_READY => decode_versioned(&payload).map(BrokerFrame::Ready),
+            _ => Err(ProtocolError::UnknownFrame(kind)),
+        }
+    }
+
+    pub async fn local_client_frame(&mut self) -> Result<LocalClientFrame, ProtocolError> {
+        let (kind, payload) = self.next(LOCAL_BODY_CHUNK..=LOCAL_CANCEL).await?;
+        match kind {
+            LOCAL_BODY_CHUNK => Ok(LocalClientFrame::BodyChunk(payload)),
+            LOCAL_BODY_END => empty(&payload, LocalClientFrame::BodyEnd),
+            LOCAL_CANCEL => empty(&payload, LocalClientFrame::Cancel),
+            _ => Err(ProtocolError::UnknownFrame(kind)),
+        }
+    }
+
+    pub async fn local_runtime_frame(&mut self) -> Result<LocalRuntimeFrame, ProtocolError> {
+        let (kind, payload) = self.next(LOCAL_CONTINUE..=LOCAL_ERROR).await?;
+        match kind {
+            LOCAL_CONTINUE => empty(&payload, LocalRuntimeFrame::Continue),
+            LOCAL_RESPONSE_HEAD => decode_versioned(&payload).map(LocalRuntimeFrame::ResponseHead),
+            LOCAL_RESPONSE_CHUNK => Ok(LocalRuntimeFrame::ResponseChunk(payload)),
+            LOCAL_RESPONSE_END => decode_versioned(&payload).map(LocalRuntimeFrame::ResponseEnd),
+            LOCAL_ERROR => decode_versioned(&payload).map(LocalRuntimeFrame::Error),
+            _ => Err(ProtocolError::UnknownFrame(kind)),
+        }
+    }
+
+    async fn next(&mut self, known: RangeInclusive<u8>) -> Result<(u8, Bytes), ProtocolError> {
+        self.fill(FRAME_HEADER_BYTES).await?;
+        let kind = self.buffer[0];
+        if !known.contains(&kind) {
+            return Err(ProtocolError::UnknownFrame(kind));
+        }
+        let size = u32::from_be_bytes(self.buffer[1..FRAME_HEADER_BYTES].try_into().unwrap());
+        let size = size as usize;
+        let limit = match kind {
+            CLIENT_BODY_CHUNK | BROKER_RESPONSE_CHUNK | LOCAL_BODY_CHUNK | LOCAL_RESPONSE_CHUNK => {
+                MAX_BODY_FRAME_BYTES
+            }
+            _ => MAX_METADATA_BYTES,
+        };
+        if size > limit {
+            return Err(ProtocolError::FrameTooLarge { size, limit });
+        }
+        self.fill(FRAME_HEADER_BYTES + size).await?;
+        let payload = self.buffer.split().freeze().split_off(FRAME_HEADER_BYTES);
+        Ok((kind, payload))
+    }
+
+    /// Never reads more than `length`, so nothing is lost if another reader takes over.
+    async fn fill(&mut self, length: usize) -> io::Result<()> {
+        while self.buffer.len() < length {
+            let missing = length - self.buffer.len();
+            self.buffer.reserve(missing);
+            let mut limited = (&mut self.buffer).limit(missing);
+            if self.reader.read_buf(&mut limited).await? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        Ok(())
+    }
 }

@@ -162,6 +162,7 @@ fn runtime_and_commands_must_be_children_of_the_parent() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn files_that_are_needed_later_are_named() {
     let fixture = Fixture::new();

@@ -1,14 +1,17 @@
 #![cfg(target_os = "linux")]
 
+#[path = "support/sandbox.rs"]
+mod sandbox;
+
 use agent_runtime::{
     config::LandlockPolicy,
     exec::{
         ExecSandboxSpec, ExecSpec, ExecStartupOutcome, NamespaceSandboxSpec, RlimitSpec,
         spawn_exec_helper,
     },
-    sandbox::namespace::{ensure_anchored_jail_dir, probe_sandbox},
+    sandbox::namespace::ensure_anchored_jail_dir,
 };
-use std::{fs, io::Write as _, path::Path, time::Duration};
+use std::{fs, path::Path, time::Duration};
 use tokio::io::AsyncReadExt as _;
 
 const HELPER: &str = env!("CARGO_BIN_EXE_agent-runtime-exec");
@@ -16,21 +19,11 @@ const HELPER: &str = env!("CARGO_BIN_EXE_agent-runtime-exec");
 /// The monitor is the child of the runtime and dies with it.
 #[tokio::test]
 async fn command_ends_with_its_monitor() {
-    let root = tempfile::tempdir().unwrap();
-    let root = root.path();
-    let probe = probe_sandbox(root, Path::new(HELPER), LandlockPolicy::Auto).await;
-    if let Some(reason) = probe.namespace_error.as_deref()
-        && reason.starts_with("NamespaceEnter: unshare:")
-        && std::env::var_os("AGENT_RUNTIME_TEST_REQUIRE_NAMESPACE").is_none()
-    {
-        // Unlike eprintln!, this is visible without --nocapture.
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIP: unprivileged namespaces unavailable: {reason}"
-        );
+    if !sandbox::namespace_available() {
         return;
     }
-    assert!(probe.namespace_ok, "{:?}", probe.namespace_error);
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
     fs::create_dir(root.join("workspace")).unwrap();
     fs::write(root.join("cgroup.procs"), "").unwrap();
     ensure_anchored_jail_dir(root, "workspace", "command").unwrap();
@@ -52,7 +45,7 @@ async fn command_ends_with_its_monitor() {
         env: vec![("PATH".into(), "/bin:/usr/bin".into())],
         rlimits: RlimitSpec::approved_defaults(),
     };
-    let mut spawned = spawn_exec_helper(Path::new(HELPER), &spec).unwrap();
+    let mut spawned = spawn_exec_helper(Path::new(HELPER), &spec).await.unwrap();
     assert_eq!(
         spawned.wait_for_startup().await.unwrap(),
         ExecStartupOutcome::TargetExecSucceeded

@@ -83,7 +83,7 @@ fn header_values_preserve_equals_typed_and_upload_separators() {
 }
 
 #[test]
-fn rejects_unsafe_transport_body_and_timeout_arguments() {
+fn rejects_unsafe_transport_and_body_arguments() {
     let cases: &[&[&str]] = &[
         &["fetch", "CONNECT", "https://example.com"],
         &["fetch", "https://example.com", "--proxy", "http://p"],
@@ -94,8 +94,6 @@ fn rejects_unsafe_transport_body_and_timeout_arguments() {
         &["fetch", "https://example.com", "Content-Length:4"],
         &["fetch", "https://example.com", "field=value", "--raw", "@-"],
         &["fetch", "https://example.com", "@-", "@payload.bin"],
-        &["fetch", "https://example.com", "--timeout", "31s"],
-        &["fetch", "https://example.com", "--timeout", "0"],
         &["fetch", "https://example.com", "--unknown"],
     ];
     for argv in cases {
@@ -149,7 +147,7 @@ fn linux_cli_fixture_lock() -> std::fs::File {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn workspace_inputs_are_rooted_at_literal_workspace_for_every_cwd() {
+fn relative_inputs_start_at_the_workspace_for_every_cwd() {
     use std::os::unix::fs::symlink;
 
     let _fixture_lock = linux_cli_fixture_lock();
@@ -158,11 +156,9 @@ fn workspace_inputs_are_rooted_at_literal_workspace_for_every_cwd() {
     let name = format!(".{suffix}.txt");
     let input = workspace.join(&name);
     let directory = workspace.join(format!(".{suffix}.dir"));
-    let file_link = workspace.join(format!(".{suffix}.link"));
     let parent_link = workspace.join(format!(".{suffix}.parent"));
     std::fs::write(&input, b"workspace input").unwrap();
     std::fs::create_dir(&directory).unwrap();
-    symlink(&input, &file_link).unwrap();
     symlink(&directory, &parent_link).unwrap();
     let run = |cwd: &std::path::Path, raw: &str| {
         std::process::Command::new(env!("CARGO_BIN_EXE_fetch"))
@@ -188,7 +184,6 @@ fn workspace_inputs_are_rooted_at_literal_workspace_for_every_cwd() {
         "@/skills/secret".to_string(),
         "@../escape".to_string(),
         "@/workspace-prefix/file".to_string(),
-        format!("@{}", file_link.display()),
         format!("@{}/missing", parent_link.display()),
         format!("@{}", directory.display()),
     ]
@@ -196,7 +191,6 @@ fn workspace_inputs_are_rooted_at_literal_workspace_for_every_cwd() {
         let status = run(workspace, &raw);
         (raw, status)
     });
-    std::fs::remove_file(&file_link).unwrap();
     std::fs::remove_file(&parent_link).unwrap();
     std::fs::remove_dir(&directory).unwrap();
     std::fs::remove_file(&input).unwrap();

@@ -10,7 +10,8 @@ RUN mkdir -p src \
     && rm -rf src
 
 COPY src ./src
-RUN cargo build --locked --release --bins
+RUN cargo build --locked --release --bins \
+    && mkdir /audit
 
 FROM debian:bookworm-slim AS runtime-base
 
@@ -37,7 +38,7 @@ RUN apt-get update \
     && groupadd --gid 10001 runtime \
     && useradd --create-home --uid 10001 --gid 10001 runtime \
     && mkdir -p /runtime/workspaces /runtime/skills /runtime/logs \
-    && chown -R runtime:runtime /runtime
+    && chown runtime:runtime /runtime/workspaces /runtime/logs
 
 WORKDIR /runtime
 COPY --from=build /src/target/release/agent-runtime /usr/local/bin/agent-runtime
@@ -60,6 +61,8 @@ FROM gcr.io/distroless/cc-debian12:nonroot AS broker
 LABEL org.opencontainers.image.source="https://github.com/CSUSTers/agent-runtime"
 
 COPY --from=build /src/target/release/agent-fetch-broker /usr/local/bin/agent-fetch-broker
+# A new volume at this path gets the owner of the directory.
+COPY --from=build --chown=10002:10001 --chmod=0700 /audit /var/log/agent-fetch
 
 USER 10002:10001
 ENTRYPOINT ["/usr/local/bin/agent-fetch-broker"]

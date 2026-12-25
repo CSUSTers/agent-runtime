@@ -222,6 +222,8 @@ fn syscall_probe(syscall: Option<&str>, trailing: Option<String>) -> anyhow::Res
                 std::ptr::null::<libc::siginfo_t>(),
             ),
             Some("clone3") => libc::syscall(libc::SYS_clone3, std::ptr::null::<u8>(), 0),
+            #[cfg(target_arch = "x86_64")]
+            Some("x32_getpid") => libc::syscall(libc::SYS_getpid | 0x4000_0000),
             _ => anyhow::bail!("invalid syscall name"),
         }
     };

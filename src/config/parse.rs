@@ -1,7 +1,11 @@
 use super::{ConfigError, ConfiguredSandboxMode, LandlockPolicy};
 use crate::fetch_auth::MIN_SIGNING_KEY_BYTES;
 use serde::Deserialize;
-use std::{fs, path::PathBuf, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +72,25 @@ pub(super) fn sandbox_config(
         };
     }
     Ok((mode, policy))
+}
+
+/// Reports all missing variables together. The operator would otherwise find them one by one.
+pub(crate) fn require_all(
+    get: &impl Fn(&str) -> Option<String>,
+    names: &[&str],
+) -> Result<(), ConfigError> {
+    let missing = names
+        .iter()
+        .copied()
+        .filter(|name| get(name).is_none_or(|value| value.trim().is_empty()))
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(ConfigError::new(format!(
+        "required and missing or blank: {}",
+        missing.join(", ")
+    )))
 }
 
 pub(crate) fn required_string(
@@ -178,22 +201,24 @@ where
 pub(crate) fn bounded_duration(
     get: &impl Fn(&str) -> Option<String>,
     name: &str,
-    maximum_ms: u64,
+    default: Duration,
+    maximum: Duration,
 ) -> Result<Duration, ConfigError> {
     Ok(Duration::from_millis(bounded_number(
-        get, name, maximum_ms, maximum_ms,
+        get,
+        name,
+        default.as_millis() as u64,
+        maximum.as_millis() as u64,
     )?))
 }
 
-pub(crate) fn load_signing_key(path: &PathBuf, owner: &str) -> Result<Vec<u8>, ConfigError> {
-    let key = std::fs::read(path).map_err(|_| {
-        ConfigError::new(format!(
-            "AGENT_FETCH_HMAC_KEY_FILE cannot be read at {owner} startup"
-        ))
-    })?;
+pub fn load_signing_key(variable: &str, path: &Path) -> Result<Vec<u8>, ConfigError> {
+    let file = format!("{variable}: {}", path.display());
+    let key = fs::read(path)
+        .map_err(|error| ConfigError::new(format!("{file} cannot be read: {error}")))?;
     if key.len() < MIN_SIGNING_KEY_BYTES {
         return Err(ConfigError::new(format!(
-            "AGENT_FETCH_HMAC_KEY_FILE must contain at least {MIN_SIGNING_KEY_BYTES} bytes"
+            "{file} must contain at least {MIN_SIGNING_KEY_BYTES} bytes"
         )));
     }
     Ok(key)
@@ -271,10 +296,13 @@ mod tests {
         let path = directory.path().join("fetch.key");
         fs::write(&path, [b'k'; 31]).unwrap();
         assert_eq!(
-            load_signing_key(&path, "runtime").unwrap_err().to_string(),
-            "AGENT_FETCH_HMAC_KEY_FILE must contain at least 32 bytes"
+            load_signing_key("VARIABLE", &path).unwrap_err().to_string(),
+            format!(
+                "VARIABLE: {} must contain at least 32 bytes",
+                path.display()
+            )
         );
         fs::write(&path, [b'k'; 32]).unwrap();
-        assert_eq!(load_signing_key(&path, "runtime").unwrap(), [b'k'; 32]);
+        assert_eq!(load_signing_key("VARIABLE", &path).unwrap(), [b'k'; 32]);
     }
 }

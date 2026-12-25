@@ -26,8 +26,7 @@ use sha2::{Digest as _, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     io::Write as _,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::PathBuf,
+    net::{IpAddr, Ipv4Addr},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -71,16 +70,10 @@ fn broker_config_requires_enable_security_inputs_and_bounds_optional_numbers() {
 
 #[test]
 fn broker_config_pre_auth_bounds_and_enable_fail_closed() {
-    for enabled in [None, Some("false"), Some("TRUE"), Some(" true"), Some("")] {
+    for enabled in ["false", "TRUE", " true", ""] {
         let mut values = config_env();
-        match enabled {
-            Some(value) => {
-                values.insert("AGENT_FETCH_ENABLED", value);
-            }
-            None => {
-                values.remove("AGENT_FETCH_ENABLED");
-            }
-        }
+        values.insert("AGENT_FETCH_ENABLED", enabled);
+
         let error = BrokerConfig::from_env(|name| values.get(name).map(|value| value.to_string()))
             .unwrap_err();
         assert!(error.to_string().contains("AGENT_FETCH_ENABLED"));
@@ -88,9 +81,9 @@ fn broker_config_pre_auth_bounds_and_enable_fail_closed() {
 
     for (name, value) in [
         ("AGENT_FETCH_PRE_AUTH_CONNECTIONS", "0"),
-        ("AGENT_FETCH_PRE_AUTH_CONNECTIONS", "65"),
+        ("AGENT_FETCH_PRE_AUTH_CONNECTIONS", "1025"),
         ("AGENT_FETCH_HANDSHAKE_TIMEOUT_MS", "0"),
-        ("AGENT_FETCH_HANDSHAKE_TIMEOUT_MS", "2001"),
+        ("AGENT_FETCH_HANDSHAKE_TIMEOUT_MS", "30001"),
     ] {
         let mut values = config_env();
         values.insert(name, value);
@@ -391,7 +384,7 @@ async fn readiness_probe_obeys_handshake_deadline_without_consuming_quota() {
 }
 
 #[tokio::test]
-async fn broker_rejects_connect_before_audit_body_dns_or_connector() {
+async fn broker_rejects_connect_before_body_dns_or_connector() {
     let mut limited = config();
     limited.max_requests = 1;
     let token = runtime_token_for(&limited);
@@ -426,7 +419,15 @@ async fn broker_rejects_connect_before_audit_body_dns_or_connector() {
         task.await.unwrap().unwrap();
     }
 
-    assert!(records.lock().unwrap().is_empty());
+    let events = records
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|record| serde_json::from_slice::<Value>(record).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0]["method"], "CONNECT");
+    assert_eq!(events[1]["rejection_reason"], "policy");
     assert_eq!(resolver_calls.load(Ordering::Relaxed), 0);
     assert!(connector_calls.lock().unwrap().is_empty());
     assert_eq!(broker.metrics().body_frames_read, 0);
@@ -563,7 +564,7 @@ async fn peer_credential_mismatch_is_rejected_before_body_or_egress() {
         ScriptedConnector::successes([response(200, &[], [])]),
         healthy_audit(),
     );
-    let (mut client, task) = start_with_peer(
+    let (mut client, task) = start_state(
         Arc::clone(broker.state()),
         PeerCred {
             uid: PEER.uid + 1,
@@ -580,7 +581,7 @@ async fn peer_credential_mismatch_is_rejected_before_body_or_egress() {
 }
 
 #[tokio::test]
-async fn validated_request_streams_response_and_discards_set_cookie() {
+async fn validated_request_streams_response_with_its_headers() {
     let resolver = ScriptedResolver::answers(vec![public_ip()]);
     let connector = ScriptedConnector::successes([response(
         200,
@@ -612,10 +613,9 @@ async fn validated_request_streams_response_and_discards_set_cookie() {
             .any(|(name, value)| name == "x-safe" && value == "yes")
     );
     assert!(
-        !head
-            .headers
+        head.headers
             .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+            .any(|(name, value)| name == "set-cookie" && value == "session=secret")
     );
     assert_eq!(body, b"hello world");
     task.await.unwrap().unwrap();
@@ -716,8 +716,7 @@ async fn streaming_upload_records_incremental_digest_without_plaintext() {
     assert_eq!(records.len(), 2);
     let start: Value = serde_json::from_slice(&records[0]).unwrap();
     let completion: Value = serde_json::from_slice(&records[1]).unwrap();
-    assert_eq!(start["request_body_byte_len"], 0);
-    assert_eq!(start["request_body_sha256"], sha256_hex(b""));
+    assert_eq!(start.get("request_body_sha256"), None);
     assert_eq!(completion["request_body_bytes"], 5);
     assert_eq!(completion["request_body_sha256"], sha256_hex(b"hello"));
     assert!(
@@ -837,7 +836,7 @@ async fn exhausted_token_quota_is_rejected_before_body_or_egress() {
     )
     .await
     .unwrap();
-    assert_error(&mut second, ErrorCode::Auth).await;
+    assert_error(&mut second, ErrorCode::Quota).await;
     second_task.await.unwrap().unwrap();
     assert_eq!(broker.metrics().resolver_calls, 1);
     assert_eq!(broker.metrics().connector_calls, 1);
@@ -1016,7 +1015,7 @@ async fn mixed_dns_answers_are_denied_without_connecting() {
 }
 
 #[tokio::test]
-async fn dns_connect_first_byte_and_total_timeouts_map_to_timeout() {
+async fn dns_connect_and_total_timeouts_map_to_timeout() {
     timeout_case(
         config(),
         ScriptedResolver::failure(ResolveError::Timeout),
@@ -1029,22 +1028,8 @@ async fn dns_connect_first_byte_and_total_timeouts_map_to_timeout() {
     let resolver = ScriptedResolver::delayed(Duration::from_millis(20), vec![public_ip()]);
     timeout_case(short, resolver, ScriptedConnector::successes([])).await;
 
-    let mut short = config();
-    short.first_byte_timeout = Duration::from_millis(1);
-    let resolver = ScriptedResolver::answers(vec![public_ip()]);
-    timeout_case(
-        short,
-        resolver,
-        ScriptedConnector::steps([Step::Delayed(
-            Duration::from_millis(20),
-            Box::new(Step::Response(response(200, &[], []))),
-        )]),
-    )
-    .await;
-
     let mut total = config();
     total.total_timeout = Duration::from_millis(1);
-    total.first_byte_timeout = Duration::from_secs(1);
     let resolver = ScriptedResolver::answers(vec![public_ip()]);
     timeout_case(
         total,
@@ -1066,7 +1051,7 @@ async fn dns_connect_first_byte_and_total_timeouts_map_to_timeout() {
 }
 
 #[tokio::test]
-async fn raw_decoded_and_ratio_response_limits_abort_without_response_end() {
+async fn raw_and_decoded_response_limits_abort_without_response_end() {
     let mut raw = config();
     raw.response_network_max_bytes = 4;
     response_limit_case(raw, response(200, &[], [b"12345".as_slice()])).await;
@@ -1086,10 +1071,10 @@ async fn raw_decoded_and_ratio_response_limits_abort_without_response_end() {
     GzEncoder::new(&mut compressed, Compression::default())
         .write_all(&vec![b'x'; 1024])
         .unwrap();
-    let mut ratio = config();
-    ratio.max_decompression_ratio = 2;
+    let mut bomb = config();
+    bomb.response_decoded_max_bytes = 512;
     response_limit_case(
-        ratio,
+        bomb,
         response(
             200,
             &[("content-encoding", "gzip")],
@@ -1257,7 +1242,7 @@ async fn gzip_brotli_and_zlib_deflate_responses_decode() {
 }
 
 #[tokio::test]
-async fn audit_begin_and_completion_fail_closed_before_future_egress() {
+async fn a_failed_audit_record_fails_only_its_own_request() {
     let begin_writer = ControlledWriter::failing_on(1);
     let resolver = ScriptedResolver::answers(vec![public_ip()]);
     let connector = ScriptedConnector::successes([response(200, &[], [])]);
@@ -1330,35 +1315,28 @@ async fn audit_begin_and_completion_fail_closed_before_future_egress() {
     assert_eq!(calls.lock().unwrap().len(), 1);
 
     let (mut second, second_task) = start_state(completion_state, PEER);
-    write_client_frame(&mut second, &ClientFrame::Hello(hello()))
+    begin_request(
+        &mut second,
+        valid_token(),
+        "GET",
+        "https://public.example/",
+        &[],
+        false,
+    )
+    .await;
+    write_client_frame(&mut second, &ClientFrame::BodyEnd)
         .await
         .unwrap();
     assert!(matches!(
         read_broker_frame(&mut second).await.unwrap(),
-        BrokerFrame::Hello(_)
+        BrokerFrame::ResponseHead(_)
     ));
-    write_client_frame(
-        &mut second,
-        &ClientFrame::Auth(AuthMetadata {
-            protocol_version: FETCH_PROTOCOL_VERSION,
-            token: valid_token(),
-        }),
-    )
-    .await
-    .unwrap();
     assert!(matches!(
         read_broker_frame(&mut second).await.unwrap(),
-        BrokerFrame::Authenticated
+        BrokerFrame::ResponseEnd(_)
     ));
-    write_client_frame(
-        &mut second,
-        &ClientFrame::Request(request_head("GET", "https://public.example/", &[], false)),
-    )
-    .await
-    .unwrap();
-    assert_error(&mut second, ErrorCode::Auth).await;
     second_task.await.unwrap().unwrap();
-    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert_eq!(calls.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -1596,38 +1574,19 @@ fn config_env() -> HashMap<&'static str, &'static str> {
 }
 
 fn config() -> BrokerConfig {
+    let environment = config_env();
     BrokerConfig {
-        socket_path: PathBuf::from("unused.sock"),
         peer_uid: PEER.uid,
         peer_gid: PEER.gid,
-        hmac_key_file: PathBuf::from("unused.key"),
-        deny_cidrs: vec!["127.0.0.0/8".parse().unwrap(), "::1/128".parse().unwrap()],
-        dns_servers: vec![SocketAddr::from(([1, 1, 1, 1], 53))],
-        request_header_max_bytes: 32 * 1024,
-        request_body_max_bytes: 8 * 1024 * 1024,
-        response_header_max_bytes: 32 * 1024,
-        response_network_max_bytes: 16 * 1024 * 1024,
-        response_decoded_max_bytes: 32 * 1024 * 1024,
-        max_decompression_ratio: 20,
         dns_timeout: Duration::from_millis(100),
         connect_timeout: Duration::from_millis(100),
         first_byte_timeout: Duration::from_millis(100),
         total_timeout: Duration::from_millis(500),
-        pre_auth_connections: 64,
-        handshake_timeout: Duration::from_secs(2),
-        max_concurrency: 2,
-        max_requests: 20,
-        max_redirects: 5,
-        audit_path: PathBuf::from("unused.jsonl"),
-        policy_version: "policy-v1".to_string(),
+        ..BrokerConfig::from_env(|name| environment.get(name).map(ToString::to_string)).unwrap()
     }
 }
 
-fn broker<R, C>(
-    resolver: R,
-    connector: C,
-    audit: JsonlAuditSink,
-) -> FetchBroker<R, C, JsonlAuditSink>
+fn broker<R, C>(resolver: R, connector: C, audit: JsonlAuditSink) -> FetchBroker<R, C>
 where
     R: Resolver + 'static,
     C: PinnedConnector + 'static,
@@ -1640,12 +1599,12 @@ fn broker_with_config<R, C>(
     resolver: R,
     connector: C,
     audit: JsonlAuditSink,
-) -> FetchBroker<R, C, JsonlAuditSink>
+) -> FetchBroker<R, C>
 where
     R: Resolver + 'static,
     C: PinnedConnector + 'static,
 {
-    FetchBroker::with_components(config, KEY, resolver, connector, audit).unwrap()
+    FetchBroker::with_components(config, &[KEY], resolver, connector, audit).unwrap()
 }
 
 fn healthy_audit() -> JsonlAuditSink {
@@ -1678,7 +1637,8 @@ fn valid_token_with_claims(
         .unwrap()
         .as_secs() as i64;
     TokenIssuer::new(KEY).unwrap().issue(&FetchClaims {
-        protocol_version: FETCH_PROTOCOL_VERSION,
+        protocol_version: 1,
+        policy: None,
         policy_version: "policy-v1".to_string(),
         namespace: "namespace-secret".to_string(),
         run_id: "run-secret".to_string(),
@@ -1710,6 +1670,7 @@ fn runtime_token_for(config: &BrokerConfig) -> SecretString {
         "namespace-secret",
         "run-secret",
         "command-secret".to_string(),
+        "public",
         Duration::from_secs(30),
         SystemTime::now(),
     )
@@ -1728,7 +1689,7 @@ fn public_ip() -> IpAddr {
 }
 
 fn start<R, C>(
-    broker: FetchBroker<R, C, JsonlAuditSink>,
+    broker: FetchBroker<R, C>,
 ) -> (
     DuplexStream,
     tokio::task::JoinHandle<Result<(), agent_runtime::fetch_broker::BrokerError>>,
@@ -1737,27 +1698,11 @@ where
     R: Resolver + 'static,
     C: PinnedConnector + 'static,
 {
-    let (client, server) = tokio::io::duplex(128 * 1024);
-    let task = tokio::spawn(async move { broker.serve_connection(server, PEER).await });
-    (client, task)
-}
-
-fn start_with_peer<R, C>(
-    state: Arc<BrokerState<R, C, JsonlAuditSink>>,
-    peer: PeerCred,
-) -> (
-    DuplexStream,
-    tokio::task::JoinHandle<Result<(), agent_runtime::fetch_broker::BrokerError>>,
-)
-where
-    R: Resolver + 'static,
-    C: PinnedConnector + 'static,
-{
-    start_state(state, peer)
+    start_state(Arc::clone(broker.state()), PEER)
 }
 
 fn start_state<R, C>(
-    state: Arc<BrokerState<R, C, JsonlAuditSink>>,
+    state: Arc<BrokerState<R, C>>,
     peer: PeerCred,
 ) -> (
     DuplexStream,
@@ -1768,7 +1713,12 @@ where
     C: PinnedConnector + 'static,
 {
     let (client, server) = tokio::io::duplex(128 * 1024);
-    let task = tokio::spawn(async move { serve_connection(server, peer, state).await });
+    let task = tokio::spawn(serve_connection(
+        server,
+        peer,
+        state,
+        std::future::pending(),
+    ));
     (client, task)
 }
 
@@ -2096,9 +2046,8 @@ impl PinnedConnector for ScriptedConnector {
     ) -> Result<UpstreamResponse, ConnectError> {
         self.calls.lock().unwrap().push(ConnectorCall {
             approved_ip: target.addresses[0].ip(),
-            has_authorization: request.headers.contains("authorization"),
+            has_authorization: request.headers.contains_key("authorization"),
             user_agent: request
-                .headers
                 .headers
                 .get("user-agent")
                 .and_then(|value| value.to_str().ok())

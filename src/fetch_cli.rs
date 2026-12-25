@@ -11,8 +11,11 @@ use serde_json::Value;
 use std::{fmt, path::PathBuf, time::Duration};
 
 pub use client::run_fetch;
+#[cfg(target_os = "linux")]
+pub use client::run_proxy;
 
-pub const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// Applies unless the runtime passes another limit to the command.
+pub const MAX_REQUEST_BODY_BYTES: usize = crate::fetch_limits::DEFAULT_REQUEST_BYTES as usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]

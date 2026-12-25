@@ -1,10 +1,5 @@
 use super::*;
 
-async fn get(app: &Router, path: &str) -> (StatusCode, serde_json::Value) {
-    let response = app.clone().oneshot(get_request(path)).await.unwrap();
-    (response.status(), error_body(response).await)
-}
-
 #[tokio::test]
 async fn health_and_readiness_need_no_token_and_tell_no_reason() {
     let mut state = test_state();

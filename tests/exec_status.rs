@@ -19,7 +19,7 @@ async fn helper_status_requires_ready_before_clean_eof_and_accepts_failures() {
             .unwrap(),
         ExecStartupOutcome::TargetExecSucceeded
     );
-    let mut reader = &[1, 2, 0, 0, 1, 1, 10, 2][..];
+    let mut reader = &[1, 2, 0, 0, 1, 1, 9, 2][..];
     assert_eq!(
         await_exec_status(&mut reader, EXEC_STARTUP_TIMEOUT)
             .await
@@ -54,11 +54,11 @@ async fn helper_status_rejects_malformed_truncated_multiple_and_timeout() {
     for payload in [
         vec![0xa7],
         vec![1, 2, 0, 1],
-        vec![1, 2, 0, 0, 1, 1, 10],
+        vec![1, 2, 0, 0, 1, 1, 9],
         vec![1, 2, 0, 0, 1, 2, 0, 0],
-        vec![1, 2, 0, 0, 1, 1, 9, 0],
-        vec![1, 2, 0, 0, 1, 1, 10, 0, 0],
-        vec![1, 1, 3, 0, 1, 1, 10, 0],
+        vec![1, 2, 0, 0, 1, 1, 8, 0],
+        vec![1, 2, 0, 0, 1, 1, 9, 0, 0],
+        vec![1, 1, 3, 0, 1, 1, 9, 0],
         record[..3].to_vec(),
         [record.as_slice(), &[0]].concat(),
     ] {

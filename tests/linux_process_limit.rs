@@ -1,6 +1,9 @@
 //! The limit for processes counts for all commands together.
 #![cfg(target_os = "linux")]
 
+#[path = "support/sandbox.rs"]
+mod sandbox;
+
 use agent_runtime::{
     config::LandlockPolicy,
     exec::{
@@ -9,7 +12,7 @@ use agent_runtime::{
     },
     sandbox::namespace::ensure_anchored_jail_dir,
 };
-use std::{fs, io::Write as _, path::Path, process::Command, time::Duration};
+use std::{fs, path::Path, process::Command, time::Duration};
 
 const HELPER: &str = env!("CARGO_BIN_EXE_agent-runtime-exec");
 const NESTED: &str = "TEST_IN_NEW_USER_NAMESPACE";
@@ -66,7 +69,7 @@ async fn start_command(root: &Path, name: &str) -> (SpawnedExecHelper, usize) {
             ..RlimitSpec::approved_defaults()
         },
     };
-    let mut command = spawn_exec_helper(Path::new(HELPER), &spec).unwrap();
+    let mut command = spawn_exec_helper(Path::new(HELPER), &spec).await.unwrap();
     assert_eq!(
         command.wait_for_startup().await.unwrap(),
         ExecStartupOutcome::TargetExecSucceeded
@@ -87,22 +90,13 @@ async fn start_command(root: &Path, name: &str) -> (SpawnedExecHelper, usize) {
 #[tokio::test]
 async fn process_limit_counts_for_all_commands_together() {
     if std::env::var_os(NESTED).is_none() {
-        // The other processes of this user do not count in a new user namespace.
-        let in_namespace = |program: &Path| {
-            let mut command = Command::new("unshare");
-            command.args(["--user", "--map-current-user"]).arg(program);
-            command
-        };
-        let available = in_namespace(Path::new("true")).output();
-        if !available.is_ok_and(|output| output.status.success()) {
-            assert!(
-                std::env::var_os("AGENT_RUNTIME_TEST_REQUIRE_NAMESPACE").is_none(),
-                "unshare does not work"
-            );
-            let _ = writeln!(std::io::stderr(), "SKIP: unshare does not work");
+        if !sandbox::namespace_available() {
             return;
         }
-        let output = in_namespace(&std::env::current_exe().unwrap())
+        // The other processes of this user do not count in a new user namespace.
+        let output = Command::new("unshare")
+            .args(["--user", "--map-current-user"])
+            .arg(std::env::current_exe().unwrap())
             .args(["--exact", "process_limit_counts_for_all_commands_together"])
             .env(NESTED, "1")
             .output()
@@ -118,11 +112,8 @@ async fn process_limit_counts_for_all_commands_together() {
     let root = root.path();
     fs::create_dir(root.join("workspace")).unwrap();
     fs::write(root.join("cgroup.procs"), "").unwrap();
-    fs::copy(
-        std::env::current_exe().unwrap(),
-        root.join("workspace/program"),
-    )
-    .unwrap();
+    let program = std::env::current_exe().unwrap();
+    sandbox::copy_program(&program, &root.join("workspace/program"));
 
     let (first, first_count) = start_command(root, "first").await;
     let (second, second_count) = start_command(root, "second").await;

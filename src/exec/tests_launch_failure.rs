@@ -5,6 +5,7 @@ use super::{
 use crate::{
     cgroup::{CgroupConfig, CommandIdentity, CommandLimits},
     runtime_fetch_proxy::RuntimeFetchProxy,
+    tests::sandbox_support::write_script,
     workspace_budget::WorkspaceBudget,
 };
 use std::time::Duration;
@@ -25,9 +26,7 @@ pub(super) async fn failed_launch_leaves_nothing_behind(helper: &str) {
     let proxy = RuntimeFetchProxy::disabled(WorkspaceBudget::new(workspace.path(), 1024).unwrap());
     let timeout = Duration::from_secs(1);
     let launch = proxy
-        .bind_command("ns", "run", "cmd".to_string(), timeout, supervisor.health())
-        .unwrap()
-        .into_launch(proxy.shell_environment())
+        .bind_command("ns", "run", "cmd".to_string(), timeout)
         .unwrap();
     let identity = CommandIdentity::new("ns", "run", "cmd");
     let cgroup = root.path().join(identity.cgroup_name());
@@ -56,18 +55,14 @@ pub(super) async fn failed_launch_leaves_nothing_behind(helper: &str) {
     assert!(result.is_err(), "{helper}");
     assert!(!supervisor.health().is_ready(), "{helper}");
     assert!(!cgroup.exists(), "{helper}");
-    assert_eq!(proxy.active_binding_count().unwrap(), 0);
     assert_eq!(supervisor.inner.leftovers.len(), 0);
 }
 
 #[tokio::test(start_paused = true)]
 async fn launcher_that_does_not_read_its_config_is_killed() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let fixture = tempfile::tempdir().unwrap();
     let helper = fixture.path().join("helper");
-    std::fs::write(&helper, "#!/bin/sh\nexec sleep 1000\n").unwrap();
-    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    write_script(&helper, "#!/bin/sh\nexec sleep 1000\n");
     let root = tempfile::tempdir().unwrap();
     let supervisor = CommandSupervisor::test_production(fixture_cgroups(root.path()), helper);
     // More than the pipe holds.

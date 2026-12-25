@@ -2,12 +2,6 @@ use super::*;
 
 const TOKEN: &str = "Bearer secret";
 
-fn protected_app() -> Router {
-    let mut state = test_state();
-    state.auth = RuntimeAuth::Token(SecretString::new("secret"));
-    app(state)
-}
-
 async fn send(app: &Router, mut request: Request<Body>, token: &'static str) -> StatusCode {
     request
         .headers_mut()
@@ -80,6 +74,25 @@ async fn metrics_count_requests_that_never_reach_a_handler() {
 }
 
 #[tokio::test]
+async fn metrics_do_not_count_commands_that_never_ran() {
+    let mut state = test_state();
+    let supervisor = CommandSupervisor::test_direct_with_failure(exec::ExecStatusRecord {
+        stage: exec::ExecInitStage::WorkingDirectory,
+        errno: 2,
+    });
+    state.bash_health = supervisor.health();
+    state.command_supervisor = Some(supervisor);
+    let app = app(state);
+    for path in ["/v1/bash", "/v1/exec"] {
+        let (_, body) = call(&app, path, json!({"command": "exit 0"})).await;
+        assert_eq!(body["code"], "path_not_found");
+    }
+    let text = scrape(&app).await;
+    assert!(!text.contains("agent_runtime_commands_total{"), "{text}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn metrics_report_commands_and_workspace_use() {
     let app = protected_app();
     assert_samples(
@@ -91,22 +104,12 @@ async fn metrics_report_commands_and_workspace_use() {
         ],
     );
     for (command, timeout) in [("exit 3", "5s"), ("exit 0", "5s"), ("sleep 5", "20ms")] {
-        let request = request_with_json(
-            "/v1/bash",
-            json!({
-                "namespace": "ns",
-                "run_id": "run",
-                "command": command,
-                "timeout": timeout,
-            }),
-        );
-        send(&app, request, TOKEN).await;
+        let body = json!({"command": command, "timeout": timeout});
+        send(&app, request_in_ns("/v1/bash", body), TOKEN).await;
     }
     for content in ["first", "longer text"] {
-        let request = request_with_json(
-            "/v1/write",
-            json!({"namespace": "ns", "run_id": "run", "path": "a.txt", "content": content}),
-        );
+        let body = json!({"path": "a.txt", "content": content});
+        let request = request_in_ns("/v1/write", body);
         assert_eq!(send(&app, request, TOKEN).await, StatusCode::OK);
     }
     assert_samples(

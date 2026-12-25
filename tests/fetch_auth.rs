@@ -1,15 +1,16 @@
 use agent_runtime::fetch_auth::{
-    AuthErrorKind, BrokerAuthCaps, CommandIdentity, FetchClaims, QuotaErrorKind, QuotaRegistry,
-    TokenIssuer, TokenVerifier,
+    AuthErrorKind, BrokerAuthCaps, CommandIdentity, EffectiveLimits, FetchClaims, QuotaErrorKind,
+    QuotaRegistry, TokenIssuer, TokenVerifier,
 };
-use agent_runtime::fetch_protocol::{FETCH_PROTOCOL_VERSION, SecretString};
+use agent_runtime::fetch_protocol::SecretString;
 use std::time::{Duration, UNIX_EPOCH};
 
 const SIGNING_KEY: &[u8] = b"a sufficiently long test signing key";
 
 fn claims() -> FetchClaims {
     FetchClaims {
-        protocol_version: FETCH_PROTOCOL_VERSION,
+        protocol_version: 1,
+        policy: None,
         policy_version: "policy-v1".to_string(),
         namespace: "namespace-a".to_string(),
         run_id: "run-a".to_string(),
@@ -25,12 +26,13 @@ fn claims() -> FetchClaims {
 
 fn caps() -> BrokerAuthCaps {
     BrokerAuthCaps {
-        protocol_version: FETCH_PROTOCOL_VERSION,
         policy_version: "policy-v1".to_string(),
-        max_concurrency: 2,
-        max_requests: 20,
-        max_request_bytes: 8 * 1024 * 1024,
-        max_response_bytes: 32 * 1024 * 1024,
+        limits: EffectiveLimits {
+            max_concurrency: 2,
+            max_requests: 20,
+            max_request_bytes: 8 * 1024 * 1024,
+            max_response_bytes: 32 * 1024 * 1024,
+        },
         max_future_iat: Duration::from_secs(5),
     }
 }
@@ -109,7 +111,7 @@ fn future_issued_at_is_rejected() {
 fn protocol_and_policy_mismatches_are_rejected() {
     let issuer = TokenIssuer::new(SIGNING_KEY).unwrap();
     let mut protocol_mismatch = claims();
-    protocol_mismatch.protocol_version += 1;
+    protocol_mismatch.protocol_version = 3;
     let error = verifier()
         .verify(&issuer.issue(&protocol_mismatch), at(1_001))
         .unwrap_err();
@@ -124,7 +126,29 @@ fn protocol_and_policy_mismatches_are_rejected() {
 }
 
 #[test]
-fn claims_above_each_broker_cap_are_rejected() {
+fn a_token_with_a_policy_needs_the_second_version() {
+    let issuer = TokenIssuer::new(SIGNING_KEY).unwrap();
+    let verify = |version, policy: Option<&str>| {
+        let mut claims = claims();
+        claims.protocol_version = version;
+        claims.policy = policy.map(ToString::to_string);
+        let verified = verifier().verify(&issuer.issue(&claims), at(1_001));
+        verified
+            .map(|verified| verified.policy)
+            .map_err(|error| error.kind())
+    };
+    assert_eq!(verify(1, None).unwrap(), "public");
+    assert_eq!(verify(2, Some("github")).unwrap(), "github");
+    // An older broker would allow everything if it accepted this one.
+    assert_eq!(
+        verify(1, Some("github")),
+        Err(AuthErrorKind::MalformedToken)
+    );
+    assert_eq!(verify(2, None), Err(AuthErrorKind::MalformedToken));
+}
+
+#[test]
+fn each_claim_above_a_broker_cap_is_lowered_to_it() {
     let issuer = TokenIssuer::new(SIGNING_KEY).unwrap();
     let mut over_concurrency = claims();
     over_concurrency.max_concurrency = 3;
@@ -141,10 +165,10 @@ fn claims_above_each_broker_cap_are_rejected() {
         over_request_bytes,
         over_response_bytes,
     ] {
-        let error = verifier()
+        let verified = verifier()
             .verify(&issuer.issue(&oversized), at(1_001))
-            .unwrap_err();
-        assert_eq!(error.kind(), AuthErrorKind::ClaimsExceedBrokerCaps);
+            .unwrap();
+        assert_eq!(verified.effective_limits, caps().limits);
     }
 }
 

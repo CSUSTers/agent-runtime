@@ -296,6 +296,30 @@ fn second_runtime_does_not_touch_the_files_of_the_first() {
 }
 
 #[test]
+fn second_runtime_takes_over_when_the_first_has_ended() {
+    let (root, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let root = root.path();
+    let mut first = Runtime::start(root, files.path(), "60");
+    let content = br#"{"namespace":"ns","run_id":"run","path":"file","content":"text"}"#;
+    assert!(first.call("/v1/write", content).contains("200 OK"));
+    let unused = files_below(&root.join(".runtime-meta")).remove(0);
+    fs::File::open(&unused)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(1000))
+        .unwrap();
+
+    let ttl = [("AGENT_RUNTIME_WORKSPACE_TTL_SECS", "600")];
+    let second = Runtime::start_with(root, files.path(), &ttl);
+    assert!(second.log().contains("another runtime"));
+    assert!(unused.exists());
+    first.terminate();
+    wait_until("the unused workspace is deleted", || !unused.exists());
+    let mut third = Runtime::start(root, files.path(), "60");
+    assert!(third.log().contains("another runtime"));
+    third.terminate();
+}
+
+#[test]
 fn stop_does_not_wait_for_a_stalled_upload() {
     let (root, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let mut runtime = Runtime::start(root.path(), files.path(), "60");

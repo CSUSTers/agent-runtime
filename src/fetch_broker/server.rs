@@ -3,15 +3,16 @@ use super::{
     admission::PreAuthAdmission, session,
 };
 use crate::{
-    audit::{AuditError, AuditSink, JsonlAuditSink},
-    fetch_auth::{ProbeAuthenticator, QuotaRegistry, TokenVerifier},
+    audit::JsonlAuditSink,
+    fetch_auth::{AuthError, ProbeAuthenticator, QuotaRegistry, TokenVerifier},
     fetch_policy::{HeaderPolicy, RedirectPolicy, TargetPolicy},
 };
 use std::{
     fmt,
+    path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -65,50 +66,64 @@ impl BrokerMetrics {
     }
 }
 
-pub struct BrokerState<R, C, A> {
+pub(crate) struct BrokerKey {
+    pub(crate) verifier: TokenVerifier,
+    pub(crate) probe_authenticator: ProbeAuthenticator,
+}
+
+pub struct BrokerState<R, C> {
     pub(crate) config: BrokerConfig,
     pub(crate) resolver: R,
     pub(crate) connector: C,
-    pub(crate) audit: A,
-    pub(crate) verifier: TokenVerifier,
-    pub(crate) probe_authenticator: ProbeAuthenticator,
+    pub(crate) audit: JsonlAuditSink,
+    /// The current key and perhaps the previous one.
+    pub(crate) keys: Vec<BrokerKey>,
     pub(crate) quotas: QuotaRegistry,
     pub(crate) targets: TargetPolicy,
     pub(crate) headers: HeaderPolicy,
     pub(crate) redirects: RedirectPolicy,
     pub(crate) metrics: BrokerMetrics,
     pre_auth: Arc<Semaphore>,
+    pub(crate) sessions: Semaphore,
+    pub(crate) lower_limits_logged: AtomicBool,
     pub(crate) shutdown: CancellationToken,
 }
 
-impl<R, C, A> BrokerState<R, C, A> {
+impl<R, C> BrokerState<R, C> {
     pub fn new(
         config: BrokerConfig,
-        signing_key: impl AsRef<[u8]>,
+        signing_keys: &[&[u8]],
         resolver: R,
         connector: C,
-        audit: A,
+        audit: JsonlAuditSink,
     ) -> Result<Self, BrokerError> {
         let policy = config.policy_config();
-        let signing_key = signing_key.as_ref();
-        let verifier = TokenVerifier::new(signing_key, config.auth_caps())
-            .map_err(|_| BrokerError::Configuration("broker signing key is invalid"))?;
-        let probe_authenticator = ProbeAuthenticator::new(signing_key)
+        let keys = signing_keys
+            .iter()
+            .map(|key| {
+                Ok(BrokerKey {
+                    verifier: TokenVerifier::new(key, config.auth_caps())?,
+                    probe_authenticator: ProbeAuthenticator::new(key)?,
+                })
+            })
+            .collect::<Result<_, AuthError>>()
             .map_err(|_| BrokerError::Configuration("broker signing key is invalid"))?;
         let pre_auth = Arc::new(Semaphore::new(config.pre_auth_connections));
+        let sessions = Semaphore::new(config.max_sessions);
         Ok(Self {
             config,
             resolver,
             connector,
             audit,
-            verifier,
-            probe_authenticator,
+            keys,
             quotas: QuotaRegistry::new(Duration::from_secs(60)),
             targets: TargetPolicy::new(policy.clone()),
-            headers: HeaderPolicy::new(policy.clone()),
-            redirects: RedirectPolicy::new(policy),
+            redirects: RedirectPolicy::new(&policy),
+            headers: HeaderPolicy::new(policy),
             metrics: BrokerMetrics::default(),
             pre_auth,
+            sessions,
+            lower_limits_logged: AtomicBool::new(false),
             shutdown: CancellationToken::new(),
         })
     }
@@ -123,22 +138,22 @@ impl<R, C, A> BrokerState<R, C, A> {
     }
 }
 
-pub struct FetchBroker<R = DedicatedResolver, C = PinnedHttpClient, A = JsonlAuditSink> {
-    state: Arc<BrokerState<R, C, A>>,
+pub struct FetchBroker<R = DedicatedResolver, C = PinnedHttpClient> {
+    state: Arc<BrokerState<R, C>>,
 }
 
-impl<R, C, A> FetchBroker<R, C, A> {
+impl<R, C> FetchBroker<R, C> {
     pub fn with_components(
         config: BrokerConfig,
-        signing_key: impl AsRef<[u8]>,
+        signing_keys: &[&[u8]],
         resolver: R,
         connector: C,
-        audit: A,
+        audit: JsonlAuditSink,
     ) -> Result<Self, BrokerError> {
         Ok(Self {
             state: Arc::new(BrokerState::new(
                 config,
-                signing_key,
+                signing_keys,
                 resolver,
                 connector,
                 audit,
@@ -150,24 +165,16 @@ impl<R, C, A> FetchBroker<R, C, A> {
         self.state.metrics.snapshot()
     }
 
-    pub fn state(&self) -> &Arc<BrokerState<R, C, A>> {
+    pub fn state(&self) -> &Arc<BrokerState<R, C>> {
         &self.state
     }
 }
 
-impl<R, C, A> FetchBroker<R, C, A>
+impl<R, C> FetchBroker<R, C>
 where
     R: Resolver + 'static,
     C: PinnedConnector + 'static,
-    A: AuditSink + 'static,
 {
-    pub async fn serve_connection<S>(&self, stream: S, peer: PeerCred) -> Result<(), BrokerError>
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send,
-    {
-        serve_connection(stream, peer, Arc::clone(&self.state)).await
-    }
-
     #[cfg(target_os = "linux")]
     pub async fn serve(&self) -> Result<(), BrokerError> {
         use tokio::{
@@ -176,18 +183,37 @@ where
             task::JoinSet,
         };
 
-        prepare_socket_path(&self.state.config.socket_path)?;
-        let listener =
-            UnixListener::bind(&self.state.config.socket_path).map_err(BrokerError::Io)?;
-        set_socket_permissions(&self.state.config.socket_path, self.state.config.peer_gid)?;
-        let _socket = OwnedSocket::capture(&self.state.config.socket_path)?;
+        // First, because a signal can come as soon as others see the socket.
         let mut terminate = signal(SignalKind::terminate()).map_err(BrokerError::Io)?;
         let mut interrupt = signal(SignalKind::interrupt()).map_err(BrokerError::Io)?;
+        let socket_path = &self.state.config.socket_path;
+        prepare_socket_path(socket_path)?;
+        let listener = UnixListener::bind(socket_path)
+            .map_err(|error| BrokerError::path("create the socket", socket_path, error))?;
+        set_socket_permissions(socket_path, self.state.config.peer_gid)?;
+        let _socket = OwnedSocket::capture(socket_path)?;
+        let policies = self.state.config.policies.keys();
+        let policies = policies.map(String::as_str).collect::<Vec<_>>();
+        super::log::line(format_args!(
+            "version {} listens on {}, policy version {}, policies: {}, limits: {}",
+            env!("CARGO_PKG_VERSION"),
+            socket_path.display(),
+            self.state.config.policy_version,
+            policies.join(" "),
+            self.state.config.auth_caps().limits,
+        ));
+        if let Some(path) = &self.state.config.hmac_previous_key_file {
+            super::log::line(format_args!(
+                "also accepts the previous key in {}, remove AGENT_FETCH_HMAC_PREVIOUS_KEY_FILE \
+                 when every runtime has the new key",
+                path.display()
+            ));
+        }
         let mut connections = JoinSet::new();
         let mut counter_report = tokio::time::interval(COUNTER_REPORT_INTERVAL);
         let mut reported = BrokerMetricsSnapshot::default();
         loop {
-            let mut stream = tokio::select! {
+            let stream = tokio::select! {
                 _ = terminate.recv() => break,
                 _ = interrupt.recv() => break,
                 _ = counter_report.tick() => {
@@ -198,34 +224,28 @@ where
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => stream,
                     Err(error) => {
-                        eprintln!("agent-fetch-broker: accept failed: {error}");
+                        super::log::event("cannot accept a connection", error);
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
                 },
             };
-            let accepted_at = Instant::now();
-            let Some(admission) = self.state.admit_pre_auth(accepted_at) else {
-                let _ = stream.shutdown().await;
-                continue;
-            };
-            let raw_peer = match stream.peer_cred() {
-                Ok(peer) => peer,
-                Err(error) => {
-                    eprintln!("agent-fetch-broker: peer_cred failed: {error}");
-                    let _ = stream.shutdown().await;
-                    continue;
-                }
-            };
-            let peer = PeerCred {
-                uid: raw_peer.uid(),
-                gid: raw_peer.gid(),
-            };
-            let state = Arc::clone(&self.state);
+            let connection = stream.peer_cred().and_then(|peer| {
+                let peer = PeerCred {
+                    uid: peer.uid(),
+                    gid: peer.gid(),
+                };
+                let closed = peer_closed(&stream)?;
+                let state = Arc::clone(&self.state);
+                Ok(serve_connection(stream, peer, state, closed))
+            });
             connections.spawn(async move {
-                if let Err(error) = session::serve_connection(stream, peer, state, admission).await
-                {
-                    eprintln!("agent-fetch-broker: connection failed: {error}");
+                let result = match connection {
+                    Ok(connection) => connection.await,
+                    Err(error) => Err(BrokerError::Io(error)),
+                };
+                if let Err(error) = result {
+                    super::log::event("connection failed", error);
                 }
             });
         }
@@ -251,61 +271,106 @@ where
         let current = self.metrics();
         if current != *reported {
             let counters = serde_json::to_string(&current).expect("numbers are valid JSON");
-            eprintln!("agent-fetch-broker: counters {counters}");
+            super::log::line(format_args!("counters {counters}"));
             *reported = current;
         }
     }
 }
 
-impl FetchBroker<DedicatedResolver, PinnedHttpClient, JsonlAuditSink> {
+impl FetchBroker<DedicatedResolver, PinnedHttpClient> {
     pub async fn from_config(config: BrokerConfig) -> Result<Self, BrokerError> {
         let resolver = DedicatedResolver::new(&config.dns_servers, config.dns_timeout)
             .map_err(|_| BrokerError::Configuration("broker DNS initialization failed"))?;
-        let mut key = config.load_signing_key().map_err(BrokerError::Config)?;
-        let connector = PinnedHttpClient::new(config.connect_timeout);
-        let audit = JsonlAuditSink::open(&config.audit_path)
-            .await
-            .map_err(BrokerError::Audit)?;
-        let broker = Self::with_components(config, &key, resolver, connector, audit);
-        key.zeroize();
+        let mut keys = config.load_signing_keys().map_err(BrokerError::Config)?;
+        let connector = PinnedHttpClient::new(config.connect_timeout, config.first_byte_timeout);
+        let audit = JsonlAuditSink::open(
+            &config.audit_path,
+            config.audit_max_bytes,
+            config.audit_max_files,
+        )
+        .map_err(|error| BrokerError::path("open the audit file", &config.audit_path, error))?;
+        let key_refs = keys.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let broker = Self::with_components(config, &key_refs, resolver, connector, audit);
+        keys.zeroize();
         broker
     }
 }
 
-pub async fn serve_connection<S, R, C, A>(
+/// Admits the connection before the returned future runs, so that connections get the free places
+/// in their order. `closed` ends when the peer has closed the connection.
+pub fn serve_connection<S, R, C>(
     mut stream: S,
     peer: PeerCred,
-    state: Arc<BrokerState<R, C, A>>,
-) -> Result<(), BrokerError>
+    state: Arc<BrokerState<R, C>>,
+    closed: impl Future<Output = ()> + Send,
+) -> impl Future<Output = Result<(), BrokerError>> + Send
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     R: Resolver + 'static,
     C: PinnedConnector + 'static,
-    A: AuditSink + 'static,
 {
-    let accepted_at = Instant::now();
-    let Some(admission) = state.admit_pre_auth(accepted_at) else {
-        let _ = stream.shutdown().await;
-        return Ok(());
-    };
-    session::serve_connection(stream, peer, state, admission).await
+    let admission = state.admit_pre_auth(Instant::now());
+    async move {
+        let Some(admission) = admission else {
+            let _ = stream.shutdown().await;
+            return Ok(());
+        };
+        session::run(stream, peer, state, admission, closed).await
+    }
+}
+
+/// Ends when the peer has closed the connection, even if nobody has read yet what it has sent
+/// before.
+#[cfg(target_os = "linux")]
+fn peer_closed(
+    stream: &tokio::net::UnixStream,
+) -> std::io::Result<impl Future<Output = ()> + Send + use<>> {
+    use std::os::fd::AsFd as _;
+    use tokio::io::{Interest, unix::AsyncFd};
+
+    // The original is already registered for the session. The end of the connection is reported
+    // for every interest, unread data is not reported for this one.
+    let copy = stream.as_fd().try_clone_to_owned()?;
+    // SAFETY: the owned descriptor stays open and unchanged as long as the `AsyncFd`.
+    let copy = unsafe { AsyncFd::register_with_interest(copy, Interest::PRIORITY) }?;
+    Ok(async move {
+        let _ = copy.ready(Interest::PRIORITY).await;
+    })
 }
 
 #[derive(Debug)]
 pub enum BrokerError {
     Io(std::io::Error),
     Config(ConfigError),
-    Audit(AuditError),
     Configuration(&'static str),
+    Path {
+        action: &'static str,
+        path: PathBuf,
+        error: std::io::Error,
+    },
+}
+
+impl BrokerError {
+    fn path(action: &'static str, path: &Path, error: std::io::Error) -> Self {
+        Self::Path {
+            action,
+            path: path.to_path_buf(),
+            error,
+        }
+    }
 }
 
 impl fmt::Display for BrokerError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(_) => formatter.write_str("broker I/O failed"),
+            Self::Io(error) => write!(formatter, "broker I/O failed: {error}"),
             Self::Config(error) => write!(formatter, "broker configuration failed: {error}"),
-            Self::Audit(_) => formatter.write_str("broker audit initialization failed"),
             Self::Configuration(message) => formatter.write_str(message),
+            Self::Path {
+                action,
+                path,
+                error,
+            } => write!(formatter, "cannot {action} {}: {error}", path.display()),
         }
     }
 }
@@ -313,34 +378,30 @@ impl fmt::Display for BrokerError {
 impl std::error::Error for BrokerError {}
 
 #[cfg(target_os = "linux")]
-fn prepare_socket_path(path: &std::path::Path) -> Result<(), BrokerError> {
+fn prepare_socket_path(path: &Path) -> Result<(), BrokerError> {
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(BrokerError::Io(error)),
+        Err(error) => return Err(BrokerError::path("inspect the socket", path, error)),
     };
     if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() } {
         return Err(BrokerError::Configuration(
             "refusing to remove a socket not owned by this broker",
         ));
     }
-    std::fs::remove_file(path).map_err(BrokerError::Io)
+    std::fs::remove_file(path)
+        .map_err(|error| BrokerError::path("remove the old socket", path, error))
 }
 
 #[cfg(target_os = "linux")]
-fn set_socket_permissions(path: &std::path::Path, group: u32) -> Result<(), BrokerError> {
-    use std::{ffi::CString, os::unix::fs::PermissionsExt as _};
+fn set_socket_permissions(path: &Path, group: u32) -> Result<(), BrokerError> {
+    use std::os::unix::fs::{PermissionsExt as _, chown};
 
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
-        .map_err(BrokerError::Io)?;
-    let path = CString::new(path.as_os_str().as_encoded_bytes())
-        .map_err(|_| BrokerError::Configuration("socket path contains an interior NUL"))?;
-    if unsafe { libc::chown(path.as_ptr(), u32::MAX, group) } != 0 {
-        return Err(BrokerError::Io(std::io::Error::last_os_error()));
-    }
-    Ok(())
+        .and_then(|()| chown(path, None, Some(group)))
+        .map_err(|error| BrokerError::path("give the runtime access to the socket", path, error))
 }
 
 #[cfg(target_os = "linux")]
@@ -352,7 +413,7 @@ struct OwnedSocket {
 
 #[cfg(target_os = "linux")]
 impl OwnedSocket {
-    fn capture(path: &std::path::Path) -> Result<Self, BrokerError> {
+    fn capture(path: &Path) -> Result<Self, BrokerError> {
         use std::os::unix::fs::MetadataExt as _;
         let metadata = std::fs::symlink_metadata(path).map_err(BrokerError::Io)?;
         Ok(Self {

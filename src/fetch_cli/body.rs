@@ -1,17 +1,21 @@
 use super::{
-    BodySource, FetchError, FetchErrorKind, FormPart, MAX_REQUEST_BODY_BYTES,
-    client::SharedWriter,
+    BodySource, FetchError, FetchErrorKind, FormPart,
+    client::send_frame,
     workspace_io::{InputFile, open_input},
 };
 use crate::fetch_protocol::{LocalClientFrame, MAX_BODY_FRAME_BYTES};
 use bytes::Bytes;
 use std::io::Read as _;
-use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt as _},
+    net::unix::OwnedWriteHalf,
+};
 
 const FILE_BUFFER_BYTES: usize = 32 * 1024;
 pub(crate) struct PreparedBody {
     kind: PreparedKind,
     declared_len: Option<u64>,
+    max_bytes: u64,
 }
 
 enum PreparedKind {
@@ -31,6 +35,7 @@ impl PreparedBody {
     pub fn prepare(
         source: BodySource,
         multipart_boundary: Option<&str>,
+        max_bytes: u64,
     ) -> Result<Self, FetchError> {
         let kind = match source {
             BodySource::Empty => PreparedKind::Empty,
@@ -68,17 +73,26 @@ impl PreparedBody {
         };
         let declared_len = match &kind {
             PreparedKind::Empty => Some(0),
-            PreparedKind::Pieces(pieces) => Some(sum_lengths(pieces.iter().map(Vec::len))?),
+            PreparedKind::Pieces(pieces) => {
+                Some(pieces.iter().map(|piece| piece.len() as u64).sum::<u64>())
+            }
             PreparedKind::RawFile(file) => Some(file.len),
             PreparedKind::RawStdin => None,
-            PreparedKind::Multipart(parts) => {
-                Some(sum_lengths(parts.iter().map(|part| match part {
-                    PreparedPart::Bytes(bytes) => bytes.len(),
-                    PreparedPart::File(file) => file.len as usize,
-                }))?)
-            }
+            PreparedKind::Multipart(parts) => Some(parts.iter().fold(0_u64, |total, part| {
+                total.saturating_add(match part {
+                    PreparedPart::Bytes(bytes) => bytes.len() as u64,
+                    PreparedPart::File(file) => file.len,
+                })
+            })),
         };
-        Ok(Self { kind, declared_len })
+        if declared_len.is_some_and(|length| length > max_bytes) {
+            return Err(too_large(max_bytes));
+        }
+        Ok(Self {
+            kind,
+            declared_len,
+            max_bytes,
+        })
     }
 
     pub fn declared_len(&self) -> Option<u64> {
@@ -88,34 +102,38 @@ impl PreparedBody {
     pub async fn send<I: AsyncRead + Unpin>(
         mut self,
         stdin: &mut I,
-        writer: &SharedWriter,
+        writer: &mut OwnedWriteHalf,
     ) -> Result<(), FetchError> {
-        let mut sent = 0_usize;
+        let mut output = BodyWriter {
+            writer: &mut *writer,
+            sent: 0,
+            max_bytes: self.max_bytes,
+        };
         match &mut self.kind {
             PreparedKind::Empty => {}
             PreparedKind::Pieces(pieces) => {
                 for piece in pieces {
-                    send_piece(writer, piece, &mut sent).await?;
+                    output.send(piece).await?;
                 }
             }
-            PreparedKind::RawFile(file) => send_file(writer, file, &mut sent).await?,
-            PreparedKind::RawStdin => send_stdin(writer, stdin, &mut sent).await?,
+            PreparedKind::RawFile(file) => send_file(&mut output, file).await?,
+            PreparedKind::RawStdin => send_stdin(&mut output, stdin).await?,
             PreparedKind::Multipart(parts) => {
                 for part in parts {
                     match part {
-                        PreparedPart::Bytes(bytes) => send_piece(writer, bytes, &mut sent).await?,
-                        PreparedPart::File(file) => send_file(writer, file, &mut sent).await?,
+                        PreparedPart::Bytes(bytes) => output.send(bytes).await?,
+                        PreparedPart::File(file) => send_file(&mut output, file).await?,
                     }
                 }
             }
         }
         if self
             .declared_len
-            .is_some_and(|declared| declared != sent as u64)
+            .is_some_and(|declared| declared != output.sent)
         {
             return Err(policy("input file changed while streaming"));
         }
-        writer.send(&LocalClientFrame::BodyEnd).await
+        send_frame(writer, &LocalClientFrame::BodyEnd).await
     }
 }
 
@@ -156,11 +174,7 @@ fn prepare_multipart(
     Ok(prepared)
 }
 
-async fn send_file(
-    writer: &SharedWriter,
-    file: &mut InputFile,
-    sent: &mut usize,
-) -> Result<(), FetchError> {
+async fn send_file(output: &mut BodyWriter<'_>, file: &mut InputFile) -> Result<(), FetchError> {
     let mut buffer = [0_u8; FILE_BUFFER_BYTES];
     loop {
         let read = file
@@ -170,15 +184,14 @@ async fn send_file(
         if read == 0 {
             break;
         }
-        send_piece(writer, &buffer[..read], sent).await?;
+        output.send(&buffer[..read]).await?;
     }
     Ok(())
 }
 
 async fn send_stdin<I: AsyncRead + Unpin>(
-    writer: &SharedWriter,
+    output: &mut BodyWriter<'_>,
     stdin: &mut I,
-    sent: &mut usize,
 ) -> Result<(), FetchError> {
     let mut buffer = [0_u8; FILE_BUFFER_BYTES];
     loop {
@@ -189,43 +202,33 @@ async fn send_stdin<I: AsyncRead + Unpin>(
         if read == 0 {
             break;
         }
-        send_piece(writer, &buffer[..read], sent).await?;
+        output.send(&buffer[..read]).await?;
     }
     Ok(())
 }
 
-async fn send_piece(
-    writer: &SharedWriter,
-    bytes: &[u8],
-    sent: &mut usize,
-) -> Result<(), FetchError> {
-    if sent.saturating_add(bytes.len()) > MAX_REQUEST_BODY_BYTES {
-        return Err(policy(format!(
-            "request body exceeds {} byte limit",
-            MAX_REQUEST_BODY_BYTES
-        )));
-    }
-    for chunk in bytes.chunks(MAX_BODY_FRAME_BYTES) {
-        writer
-            .send(&LocalClientFrame::BodyChunk(Bytes::copy_from_slice(chunk)))
-            .await?;
-    }
-    *sent += bytes.len();
-    Ok(())
+struct BodyWriter<'a> {
+    writer: &'a mut OwnedWriteHalf,
+    sent: u64,
+    max_bytes: u64,
 }
 
-fn sum_lengths(mut lengths: impl Iterator<Item = usize>) -> Result<u64, FetchError> {
-    let total = lengths
-        .try_fold(0_usize, |total, length| total.checked_add(length))
-        .ok_or_else(|| policy("request body length overflow"))?;
-    if total > MAX_REQUEST_BODY_BYTES {
-        Err(policy(format!(
-            "request body exceeds {} byte limit",
-            MAX_REQUEST_BODY_BYTES
-        )))
-    } else {
-        Ok(total as u64)
+impl BodyWriter<'_> {
+    async fn send(&mut self, bytes: &[u8]) -> Result<(), FetchError> {
+        self.sent += bytes.len() as u64;
+        if self.sent > self.max_bytes {
+            return Err(too_large(self.max_bytes));
+        }
+        for chunk in bytes.chunks(MAX_BODY_FRAME_BYTES) {
+            let chunk = LocalClientFrame::BodyChunk(Bytes::copy_from_slice(chunk));
+            send_frame(self.writer, &chunk).await?;
+        }
+        Ok(())
     }
+}
+
+fn too_large(max_bytes: u64) -> FetchError {
+    policy(format!("request body exceeds {max_bytes} byte limit"))
 }
 
 fn form_encode(value: &str) -> Vec<u8> {

@@ -1,6 +1,6 @@
 use super::{
     CommandSupervisor, ExecSpec, ExecTarget, RlimitSpec, SupervisorError, Termination,
-    serialize_exec_spec, supervisor::DirectExecStatus, validate_environment,
+    supervisor::DirectExecStatus,
 };
 #[cfg(not(target_os = "linux"))]
 use crate::cgroup::{CgroupConfig, CommandLimits};
@@ -32,17 +32,27 @@ fn sleep_command() -> &'static str {
 
 #[test]
 fn helper_environment_uses_final_environment_policy() {
-    validate_environment(&[
+    let to_config = |env| {
+        ExecSpec {
+            env,
+            ..budget_spec()
+        }
+        .to_config()
+    };
+    to_config(vec![
         ("PATH".to_string(), "/bin".to_string()),
         ("HOME".to_string(), "/tmp".to_string()),
         ("AGENT_FETCH_CONTROL_FD".to_string(), "4".to_string()),
+        (
+            "AGENT_FETCH_REQUEST_BODY_MAX_BYTES".to_string(),
+            "8388608".to_string(),
+        ),
         ("APP_LITERAL".to_string(), "fixture-value".to_string()),
         ("HTTPS_PROXY".to_string(), "http://127.0.0.1:1".to_string()),
     ])
     .unwrap();
     for name in ["LD_PRELOAD", "BASH_ENV", "ENV", "PROOT_HIDDEN"] {
-        let error =
-            validate_environment(&[(name.to_string(), "fixture-private".to_string())]).unwrap_err();
+        let error = to_config(vec![(name.to_string(), "fixture-private".to_string())]).unwrap_err();
         assert!(!error.to_string().contains("fixture-private"));
     }
     for env in [
@@ -53,7 +63,7 @@ fn helper_environment_uses_final_environment_policy() {
         ],
         vec![("APP_LITERAL".to_string(), "nul\0secret".to_string())],
     ] {
-        assert!(validate_environment(&env).is_err());
+        assert!(to_config(env).is_err());
     }
 }
 
@@ -74,9 +84,9 @@ fn complete_exec_spec_budget_accepts_exact_limit_and_rejects_next_byte() {
     let mut spec = budget_spec();
     let base = serde_json::to_vec(&spec).unwrap().len();
     spec.args[1] = "x".repeat(super::MAX_EXEC_SPEC_BYTES - base);
-    assert_eq!(serialize_exec_spec(&spec).unwrap().len(), 524_288);
+    assert_eq!(spec.to_config().unwrap().len(), 524_288);
     spec.args[1].push('x');
-    let error = serialize_exec_spec(&spec).unwrap_err();
+    let error = spec.to_config().unwrap_err();
     assert!(error.to_string().contains("524288 bytes"), "{error}");
     assert!(!error.to_string().contains("fixture-private"));
 }
@@ -336,11 +346,11 @@ async fn c7_helper_status_malformed_and_read_failure_latch() {
         vec![0xa7],
         vec![1],
         vec![1, 1, 1],
-        vec![1, 1, 2, 0, 1, 1, 10, 0],
+        vec![1, 1, 2, 0, 1, 1, 9, 0],
         vec![1, 1, 1, 0, 0],
         vec![2, 1, 1, 0],
         vec![1, 2, 1, 0],
-        vec![1, 1, 15, 0],
+        vec![1, 1, 14, 0],
     ] {
         let supervisor =
             CommandSupervisor::test_direct_with_exec_status(DirectExecStatus::Payload(payload));

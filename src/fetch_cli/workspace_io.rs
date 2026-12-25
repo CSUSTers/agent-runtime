@@ -1,10 +1,7 @@
-use super::{FetchError, FetchErrorKind, MAX_REQUEST_BODY_BYTES};
-use crate::workspace_fs::open_regular_file_nofollow;
-use cap_fs_ext::DirExt as _;
-use cap_std::{ambient_authority, fs::Dir};
+use super::{FetchError, FetchErrorKind};
 use std::{
-    ffi::OsString,
     fs::File,
+    os::unix::fs::OpenOptionsExt as _,
     path::{Component, Path, PathBuf},
 };
 
@@ -16,36 +13,41 @@ pub(crate) struct InputFile {
     pub name: String,
 }
 
+/// The command may upload whatever it can read. It could pipe the same file into stdin.
 pub(crate) fn open_input(path: &Path) -> Result<InputFile, FetchError> {
-    let resolved = resolve_workspace_input(path)?;
-    let (parent, name, _) = open_parent(&resolved)?;
-    let file = open_regular_file_nofollow(&parent, &name)
-        .map_err(|error| policy(format!("input path cannot be opened safely: {error}")))?;
+    let path = Path::new(WORKSPACE_ROOT).join(path);
+    let name = path
+        .file_name()
+        .ok_or_else(|| policy("path must name a file"))?;
+    // Opening a pipe without NONBLOCK waits for a writer.
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+        .map_err(|error| policy(format!("input path cannot be opened: {error}")))?;
     let metadata = file
         .metadata()
-        .map_err(|error| policy(format!("input path cannot be inspected safely: {error}")))?;
-    if metadata.len() > MAX_REQUEST_BODY_BYTES as u64 {
-        return Err(policy(format!(
-            "request body exceeds {} byte limit",
-            MAX_REQUEST_BODY_BYTES
-        )));
+        .map_err(|error| policy(format!("input path cannot be inspected: {error}")))?;
+    if !metadata.is_file() {
+        return Err(policy("input path is not a regular file"));
     }
     Ok(InputFile {
-        file,
         len: metadata.len(),
         name: name.to_string_lossy().into_owned(),
+        file,
     })
 }
 
 pub(crate) fn normalize_output_path(path: &Path) -> Result<String, FetchError> {
-    resolve_workspace_path(path)?
+    let path = resolve_workspace_path(path)?;
+    let path = path
         .to_str()
-        .map(str::to_string)
-        .ok_or_else(|| policy("output path must be valid UTF-8"))
-}
-
-fn resolve_workspace_input(path: &Path) -> Result<PathBuf, FetchError> {
-    resolve_workspace_path(path)
+        .ok_or_else(|| policy("output path must be valid UTF-8"))?;
+    // The runtime ignores such a request without an answer.
+    if path.contains('\\') {
+        return Err(policy("output path must not contain a backslash"));
+    }
+    Ok(path.to_string())
 }
 
 fn resolve_workspace_path(path: &Path) -> Result<PathBuf, FetchError> {
@@ -75,33 +77,6 @@ fn resolve_workspace_path(path: &Path) -> Result<PathBuf, FetchError> {
         return Err(policy("path must name a file"));
     }
     Ok(candidate)
-}
-
-fn open_parent(path: &Path) -> Result<(Dir, OsString, PathBuf), FetchError> {
-    let root = PathBuf::from(WORKSPACE_ROOT);
-    let relative = path
-        .strip_prefix(&root)
-        .map_err(|_| policy("path escapes the workspace"))?;
-    let mut components = relative
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(name) => Some(name.to_os_string()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let name = components
-        .pop()
-        .ok_or_else(|| policy("path must name a file"))?;
-    let mut directory = Dir::open_ambient_dir(&root, ambient_authority())
-        .map_err(|error| policy(format!("workspace cannot be opened safely: {error}")))?;
-    let mut parent_path = root;
-    for component in components {
-        directory = directory
-            .open_dir_nofollow(Path::new(&component))
-            .map_err(|error| policy(format!("path parent cannot be opened safely: {error}")))?;
-        parent_path.push(component);
-    }
-    Ok((directory, name, parent_path))
 }
 
 fn policy(message: impl Into<String>) -> FetchError {

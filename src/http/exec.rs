@@ -46,6 +46,8 @@ struct CreateRequest {
     #[serde(default, deserialize_with = "runtime_env::deserialize_skill_layers")]
     skill_env: Vec<runtime_env::SkillEnvLayer>,
     #[serde(default)]
+    fetch_policy: Option<String>,
+    #[serde(default)]
     stdin: bool,
 }
 
@@ -130,6 +132,7 @@ async fn create_handler(
         bash_env_version: req.bash_env_version,
         env: req.env,
         skill_env: req.skill_env,
+        fetch_policy: req.fetch_policy,
     };
     let last_use = &state.last_use;
     last_use.record(&state, &identity, &use_lease).await;

@@ -1,0 +1,53 @@
+# AppArmor profile for the runtime container. The default profile of Docker denies all mounts, but
+# the runtime mounts a new root directory for every command.
+#
+#   sudo install -m 0644 deploy/apparmor/agent-runtime /etc/apparmor.d/agent-runtime
+#   sudo apparmor_parser -r /etc/apparmor.d/agent-runtime
+#
+# The mounts below are the ones of src/sandbox/namespace.rs. /runtime/workspaces and /runtime/skills
+# are the paths in the image, so they must change together.
+abi <abi/4.0>,
+
+# The two kinds of checks at startup have their own workspace root below .runtime-jails.
+@{CHECK}=/runtime/workspaces/.runtime-jails/.{check,probe}-*
+@{JAIL}=/runtime/workspaces/.runtime-jails/*/* @{CHECK}/.runtime-jails/*/*
+
+profile agent-runtime flags=(attach_disconnected,mediate_deleted) {
+  file,
+  network inet stream,
+  network inet dgram,
+  network inet6 stream,
+  network inet6 dgram,
+  network unix,
+  signal (receive),
+  signal (send) peer=agent-runtime,
+  ptrace peer=agent-runtime,
+
+  userns,
+  # Only the user namespace of a command has these. The container has no capabilities.
+  capability sys_admin,
+  capability net_admin,
+
+  mount options=(rprivate) -> /,
+  mount options=(bind) @{JAIL}/ -> @{JAIL}/,
+  mount options=(rbind) /{bin,usr,usr/bin,lib,lib64,usr/lib,usr/lib64}/ -> @{JAIL}/{bin,usr,lib,lib64}/,
+  mount options=(rbind) /etc/** -> @{JAIL}/etc/**,
+  # Every entry of AGENT_RUNTIME_SANDBOX_READONLY_PATHS needs a rule, a directory ends with a slash:
+  # mount options=(rbind) /srv/toolchains/ -> @{JAIL}/opt/toolchains/,
+  mount options=(bind) /runtime/workspaces/*/ -> @{JAIL}/workspace/,
+  mount options=(bind) @{CHECK}/*/ -> @{JAIL}/workspace/,
+  mount options=(bind) @{JAIL}/tmp/ -> @{JAIL}/tmp/,
+  mount options=(rbind) /runtime/skills/ -> @{JAIL}/skills/,
+  mount options=(rbind) @{CHECK}/skills/ -> @{JAIL}/skills/,
+  # .env files, the targets of links with this name, and directories that are not skills
+  mount options=(bind) /dev/null -> @{JAIL}/skills/**,
+  mount options=(bind) @{JAIL}/.empty-dotenv-mask/ -> @{JAIL}/skills/**/,
+  mount options=(bind) /dev/{null,zero,random,urandom} -> @{JAIL}/dev/{null,zero,random,urandom},
+  mount fstype=tmpfs options=(nosuid,noexec,nodev) -> @{JAIL}/dev/shm/,
+  mount fstype=proc options=(nosuid,noexec,nodev) -> @{JAIL}/proc/,
+  mount options in (remount, bind, ro, nosuid, nodev, noexec, noatime, nodiratime, relatime) -> @{JAIL}/{,**/},
+  mount options in (remount, bind, ro, nosuid, nodev, noexec, noatime, nodiratime, relatime) -> @{JAIL}/skills/**,
+  pivot_root oldroot=@{JAIL}/.old_root/ @{JAIL}/,
+  umount /.old_root/,
+  mount options in (remount, bind, ro, nosuid, nodev, noexec, noatime, nodiratime, relatime) -> /,
+}

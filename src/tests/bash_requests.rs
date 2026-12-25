@@ -10,31 +10,56 @@ async fn impossible_commands_and_directories_are_request_errors() {
         ("true", "a\0b", "invalid_argument"),
         ("true", long.as_str(), "name_too_long"),
     ] {
-        let body = json!({"namespace": "ns", "run_id": "run", "command": command, "cwd": cwd});
-        let response = app
-            .clone()
-            .oneshot(request_with_json("/v1/bash", body))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{code}");
-        assert_eq!(error_body(response).await["code"], code);
+        let body = json!({"command": command, "cwd": cwd});
+        let (status, body) = call(&app, "/v1/bash", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{code}");
+        assert_eq!(body["code"], code);
     }
     assert!(state.bash_health.is_ready());
     // Nothing was created for them.
     assert!(!test_workspace(&state, "ns").exists());
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn directory_of_a_sandbox_that_cannot_be_prepared_is_removed() {
+    let mut state = test_state();
+    state.bash_sandbox.effective = BashSandboxMode::Proot;
+    // The mount point for this file is a directory already.
+    state.bash_sandbox.readonly_paths = vec![exec::ReadonlyPath {
+        host: "/etc/passwd".into(),
+        sandbox: "/tmp".into(),
+    }];
+
+    let (_, body) = call(&app(state.clone()), "/v1/bash", json!({"command": "true"})).await;
+
+    assert_eq!(body["code"], "internal", "{body}");
+    let jail = command_jail_path_under_test(&state.workspace_root, &common("ns", "run"), "id");
+    let left = std::fs::read_dir(jail.parent().unwrap()).unwrap();
+    assert_eq!(left.count(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn relative_working_directory_is_the_same_for_files_and_commands() {
+    let client = background_exec::Client::with_state(test_state());
+    let file = json!({"cwd": "sub", "path": "a.txt", "content": "text"});
+    client.ok("/v1/write", file).await;
+    let command = json!({"cwd": "sub", "command": "cat a.txt"});
+    let output = client.ok("/v1/bash", command.clone()).await;
+    assert_eq!(output["stdout"], "text", "{output}");
+    let id = client.create(command).await;
+    assert_eq!(client.finish(&id).await.0, "text");
+    assert!(!client.workspace().join("sub/sub").exists());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn commands_beyond_the_limit_wait_and_are_then_rejected() {
     let run = |state: &AppState, command: &str| {
-        let body = json!({"namespace": "ns", "run_id": "run", "command": command});
+        let body = json!({"command": command});
         let app = app(state.clone());
-        tokio::spawn(async move {
-            let request = request_with_json("/v1/bash", body);
-            let response = app.oneshot(request).await.unwrap();
-            (response.status(), error_body(response).await)
-        })
+        tokio::spawn(async move { call(&app, "/v1/bash", body).await })
     };
     for (queue_timeout, status) in [
         (Duration::from_millis(50), StatusCode::TOO_MANY_REQUESTS),

@@ -8,7 +8,6 @@ use std::{
 use tokio::sync::watch;
 
 /// What the management of one part costs in memory.
-#[cfg(any(test, target_os = "linux"))]
 const PART_COST: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -40,7 +39,6 @@ impl fmt::Display for OutputCursor {
 /// The output of a command that somebody reads while it runs. When the limit is reached, the
 /// oldest bytes are dropped, so the command never waits for a reader.
 pub struct LiveOutput {
-    #[cfg_attr(all(not(test), not(target_os = "linux")), allow(dead_code))]
     limit: usize,
     buffer: Mutex<Buffer>,
     changed: watch::Sender<()>,
@@ -98,14 +96,12 @@ impl LiveOutput {
         self.buffer().dropped != [0; 2]
     }
 
-    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn push(&self, stream: OutputStream, bytes: &[u8]) {
         self.buffer().push(stream, bytes, self.limit);
         self.wake_readers();
     }
 
     /// All of it as text.
-    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn text(&self) -> String {
         let output = self.read(OutputCursor::default(), true, true);
         let chunks = output.map(|output| output.chunks).unwrap_or_default();
@@ -174,7 +170,6 @@ impl LiveOutput {
     }
 }
 
-#[cfg(any(test, target_os = "linux"))]
 impl Buffer {
     fn push(&mut self, stream: OutputStream, bytes: &[u8], limit: usize) {
         self.bytes.extend(bytes);

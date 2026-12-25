@@ -2,17 +2,20 @@
 //! Landlock, because each of them can hide a mistake in the other rules.
 #![cfg(target_os = "linux")]
 
+#[path = "support/sandbox.rs"]
+mod sandbox;
+
 use agent_runtime::{
     config::LandlockPolicy,
     exec::{
-        DotenvMaskKind, DotenvMaskSpec, ExecSandboxSpec, ExecSpec, ExecStartupOutcome,
-        NamespaceSandboxSpec, ReadonlyPath, RlimitSpec, SpawnedExecHelper, spawn_exec_helper,
+        DotenvMaskKind, DotenvMaskSpec, ExecInitStage, ExecSandboxSpec, ExecSpec,
+        ExecStartupOutcome, ExecStatusRecord, NamespaceSandboxSpec, ReadonlyPath, RlimitSpec,
+        SpawnedExecHelper, spawn_exec_helper,
     },
     sandbox::namespace::{ensure_anchored_jail_dir, probe_sandbox},
 };
 use std::{
     fs,
-    io::Write as _,
     path::Path,
     process::Output,
     sync::atomic::{AtomicUsize, Ordering},
@@ -31,21 +34,11 @@ struct Sandbox {
 
 impl Sandbox {
     /// `None` if this system does not allow namespaces.
-    async fn new() -> Option<Self> {
-        let root = tempfile::tempdir().unwrap();
-        let probe = probe_sandbox(root.path(), Path::new(HELPER), LandlockPolicy::Auto).await;
-        if let Some(reason) = probe.namespace_error.as_deref()
-            && reason.starts_with("NamespaceEnter: unshare:")
-            && std::env::var_os("AGENT_RUNTIME_TEST_REQUIRE_NAMESPACE").is_none()
-        {
-            // Unlike eprintln!, this is visible without --nocapture.
-            let _ = writeln!(
-                std::io::stderr(),
-                "SKIP: unprivileged namespaces unavailable: {reason}"
-            );
+    fn new() -> Option<Self> {
+        if !sandbox::namespace_available() {
             return None;
         }
-        assert!(probe.namespace_ok, "{:?}", probe.namespace_error);
+        let root = tempfile::tempdir().unwrap();
         for directory in ["workspace", "skills"] {
             fs::create_dir(root.path().join(directory)).unwrap();
         }
@@ -98,7 +91,7 @@ impl Sandbox {
 }
 
 async fn start(spec: &ExecSpec) -> SpawnedExecHelper {
-    let mut spawned = spawn_exec_helper(Path::new(HELPER), spec).unwrap();
+    let mut spawned = spawn_exec_helper(Path::new(HELPER), spec).await.unwrap();
     let outcome = spawned.wait_for_startup().await.unwrap();
     if outcome != ExecStartupOutcome::TargetExecSucceeded {
         panic!("{outcome:?}: {:?}", finish(spawned).await);
@@ -116,7 +109,7 @@ async fn finish(spawned: SpawnedExecHelper) -> Output {
 
 #[tokio::test]
 async fn signals_to_the_process_group_stay_in_the_sandbox() {
-    let Some(sandbox) = Sandbox::new().await else {
+    let Some(sandbox) = Sandbox::new() else {
         return;
     };
     // The monitor outside would end with SIGTERM. Landlock alone hides that on new kernels.
@@ -131,13 +124,13 @@ async fn signals_to_the_process_group_stay_in_the_sandbox() {
 
 #[tokio::test]
 async fn sessions_and_process_groups_work() {
-    let Some(sandbox) = Sandbox::new().await else {
+    let Some(sandbox) = Sandbox::new() else {
         return;
     };
     sandbox
         .run_with_every_policy(
             r#"set -eu
-            errors=$( { setsid --wait true; bash -c 'set -m; sleep 0 & wait'; } 2>&1 )
+            errors=$( { setsid --wait true; bash -c 'set -m; sleep 0; true'; } 2>&1 )
             echo "$errors"
             test -z "$errors"
             status=0
@@ -154,7 +147,7 @@ async fn sessions_and_process_groups_work() {
 
 #[tokio::test]
 async fn processes_in_their_own_session_end_with_the_command() {
-    let Some(sandbox) = Sandbox::new().await else {
+    let Some(sandbox) = Sandbox::new() else {
         return;
     };
     // They hold the output open, so this waits for them.
@@ -163,25 +156,12 @@ async fn processes_in_their_own_session_end_with_the_command() {
         .await;
 }
 
-/// Whether a program that a test needs is missing.
-fn missing(program: &str) -> bool {
-    let missing = !Path::new("/usr/bin").join(program).exists();
-    if missing {
-        assert!(
-            std::env::var_os("AGENT_RUNTIME_TEST_REQUIRE_NAMESPACE").is_none(),
-            "{program} is not installed"
-        );
-        let _ = writeln!(std::io::stderr(), "SKIP: {program} is not installed");
-    }
-    missing
-}
-
 #[tokio::test]
 async fn processes_of_a_command_reach_each_other() {
-    let Some(sandbox) = Sandbox::new().await else {
+    let Some(sandbox) = Sandbox::new() else {
         return;
     };
-    if missing("python3") {
+    if !sandbox::installed("python3") {
         return;
     }
     fs::write(
@@ -209,7 +189,7 @@ for family, address in [
 
 #[tokio::test]
 async fn network_of_a_command_ends_at_its_sandbox() {
-    let Some(sandbox) = Sandbox::new().await else {
+    let Some(sandbox) = Sandbox::new() else {
         return;
     };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -230,7 +210,7 @@ async fn network_of_a_command_ends_at_its_sandbox() {
         std::io::ErrorKind::WouldBlock
     );
 
-    if missing("python3") {
+    if !sandbox::installed("python3") {
         return;
     }
     let serve = "exec python3 -c 'import socket, time
@@ -255,7 +235,7 @@ time.sleep(1000)'";
 
 #[tokio::test]
 async fn shared_memory_works_and_belongs_to_one_command() {
-    let Some(sandbox) = Sandbox::new().await else {
+    let Some(sandbox) = Sandbox::new() else {
         return;
     };
     sandbox
@@ -269,7 +249,7 @@ async fn shared_memory_works_and_belongs_to_one_command() {
         )
         .await;
 
-    if missing("python3") {
+    if !sandbox::installed("python3") {
         return;
     }
     fs::write(
@@ -297,14 +277,11 @@ if __name__ == "__main__":
 
 #[tokio::test]
 async fn scripts_of_skills_can_be_executed_but_not_changed() {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let Some(sandbox) = Sandbox::new().await else {
+    let Some(sandbox) = Sandbox::new() else {
         return;
     };
     let script = sandbox.root.path().join("skills/run.sh");
-    fs::write(&script, "#!/bin/bash\necho works\n").unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    sandbox::write_script(&script, "#!/bin/bash\necho works\n");
     sandbox
         .run_with_every_policy(
             r#"set -eu
@@ -318,7 +295,7 @@ async fn scripts_of_skills_can_be_executed_but_not_changed() {
 
 #[tokio::test]
 async fn many_dotenv_files_with_long_paths_can_be_hidden() {
-    let Some(sandbox) = Sandbox::new().await else {
+    let Some(sandbox) = Sandbox::new() else {
         return;
     };
     let mut spec = sandbox.spec(
@@ -344,9 +321,57 @@ async fn many_dotenv_files_with_long_paths_can_be_hidden() {
     assert!(output.status.success(), "{output:?}");
 }
 
+/// The operator can change the skills after a command was prepared and before its sandbox is built.
+#[tokio::test]
+async fn changed_skills_are_not_a_problem_of_the_sandbox() {
+    let Some(sandbox) = Sandbox::new() else {
+        return;
+    };
+    let skills = sandbox.root.path().join("skills");
+    fs::create_dir(skills.join("directory")).unwrap();
+    fs::write(skills.join("file"), "").unwrap();
+    std::os::unix::fs::symlink("file", skills.join("link")).unwrap();
+    let start_with_mask = async |path: &str, kind: DotenvMaskKind| {
+        let mut spec = sandbox.spec(LandlockPolicy::Auto, "true");
+        let ExecSandboxSpec::Namespace(namespace) = &mut spec.sandbox else {
+            unreachable!()
+        };
+        namespace.skills_dotenv_masks.push(DotenvMaskSpec {
+            relative_path: path.into(),
+            kind,
+        });
+        let mut spawned = spawn_exec_helper(Path::new(HELPER), &spec).await.unwrap();
+        let outcome = spawned.wait_for_startup().await.unwrap();
+        finish(spawned).await;
+        outcome
+    };
+
+    for path in ["deleted", "deleted/.env", "directory/deleted/.env"] {
+        let outcome = start_with_mask(path, DotenvMaskKind::File).await;
+        assert_eq!(outcome, ExecStartupOutcome::TargetExecSucceeded, "{path}");
+    }
+    // Something else is there now. The next command is prepared for it.
+    let temporary = ExecStartupOutcome::HelperFailed(ExecStatusRecord {
+        stage: ExecInitStage::MountRoot,
+        errno: libc::EAGAIN as u8,
+    });
+    for (path, kind) in [
+        ("directory", DotenvMaskKind::File),
+        ("link", DotenvMaskKind::File),
+        ("file", DotenvMaskKind::Directory),
+        ("file/.env", DotenvMaskKind::File),
+        ("link/.env", DotenvMaskKind::File),
+    ] {
+        assert_eq!(start_with_mask(path, kind).await, temporary, "{path}");
+    }
+    fs::rename(&skills, sandbox.root.path().join("old")).unwrap();
+    let outcome = start_with_mask("file", DotenvMaskKind::File).await;
+    assert_eq!(outcome, ExecStartupOutcome::TargetExecSucceeded);
+}
+
 #[tokio::test]
 async fn root_directory_can_be_listed() {
-    let Some(sandbox) = Sandbox::new().await else {
+    let Some(sandbox) = Sandbox::new() else {
         return;
     };
     let lib64 = if Path::new("/lib64").exists() {
@@ -361,16 +386,13 @@ async fn root_directory_can_be_listed() {
 }
 #[tokio::test]
 async fn paths_of_the_operator_can_be_read_and_executed() {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let Some(mut sandbox) = Sandbox::new().await else {
+    let Some(mut sandbox) = Sandbox::new() else {
         return;
     };
     let host = tempfile::tempdir().unwrap();
     let tool = host.path().join("toolchain/bin/tool");
     fs::create_dir_all(tool.parent().unwrap()).unwrap();
-    fs::write(&tool, "#!/bin/bash\necho works\n").unwrap();
-    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    sandbox::write_script(&tool, "#!/bin/bash\necho works\n");
     sandbox.readonly_paths = [
         ("toolchain", "/opt/my/toolchain"),
         ("toolchain/bin/tool", "/tool"),
@@ -398,7 +420,7 @@ async fn paths_of_the_operator_can_be_read_and_executed() {
 
 #[tokio::test]
 async fn only_harmless_parts_of_etc_are_visible() {
-    let Some(sandbox) = Sandbox::new().await else {
+    let Some(sandbox) = Sandbox::new() else {
         return;
     };
     let user = std::process::Command::new("id")
@@ -438,14 +460,11 @@ async fn only_harmless_parts_of_etc_are_visible() {
 
 #[tokio::test(start_paused = true)]
 async fn hanging_probe_is_killed_with_its_children() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let root = tempfile::tempdir().unwrap();
     let helper = root.path().join("helper");
-    fs::write(&helper, "#!/bin/sh\nsleep 1000 &\nwait\n").unwrap();
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    sandbox::write_script(&helper, "#!/bin/sh\nsleep 1000 &\nwait\n");
 
-    let probe = probe_sandbox(root.path(), &helper, LandlockPolicy::Auto).await;
+    let probe = probe_sandbox(root.path(), &helper).await;
 
     let error = probe.probe_error.unwrap();
     assert!(error.contains("no result within"), "{error}");

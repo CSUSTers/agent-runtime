@@ -2,11 +2,17 @@
 //! bash works again after a failure.
 
 use crate::{
-    AppState, BashRequest, CommonRequest, bash::run_bash, exec::CommandSupervisor,
-    identity::RuntimeIdentity, namespace_gate::NamespaceGate, sandbox::namespace,
+    AppState, BashRequest, CommonRequest, ResolvedSandbox,
+    bash::start_bash,
+    exec::{BashHealth, CommandSupervisor},
+    identity::RuntimeIdentity,
+    sandbox::namespace,
 };
 use std::{convert::Infallible, time::Duration};
-use tokio::time::{Instant, sleep};
+use tokio::{
+    sync::watch,
+    time::{Instant, sleep},
+};
 
 /// After this time without a failure, the next one counts as a new problem.
 const STABLE_TIME: Duration = Duration::from_secs(600);
@@ -38,10 +44,43 @@ impl RecoverySchedule {
 
 /// Checks bash once and makes it unavailable if that fails.
 pub async fn check_at_startup(state: &AppState) {
-    if let Some(supervisor) = &state.command_supervisor
+    if let Some(supervisor) = state.supervisor()
         && let Err(error) = run(state, supervisor).await
     {
         state.bash_health.latch_self_check_failure(error);
+    }
+}
+
+/// Repeats `set_up` until it succeeds and then checks bash, if it could not be set up at startup.
+/// Never gives up: a restart would not do anything else, and the file endpoints work.
+pub async fn set_up_later(
+    state: &AppState,
+    schedule: RecoverySchedule,
+    set_up: impl AsyncFn() -> (ResolvedSandbox, Result<CommandSupervisor, BashHealth>),
+) {
+    let health = &state.bash_health;
+    if state.supervisor().is_some() || health.is_disabled() {
+        return;
+    }
+    let mut failures = 0;
+    let bash = loop {
+        sleep(schedule.delay(failures)).await;
+        match set_up().await {
+            (sandbox, Ok(supervisor)) => break (sandbox, supervisor.with_health(health.clone())),
+            (_, Err(failure)) => health.set_up_failed(&failure),
+        }
+        failures = failures.saturating_add(1);
+    };
+    let (_, supervisor) = state.late_bash.get_or_init(|| bash);
+    match run(state, supervisor).await {
+        Ok(()) => {
+            health.recover();
+            tracing::info!(failures, "bash is available now");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "bash is still unavailable");
+            health.latch_self_check_failure(error);
+        }
     }
 }
 
@@ -49,7 +88,7 @@ pub async fn check_at_startup(state: &AppState) {
 /// problem when it gives up, which only happens if bash has worked before: restarting a runtime
 /// with a wrong configuration does not help, and its file endpoints work.
 pub async fn maintain(state: AppState, schedule: RecoverySchedule) -> String {
-    let Some(supervisor) = &state.command_supervisor else {
+    let Some(supervisor) = state.supervisor() else {
         return std::future::pending().await;
     };
     tokio::select! {
@@ -102,7 +141,12 @@ async fn recover_bash(
                 recovered_at = Some(Instant::now());
                 tracing::info!(attempts, "bash is available again");
             }
-            Err(error) => tracing::warn!(%error, attempts, "bash is still unavailable"),
+            Err(error) => {
+                tracing::warn!(%error, attempts, "bash is still unavailable");
+                if !has_worked {
+                    health.latch_self_check_failure(error);
+                }
+            }
         }
     }
 }
@@ -139,7 +183,6 @@ async fn run_command(
         workspace_root,
         bash_health: supervisor.health(),
         command_supervisor: Some(supervisor),
-        namespace_gate: NamespaceGate::default(),
         metrics: Default::default(),
         ..state.clone()
     };
@@ -149,25 +192,24 @@ async fn run_command(
             run_id: "self-check".to_string(),
             cwd: crate::default_cwd(),
         },
-        command: "true".to_string(),
+        command: "test -w . || { echo 'the workspace is not writable' >&2; exit 1; }".to_string(),
         timeout: "10s".to_string(),
         timeout_ms: None,
         bash_env_version: None,
         env: Default::default(),
         skill_env: Vec::new(),
+        fetch_policy: None,
     };
     let failed = |error: crate::RuntimeError| match error.source {
         Some(source) => format!("{}: {source}", error.message),
         None => error.message,
     };
     let identity = RuntimeIdentity::from_common(&request.common).map_err(failed)?;
-    let lease = state
-        .namespace_gate
-        .acquire_use(identity.namespace_key())
-        .await;
-    let output = run_bash(&state, &request, &identity, lease)
+    let (_cancel, canceled) = watch::channel(false);
+    let command = start_bash(&state, &request, &identity, canceled.clone())
         .await
         .map_err(failed)?;
+    let output = command.finish(&state, canceled).await.map_err(failed)?;
     if output.exit_code != 0 {
         return Err(format!(
             "command ended with {} {}: {}",

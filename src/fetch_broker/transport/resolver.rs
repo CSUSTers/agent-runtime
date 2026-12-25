@@ -3,21 +3,19 @@ use hickory_resolver::{
     TokioResolver,
     config::{LookupIpStrategy, NameServerConfig, ResolveHosts, ResolverConfig},
     net::{NetError, runtime::TokioRuntimeProvider},
+    proto::rr::Name,
 };
 use std::{
     fmt,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
-use tokio::time::timeout;
 
 #[derive(Clone)]
-pub struct DedicatedResolver {
-    resolver: TokioResolver,
-    timeout: Duration,
-}
+pub struct DedicatedResolver(TokioResolver);
 
 impl DedicatedResolver {
+    /// The caller gives up after `timeout`.
     pub fn new(servers: &[SocketAddr], timeout: Duration) -> Result<Self, NetError> {
         let mut config = ResolverConfig::default();
         for socket_addr in servers {
@@ -31,13 +29,13 @@ impl DedicatedResolver {
         let options = builder.options_mut();
         options.use_hosts_file = ResolveHosts::Never;
         options.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
-        options.timeout = timeout;
+        // A lookup waits for the IPv4 and the IPv6 addresses and tries twice. Both tries have to
+        // end before the caller gives up, because a server may be down or drop the queries for
+        // IPv6 addresses.
+        options.timeout = timeout / 3;
         options.attempts = 1;
         options.cache_size = 0;
-        Ok(Self {
-            resolver: builder.build()?,
-            timeout,
-        })
+        Ok(Self(builder.build()?))
     }
 }
 
@@ -49,16 +47,12 @@ impl fmt::Debug for DedicatedResolver {
 
 impl Resolver for DedicatedResolver {
     async fn resolve_all(&self, host: &str) -> Result<Vec<IpAddr>, ResolveError> {
-        if let Ok(address) = host.parse() {
-            return Ok(vec![address]);
-        }
-        let lookup = timeout(self.timeout, self.resolver.lookup_ip(host))
-            .await
-            .map_err(|_| ResolveError::Timeout)?
-            .map_err(|_| ResolveError::Failed)?;
-        let mut answers = lookup.iter().collect::<Vec<_>>();
-        answers.sort_unstable();
-        answers.dedup();
-        Ok(answers)
+        // Unlike &str, a name in ASCII may contain underscores.
+        let name = Name::from_ascii(host).map_err(|_| ResolveError::Failed)?;
+        let lookup = self.0.lookup_ip(name).await.map_err(|error| match error {
+            NetError::Timeout => ResolveError::Timeout,
+            _ => ResolveError::Failed,
+        })?;
+        Ok(lookup.iter().collect())
     }
 }

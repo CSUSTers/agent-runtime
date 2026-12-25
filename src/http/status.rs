@@ -27,7 +27,7 @@ async fn readyz_handler(
     State(state): State<Arc<AppState>>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let fetch_ready = !fetch_required(&state) || state.fetch_proxy.recently_ready().await;
-    let ready = readiness_errors(&state, fetch_ready).is_empty();
+    let ready = fetch_ready && readiness_errors(&state, None).is_empty();
     let status = if ready {
         StatusCode::OK
     } else {
@@ -41,20 +41,22 @@ fn fetch_required(state: &AppState) -> bool {
 }
 
 pub(super) fn bash_ready(state: &AppState) -> bool {
-    state.command_supervisor.is_some() && state.bash_health.is_ready()
+    state.supervisor().is_some() && state.bash_health.is_ready()
 }
 
 fn supervisor_dumpable() -> bool {
     crate::sandbox::runtime_supervisor_dumpable().unwrap_or(true)
 }
 
-fn readiness_errors(state: &AppState, fetch_ready: bool) -> Vec<String> {
+fn readiness_errors(state: &AppState, fetch_error: Option<&String>) -> Vec<String> {
     let mut errors = Vec::new();
     if !bash_ready(state) && !state.bash_health.is_disabled() {
         errors.push(state.bash_health.reason());
     }
-    if fetch_required(state) && !fetch_ready {
-        errors.push("fetch broker unavailable".to_string());
+    if let Some(reason) = fetch_error
+        && fetch_required(state)
+    {
+        errors.push(format!("fetch broker unavailable: {reason}"));
     }
     if supervisor_dumpable() {
         errors.push("runtime supervisor is dumpable".to_string());
@@ -63,9 +65,9 @@ fn readiness_errors(state: &AppState, fetch_ready: bool) -> Vec<String> {
 }
 
 async fn status_handler(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
-    let fetch_ready = state.fetch_proxy.probe().await;
-    let readiness_errors = readiness_errors(&state, fetch_ready);
-    let sandbox = &state.bash_sandbox;
+    let fetch = state.fetch_proxy.probe().await;
+    let readiness_errors = readiness_errors(&state, fetch.as_ref().err());
+    let sandbox = state.sandbox();
     let bash_enabled = !state.bash_health.is_disabled();
     let bash_failure = state.bash_health.failure().filter(|_| bash_enabled);
     Json(StatusResponse {
@@ -96,7 +98,10 @@ async fn status_handler(State(state): State<Arc<AppState>>) -> Json<StatusRespon
             .and_then(|(_, since)| since.duration_since(UNIX_EPOCH).ok())
             .map(|since| since.as_secs()),
         fetch_enabled: state.fetch_proxy.is_enabled(),
-        fetch_ready,
+        fetch_ready: fetch.is_ok(),
+        fetch_warning: fetch.unwrap_or_default(),
+        fetch_policy_supported: true,
+        fetch_default_policy: state.fetch_proxy.policy().to_string(),
         supervisor_dumpable: supervisor_dumpable(),
         policy_version: state.fetch_proxy.policy_version().to_string(),
         trace_write_failures: state.trace_sink.write_failures(),

@@ -121,8 +121,6 @@ pub struct ReplaceReservation {
     active: bool,
 }
 
-pub type Reservation = ReplaceReservation;
-
 /// Marks a command as running in a namespace. Must be dropped after all of its processes are gone.
 pub(crate) struct RunningCommand {
     budget: WorkspaceBudget,
@@ -137,7 +135,6 @@ pub struct WorkspaceBudgetError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkspaceBudgetErrorKind {
-    InvalidLimit,
     InvalidPath,
     DestinationBusy,
     PathBusy,
@@ -179,31 +176,10 @@ impl WorkspaceBudget {
         namespace_max_bytes: u64,
         capacity_probe: Arc<CapacityProbe>,
     ) -> Result<Self, WorkspaceBudgetError> {
-        if max_bytes == 0 || namespace_max_bytes == 0 {
-            return Err(WorkspaceBudgetError::new(
-                WorkspaceBudgetErrorKind::InvalidLimit,
-            ));
-        }
-        let root = if root.is_absolute() {
-            root.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map_err(WorkspaceBudgetError::inspect)?
-                .join(root)
-        };
-        fs::create_dir_all(&root).map_err(WorkspaceBudgetError::inspect)?;
-        if fs::symlink_metadata(&root)
-            .map_err(WorkspaceBudgetError::inspect)?
-            .file_type()
-            .is_symlink()
-        {
-            return Err(WorkspaceBudgetError::new(
-                WorkspaceBudgetErrorKind::InvalidPath,
-            ));
-        }
+        fs::create_dir_all(root).map_err(WorkspaceBudgetError::inspect)?;
         Ok(Self {
             inner: Arc::new(BudgetInner {
-                root,
+                root: root.to_path_buf(),
                 max_bytes,
                 capacity_probe,
                 measured: Mutex::new(false),
@@ -575,10 +551,6 @@ impl ReplaceReservation {
         Ok(())
     }
 
-    pub fn destination(&self) -> &Path {
-        &self.destination
-    }
-
     /// The name of the temporary file next to the destination. It must be removed before the
     /// reservation is dropped.
     pub fn temporary_name(&self) -> &OsStr {
@@ -664,9 +636,7 @@ impl From<WorkspaceBudgetError> for RuntimeError {
             WorkspaceBudgetErrorKind::DestinationBusy | WorkspaceBudgetErrorKind::PathBusy => {
                 ErrorCode::DestinationBusy
             }
-            WorkspaceBudgetErrorKind::InvalidLimit | WorkspaceBudgetErrorKind::Inspect => {
-                ErrorCode::QuotaCheckFailed
-            }
+            WorkspaceBudgetErrorKind::Inspect => ErrorCode::QuotaCheckFailed,
             WorkspaceBudgetErrorKind::NamespaceCapacity
             | WorkspaceBudgetErrorKind::LogicalCapacity => ErrorCode::QuotaExceeded,
             WorkspaceBudgetErrorKind::FilesystemCapacity => ErrorCode::DiskFull,
@@ -682,9 +652,6 @@ impl From<WorkspaceBudgetError> for RuntimeError {
 impl fmt::Display for WorkspaceBudgetError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self.kind {
-            WorkspaceBudgetErrorKind::InvalidLimit => {
-                "workspace capacity limit must be greater than zero"
-            }
             WorkspaceBudgetErrorKind::InvalidPath => "workspace budget path is outside its root",
             WorkspaceBudgetErrorKind::DestinationBusy => {
                 "workspace destination already has an active replacement"
@@ -716,12 +683,10 @@ fn available_space(path: &Path) -> io::Result<u64> {
     Ok((stat.f_bavail as u64).saturating_mul(unit))
 }
 
+/// Only the tests run on other systems.
 #[cfg(not(unix))]
 fn available_space(_path: &Path) -> io::Result<u64> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "available_space requires Unix",
-    ))
+    Ok(u64::MAX)
 }
 
 /// 0 when there is no regular file. The caller finds out about problems with the path when it

@@ -4,7 +4,7 @@ use crate::background::ExecLimits;
 
 const LIMIT: Duration = Duration::from_secs(10);
 
-struct Client {
+pub(super) struct Client {
     state: AppState,
     app: Router,
     namespace: &'static str,
@@ -17,7 +17,7 @@ impl Client {
         Self::with_state(state)
     }
 
-    fn with_state(state: AppState) -> Self {
+    pub(super) fn with_state(state: AppState) -> Self {
         Self {
             app: app(state.clone()),
             state,
@@ -39,13 +39,13 @@ impl Client {
         (status.as_u16(), body)
     }
 
-    async fn ok(&self, path: &str, body: serde_json::Value) -> serde_json::Value {
+    pub(super) async fn ok(&self, path: &str, body: serde_json::Value) -> serde_json::Value {
         let (status, body) = self.call(path, body).await;
         assert_eq!(status, 200, "{path}: {body}");
         body
     }
 
-    async fn create(&self, body: serde_json::Value) -> String {
+    pub(super) async fn create(&self, body: serde_json::Value) -> String {
         let status = self.ok("/v1/exec", body).await;
         status["exec_id"].as_str().unwrap().to_string()
     }
@@ -54,13 +54,13 @@ impl Client {
         self.create(json!({ "command": command })).await
     }
 
-    async fn output(&self, id: &str, cursor: &str) -> serde_json::Value {
+    pub(super) async fn output(&self, id: &str, cursor: &str) -> serde_json::Value {
         let body = json!({"exec_id": id, "cursor": cursor, "wait_ms": 10_000});
         self.ok("/v1/exec/output", body).await
     }
 
     /// Reads until the end. Returns the text of both streams and the last answer.
-    async fn finish(&self, id: &str) -> (String, serde_json::Value) {
+    pub(super) async fn finish(&self, id: &str) -> (String, serde_json::Value) {
         let mut text = String::new();
         let mut cursor = "0".to_string();
         loop {
@@ -81,7 +81,7 @@ impl Client {
             .collect()
     }
 
-    fn workspace(&self) -> PathBuf {
+    pub(super) fn workspace(&self) -> PathBuf {
         test_workspace(&self.state, self.namespace)
     }
 
@@ -94,7 +94,7 @@ impl Client {
     }
 }
 
-fn texts(output: &serde_json::Value) -> String {
+pub(super) fn texts(output: &serde_json::Value) -> String {
     let chunks = output["chunks"].as_array().unwrap().iter();
     chunks
         .map(|chunk| chunk["data"].as_str().unwrap())
@@ -264,6 +264,32 @@ async fn unused_exec_is_stopped() {
         assert_eq!(end["termination"], "idle_timeout");
     }
 }
+
+#[tokio::test]
+async fn idle_time_begins_when_the_command_runs() {
+    let idle_timeout = Duration::from_millis(300);
+    let mut state = test_state();
+    let supervisor = CommandSupervisor::test_direct().with_max_concurrent(1, LIMIT);
+    let slot = supervisor.command_slot().await.unwrap();
+    state.bash_health = supervisor.health();
+    state.command_supervisor = Some(supervisor);
+    state.execs = BackgroundExecs::new(ExecLimits {
+        idle_timeout: Some(idle_timeout),
+        ..Default::default()
+    });
+    let client = Client::with_state(state);
+    let queue = async {
+        tokio::time::sleep(idle_timeout).await;
+        drop(slot);
+    };
+    let (id, ()) = tokio::join!(client.start("sleep 1000"), queue);
+    client.state.execs.wait_until_ended().await;
+
+    let end = client.output(&id, "0").await;
+    assert_eq!(end["termination"], "idle_timeout");
+    assert!(end["duration_ms"].as_u64().unwrap() >= 300, "{end}");
+}
+
 #[tokio::test]
 async fn number_of_running_execs_is_limited() {
     let mut state = test_state();
@@ -544,14 +570,17 @@ async fn metrics_count_execs() {
     let client = Client::new(ExecLimits::default());
     let id = client.start("true").await;
     client.finish(&id).await;
+    let id = client.start("sleep 1000").await;
+    client.ok("/v1/exec/stop", json!({"exec_id": id})).await;
     client.start("sleep 1000").await;
     let response = client.app.clone().oneshot(get_request("/metrics"));
     let body = to_bytes(response.await.unwrap().into_body(), usize::MAX);
     let text = String::from_utf8(body.await.unwrap().to_vec()).unwrap();
     for sample in [
         "agent_runtime_execs_running 1",
-        "agent_runtime_execs_ended 1",
+        "agent_runtime_execs_ended 2",
         r#"agent_runtime_commands_total{result="exited"} 1"#,
+        r#"agent_runtime_commands_total{result="stopped"} 1"#,
     ] {
         assert!(text.lines().any(|line| line == sample), "{text}");
     }

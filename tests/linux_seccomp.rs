@@ -1,11 +1,20 @@
 #[cfg(target_os = "linux")]
+#[path = "support/sandbox.rs"]
+mod sandbox;
+
+#[cfg(target_os = "linux")]
 mod linux_seccomp {
-    use agent_runtime::exec::{
-        EXEC_CONFIG_FD, EXEC_CONFIG_FLAG, ExecSpec, RlimitSpec, install_exec_fds,
+    use super::sandbox::{proot_available, skip};
+    use agent_runtime::{
+        config::LandlockPolicy,
+        exec::{
+            EXEC_CONFIG_FD, EXEC_CONFIG_FLAG, ExecSandboxSpec, ExecSpec, HostPaths, RlimitSpec,
+            install_exec_fds,
+        },
     };
     use std::{
         fs,
-        io::{Read as _, Write as _},
+        io::Read as _,
         os::{
             fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
             unix::process::CommandExt as _,
@@ -24,25 +33,19 @@ mod linux_seccomp {
         PathBuf::from(env!("CARGO_BIN_EXE_agent-runtime-net-probe"))
     }
 
-    fn proot_available() -> bool {
-        if Command::new("proot").arg("--version").output().is_ok() {
-            return true;
-        }
-        assert!(
-            std::env::var_os("AGENT_RUNTIME_TEST_REQUIRE_PROOT").is_none(),
-            "AGENT_RUNTIME_TEST_REQUIRE_PROOT is set, but proot is not installed"
-        );
-        // Unlike eprintln!, this is visible without --nocapture.
-        let _ = writeln!(std::io::stderr(), "SKIP: proot is not installed");
-        false
-    }
-
     fn run_target(program: &Path, args: &[String], inherit_fd9: bool) -> Output {
         let fixture = tempfile::tempdir().unwrap();
         let cgroup_procs = fixture.path().join("cgroup.procs");
         fs::write(&cgroup_procs, b"").unwrap();
         let spec = ExecSpec {
-            sandbox: Default::default(),
+            // Like a command in proot, which may use all files here.
+            sandbox: ExecSandboxSpec::Proot {
+                landlock: LandlockPolicy::Auto,
+                files: HostPaths {
+                    writable: vec!["/".into()],
+                    readonly: Vec::new(),
+                },
+            },
             cgroup_procs,
             program: program.to_path_buf(),
             args: args.to_vec(),
@@ -225,14 +228,16 @@ mod linux_seccomp {
         assert_eq!(String::from_utf8_lossy(&self_kill.stdout).trim(), "kill=ok");
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_x32_abi_does_not_exist() {
+        assert_probe_errno(&["syscall", "x32_getpid"], libc::ENOSYS);
+    }
+
     #[test]
     fn processes_outside_of_the_command_cannot_be_signaled() {
         if !agent_runtime::sandbox::landlock::probe_abi().is_ok_and(|abi| abi >= 6) {
-            let _ = writeln!(
-                std::io::stderr(),
-                "SKIP: this kernel cannot limit signals with Landlock"
-            );
-            return;
+            return skip("this kernel cannot limit signals with Landlock");
         }
         assert_probe_errno(&["kill", &std::process::id().to_string()], EPERM);
     }

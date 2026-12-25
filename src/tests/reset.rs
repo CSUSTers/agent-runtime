@@ -12,7 +12,6 @@ async fn reset_of_a_namespace_without_files_removes_nothing() {
     assert!(!reset(&app).await.removed);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn reset_removes_a_symbolic_link_but_not_its_target() {
     let state = test_state();
@@ -96,7 +95,6 @@ async fn reset_is_finished_after_the_client_disconnects() {
     assert!(reset(&app).await.removed);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn failed_reset_is_in_the_trace_after_the_client_disconnects() {
     use std::os::unix::fs::PermissionsExt as _;

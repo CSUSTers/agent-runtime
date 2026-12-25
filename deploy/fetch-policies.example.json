@@ -1,0 +1,30 @@
+{
+  "policies": {
+    "public": {},
+    "packages": {
+      "allow_hosts": ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org"],
+      "allow_connect": true
+    },
+    "code-host": {
+      "allow_hosts": ["api.code.example", "code.example"],
+      "credentials": [
+        {
+          "host": "api.code.example",
+          "header": "Authorization",
+          "value_file": "/etc/agent-fetch/code-host.header"
+        }
+      ]
+    },
+    "internal": {
+      "allow_hosts": [],
+      "private_targets": [
+        {
+          "host": "wiki.corp.example",
+          "port": 443,
+          "cidrs": ["10.20.0.0/16"],
+          "ca_file": "/etc/agent-fetch/corp-ca.pem"
+        }
+      ]
+    }
+  }
+}

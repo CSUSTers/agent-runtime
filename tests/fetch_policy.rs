@@ -1,13 +1,16 @@
+#[path = "support/broker.rs"]
+mod broker;
+
 use agent_runtime::fetch_policy::{
-    BodyReplay, BudgetTracker, DEFAULT_USER_AGENT, HeaderPolicy, NeedsFreshResolution, PolicyCode,
-    PolicyConfig, RedirectPolicy, TargetHost, TargetPolicy,
+    BudgetTracker, DEFAULT_USER_AGENT, HeaderPolicy, PolicyCode, PolicyConfig, RedirectPolicy,
+    TargetHost, TargetPolicy,
 };
-use http::{Method, StatusCode};
+use http::{HeaderName, Method, StatusCode};
 use ipnet::IpNet;
 use std::net::{IpAddr, SocketAddr};
 
 fn defaults() -> PolicyConfig {
-    PolicyConfig::approved_defaults()
+    broker::config(&[("AGENT_FETCH_DENY_CIDRS", "")]).policy_config()
 }
 
 fn targets() -> TargetPolicy {
@@ -19,7 +22,7 @@ fn headers() -> HeaderPolicy {
 }
 
 fn redirects() -> RedirectPolicy {
-    RedirectPolicy::new(defaults())
+    RedirectPolicy::new(&defaults())
 }
 
 fn raw_headers(values: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -36,7 +39,6 @@ fn approved_defaults_are_exact() {
     assert_eq!(config.response_header_bytes, 32 * 1024);
     assert_eq!(config.response_network_bytes, 16 * 1024 * 1024);
     assert_eq!(config.response_decoded_bytes, 32 * 1024 * 1024);
-    assert_eq!(config.max_decompression_ratio, 20);
     assert_eq!(config.max_redirects, 5);
     assert!(config.deny_cidrs.is_empty());
     assert!(config.credential_header_names.is_empty());
@@ -54,7 +56,6 @@ fn canonical_public_hosts_and_literal_addresses_are_normalized_once() {
     );
     assert_eq!(domain.port, 443);
     assert_eq!(domain.host, TargetHost::Name("public.example".to_string()));
-    assert_eq!(domain.resolution, NeedsFreshResolution);
 
     let ipv4 = policy.normalize("http://93.184.216.34:8080/index").unwrap();
     assert_eq!(ipv4.port, 8080);
@@ -73,48 +74,31 @@ fn canonical_public_hosts_and_literal_addresses_are_normalized_once() {
 }
 
 #[test]
-fn ambiguous_or_noncanonical_urls_are_rejected_before_parser_reinterpretation() {
+fn urls_without_a_web_host_or_with_credentials_are_rejected() {
     let policy = targets();
-    let rejected = [
-        "ftp://public.example/",
-        "https://user@public.example/",
-        "https://public.example/#fragment",
-        "https://public.example/with space",
-        "https://public.example/\nnext",
-        "https:\\public.example\\admin",
-        "https://",
-        "https:///missing.example",
-        "https://localhost/",
-        "https://public。example/",
-        "https://public%2eexample/",
-        "http://public.example:80/",
-        "https://public.example:443/",
-        "https://public.example:0/",
-        "https://public.example:0443/",
-        "https://public.example:65536/",
-        "https://2130706433/",
-        "https://0x7f000001/",
-        "https://0177.0.0.1/",
-        "https://127.000.000.001/",
-        "https://[2001:0DB8::1]/",
-        "https://[2001:0db8:0:0:0:0:0:1]/",
-        "https://[fe80::1%25eth0]/",
-        "https://public.example/%252e%252e/admin",
-        "https://public.example/%25%32%65/admin",
-        "https://-bad.example/",
-        "https://bad-.example/",
-        "https://bad..example/",
-    ];
-    for raw in rejected {
-        assert!(
-            policy.normalize(raw).is_err(),
-            "unexpectedly accepted {raw}"
-        );
+    for (raw, code) in [
+        ("ftp://public.example/", PolicyCode::UnsupportedScheme),
+        ("file:///etc/passwd", PolicyCode::UnsupportedScheme),
+        (
+            "https://user@public.example/",
+            PolicyCode::AmbiguousAuthority,
+        ),
+        (
+            "https://:secret@public.example/",
+            PolicyCode::AmbiguousAuthority,
+        ),
+        ("/only/a/path", PolicyCode::InvalidUrl),
+        ("https://", PolicyCode::InvalidUrl),
+        ("https://public.example:65536/", PolicyCode::InvalidUrl),
+        ("https://[fe80::1%25eth0]/", PolicyCode::InvalidUrl),
+        ("https://999.0.0.1/", PolicyCode::InvalidUrl),
+    ] {
+        assert_eq!(policy.normalize(raw).unwrap_err().code(), code, "{raw}");
     }
 }
 
 #[test]
-fn complete_public_answers_are_sorted_deduplicated_and_keep_the_original_port() {
+fn complete_public_answers_keep_their_order_and_the_original_port() {
     let policy = targets();
     let reviewed = policy
         .normalize("https://public.example:8443/data")
@@ -122,23 +106,26 @@ fn complete_public_answers_are_sorted_deduplicated_and_keep_the_original_port() 
     let public_v4: IpAddr = "93.184.216.34".parse().unwrap();
     let public_v6: IpAddr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
     let approved = policy
-        .review_answers(reviewed, &[public_v6, public_v4, public_v4])
+        .review_answers(reviewed, &[public_v6, public_v4, public_v6], &[])
         .unwrap();
     assert_eq!(
         approved.addresses,
         vec![
-            SocketAddr::new(public_v4, 8443),
             SocketAddr::new(public_v6, 8443),
+            SocketAddr::new(public_v4, 8443),
         ]
     );
 }
 
 #[test]
-fn empty_mixed_cname_and_rebinding_answers_fail_closed() {
+fn empty_mixed_and_cname_answers_fail_closed() {
     let policy = targets();
     let target = || policy.normalize("https://public.example/data").unwrap();
     assert_eq!(
-        policy.review_answers(target(), &[]).unwrap_err().code(),
+        policy
+            .review_answers(target(), &[], &[])
+            .unwrap_err()
+            .code(),
         PolicyCode::EmptyAnswers
     );
     assert_eq!(
@@ -149,6 +136,7 @@ fn empty_mixed_cname_and_rebinding_answers_fail_closed() {
                     "93.184.216.34".parse().unwrap(),
                     "fd00::10".parse().unwrap(),
                 ],
+                &[]
             )
             .unwrap_err()
             .code(),
@@ -158,20 +146,7 @@ fn empty_mixed_cname_and_rebinding_answers_fail_closed() {
     let cname_final_private = ["10.0.0.8".parse().unwrap()];
     assert_eq!(
         policy
-            .review_answers(target(), &cname_final_private)
-            .unwrap_err()
-            .code(),
-        PolicyCode::RestrictedAddress
-    );
-
-    let first = policy
-        .review_answers(target(), &["93.184.216.34".parse().unwrap()])
-        .unwrap();
-    let retry = first.into_retry();
-    assert_eq!(retry.resolution, NeedsFreshResolution);
-    assert_eq!(
-        policy
-            .review_answers(retry.target, &["127.0.0.1".parse().unwrap()])
+            .review_answers(target(), &cname_final_private, &[])
             .unwrap_err()
             .code(),
         PolicyCode::RestrictedAddress
@@ -186,6 +161,7 @@ fn every_builtin_non_public_address_class_is_rejected() {
         "10.0.0.1",
         "100.64.0.1",
         "127.0.0.1",
+        "168.63.129.16",
         "169.254.169.254",
         "172.16.0.1",
         "192.0.0.1",
@@ -209,6 +185,7 @@ fn every_builtin_non_public_address_class_is_rejected() {
         "3fff::1",
         "::ffff:127.0.0.1",
         "64:ff9b::7f00:1",
+        "64:ff9b::a83f:8110",
         "64:ff9b:1:a00:0:100::",
         "2002:0a00:0001::",
         "2001:0000:4136:e378:8000:63bf:3f57:fefe",
@@ -218,7 +195,7 @@ fn every_builtin_non_public_address_class_is_rejected() {
         let answer = raw.parse().unwrap();
         assert_eq!(
             policy
-                .review_answers(reviewed, &[answer])
+                .review_answers(reviewed, &[answer], &[])
                 .unwrap_err()
                 .code(),
             PolicyCode::RestrictedAddress,
@@ -246,7 +223,7 @@ fn canonical_globally_reachable_and_publicly_embedded_addresses_are_allowed() {
     for raw in public {
         let target = policy.normalize("https://public.example/").unwrap();
         policy
-            .review_answers(target, &[raw.parse().unwrap()])
+            .review_answers(target, &[raw.parse().unwrap()], &[])
             .unwrap_or_else(|error| panic!("rejected public address {raw}: {error}"));
     }
 }
@@ -263,7 +240,7 @@ fn configured_deployment_cidrs_are_denied_for_both_families() {
         let reviewed = policy.normalize("https://public.example/").unwrap();
         assert_eq!(
             policy
-                .review_answers(reviewed, &[answer.parse().unwrap()])
+                .review_answers(reviewed, &[answer.parse().unwrap()], &[])
                 .unwrap_err()
                 .code(),
             PolicyCode::RestrictedAddress
@@ -273,7 +250,7 @@ fn configured_deployment_cidrs_are_denied_for_both_families() {
     let reviewed = policy.normalize("https://public.example/").unwrap();
     assert_eq!(
         policy
-            .review_answers(reviewed, &["64:ff9b::5db8:d822".parse().unwrap()])
+            .review_answers(reviewed, &["64:ff9b::5db8:d822".parse().unwrap()], &[])
             .unwrap_err()
             .code(),
         PolicyCode::RestrictedAddress
@@ -281,24 +258,15 @@ fn configured_deployment_cidrs_are_denied_for_both_families() {
 }
 
 #[test]
-fn literal_targets_must_be_public_and_answers_must_match_the_literal() {
+fn literal_targets_must_be_public() {
     let policy = targets();
     let private = policy.normalize("http://127.0.0.1/").unwrap();
     assert_eq!(
         policy
-            .review_answers(private, &["127.0.0.1".parse().unwrap()])
+            .review_answers(private, &["127.0.0.1".parse().unwrap()], &[])
             .unwrap_err()
             .code(),
         PolicyCode::RestrictedAddress
-    );
-
-    let public = policy.normalize("https://93.184.216.34/").unwrap();
-    assert_eq!(
-        policy
-            .review_answers(public, &["1.1.1.1".parse().unwrap()])
-            .unwrap_err()
-            .code(),
-        PolicyCode::AnswerMismatch
     );
 }
 
@@ -307,8 +275,9 @@ fn application_headers_are_allowed_and_sensitive_names_are_case_insensitive() {
     let mut config = defaults();
     config
         .credential_header_names
-        .push("X-Tenant-Secret".to_string());
-    let reviewed = HeaderPolicy::new(config)
+        .push(HeaderName::from_static("x-tenant-secret"));
+    let policy = HeaderPolicy::new(config);
+    let reviewed = policy
         .review(&raw_headers(&[
             ("Authorization", "Bearer secret"),
             ("Cookie", "session=secret"),
@@ -317,12 +286,12 @@ fn application_headers_are_allowed_and_sensitive_names_are_case_insensitive() {
             ("X-Application", "allowed"),
         ]))
         .unwrap();
-    assert_eq!(reviewed.headers.len(), 6);
-    assert!(reviewed.is_sensitive("AUTHORIZATION"));
-    assert!(reviewed.is_sensitive("cookie"));
-    assert!(reviewed.is_sensitive("x-api-key"));
-    assert!(reviewed.is_sensitive("X-TENANT-SECRET"));
-    assert!(!reviewed.is_sensitive("x-application"));
+    assert_eq!(reviewed.len(), 6);
+    assert!(policy.is_sensitive("AUTHORIZATION"));
+    assert!(policy.is_sensitive("cookie"));
+    assert!(policy.is_sensitive("x-api-key"));
+    assert!(policy.is_sensitive("X-TENANT-SECRET"));
+    assert!(!policy.is_sensitive("x-application"));
 }
 
 #[test]
@@ -331,11 +300,8 @@ fn header_policy_injects_exact_default_user_agent() {
         .review(&raw_headers(&[("X-Application", "allowed")]))
         .unwrap();
 
-    assert_eq!(
-        reviewed.headers.get("user-agent").unwrap(),
-        DEFAULT_USER_AGENT
-    );
-    assert!(reviewed.headers.contains_key("x-application"));
+    assert_eq!(reviewed.get("user-agent").unwrap(), DEFAULT_USER_AGENT);
+    assert!(reviewed.contains_key("x-application"));
 }
 
 #[test]
@@ -344,8 +310,8 @@ fn caller_user_agent_suppresses_default_case_insensitively() {
         .review(&raw_headers(&[("uSeR-aGeNt", "caller")]))
         .unwrap();
 
-    assert_eq!(reviewed.headers.get("user-agent").unwrap(), "caller");
-    assert_eq!(reviewed.headers.get_all("user-agent").iter().count(), 1);
+    assert_eq!(reviewed.get("user-agent").unwrap(), "caller");
+    assert_eq!(reviewed.get_all("user-agent").iter().count(), 1);
 }
 
 #[test]
@@ -357,8 +323,8 @@ fn duplicate_caller_user_agent_uses_last_value_only() {
         ]))
         .unwrap();
 
-    assert_eq!(reviewed.headers.get("user-agent").unwrap(), "second");
-    assert_eq!(reviewed.headers.get_all("user-agent").iter().count(), 1);
+    assert_eq!(reviewed.get("user-agent").unwrap(), "second");
+    assert_eq!(reviewed.get_all("user-agent").iter().count(), 1);
 }
 
 #[test]
@@ -371,7 +337,6 @@ fn non_user_agent_duplicate_semantics_are_unchanged() {
         .unwrap();
 
     let values = reviewed
-        .headers
         .get_all("x-repeat")
         .iter()
         .map(|value| value.to_str().unwrap())
@@ -400,12 +365,11 @@ fn final_map_budget_includes_default_or_winning_user_agent() {
             ("USER-AGENT", "x"),
         ]))
         .unwrap();
-    assert_eq!(reviewed.wire_bytes, ("user-agent".len() + 2 + 1 + 2) as u64);
-    assert_eq!(reviewed.headers.get("user-agent").unwrap(), "x");
+    assert_eq!(reviewed.get("user-agent").unwrap(), "x");
 }
 
 #[test]
-fn transport_and_proxy_headers_are_rejected() {
+fn transport_headers_are_rejected() {
     let policy = headers();
     let denied = [
         "Host",
@@ -419,12 +383,6 @@ fn transport_and_proxy_headers_are_rejected() {
         "Proxy-Authenticate",
         "Proxy-Connection",
         "Keep-Alive",
-        "Forwarded",
-        "X-Forwarded-For",
-        "X-Forwarded-Host",
-        "X-Forwarded-Proto",
-        "Via",
-        "X-Real-IP",
     ];
     for name in denied {
         assert_eq!(
@@ -455,10 +413,9 @@ fn header_tokens_values_and_exact_wire_size_are_enforced() {
     let mut config = defaults();
     config.request_header_bytes = 25;
     let policy = HeaderPolicy::new(config);
-    let exact = policy
+    policy
         .review(&raw_headers(&[("x", "value"), ("User-Agent", "a")]))
         .unwrap();
-    assert_eq!(exact.wire_bytes, 25);
     assert_eq!(
         policy
             .review(&raw_headers(&[("x", "values"), ("User-Agent", "a")]))
@@ -469,7 +426,7 @@ fn header_tokens_values_and_exact_wire_size_are_enforced() {
 }
 
 #[test]
-fn redirects_resolve_relative_locations_and_always_require_fresh_resolution() {
+fn redirects_resolve_relative_locations() {
     let current = targets().normalize("https://a.example/one/start").unwrap();
     let reviewed_headers = headers()
         .review(&raw_headers(&[("X-Application", "allowed")]))
@@ -481,24 +438,22 @@ fn redirects_resolve_relative_locations_and_always_require_fresh_resolution() {
             "../next",
             reviewed_headers,
             Method::GET,
-            BodyReplay::Empty,
+            false,
             0,
         )
         .unwrap();
     assert_eq!(next.target.url.as_str(), "https://a.example/next");
-    assert_eq!(next.resolution, NeedsFreshResolution);
-    assert_eq!(next.hops, 1);
 }
 
 #[test]
-fn redirects_strip_all_cross_origin_credentials_but_preserve_same_origin_headers() {
+fn redirects_strip_custom_headers_only_across_origins() {
     let mut config = defaults();
     config
         .credential_header_names
-        .push("X-Tenant-Secret".to_string());
+        .push(HeaderName::from_static("x-tenant-secret"));
     let target_policy = TargetPolicy::new(config.clone());
     let header_policy = HeaderPolicy::new(config.clone());
-    let redirect_policy = RedirectPolicy::new(config);
+    let redirect_policy = RedirectPolicy::new(&config);
     let current = target_policy.normalize("https://a.example/start").unwrap();
     let make_headers = || {
         header_policy
@@ -519,11 +474,11 @@ fn redirects_strip_all_cross_origin_credentials_but_preserve_same_origin_headers
             "/same",
             make_headers(),
             Method::POST,
-            BodyReplay::Replayable { bytes: 12 },
+            false,
             0,
         )
         .unwrap();
-    assert_eq!(same.headers.headers.len(), 6);
+    assert_eq!(same.headers.len(), 6);
 
     let cross = redirect_policy
         .review(
@@ -532,16 +487,15 @@ fn redirects_strip_all_cross_origin_credentials_but_preserve_same_origin_headers
             "https://b.example/next",
             make_headers(),
             Method::POST,
-            BodyReplay::Replayable { bytes: 12 },
+            false,
             0,
         )
         .unwrap();
-    assert!(!cross.headers.contains("authorization"));
-    assert!(!cross.headers.contains("cookie"));
-    assert!(!cross.headers.contains("x-api-key"));
-    assert!(!cross.headers.contains("x-tenant-secret"));
-    assert!(cross.headers.contains("x-application"));
-    assert_eq!(cross.body, BodyReplay::Replayable { bytes: 12 });
+    assert!(!cross.headers.contains_key("authorization"));
+    assert!(!cross.headers.contains_key("cookie"));
+    assert!(!cross.headers.contains_key("x-api-key"));
+    assert!(!cross.headers.contains_key("x-tenant-secret"));
+    assert!(!cross.headers.contains_key("x-application"));
 }
 
 #[test]
@@ -549,10 +503,10 @@ fn redirects_preserve_user_agent_while_stripping_credentials() {
     let mut config = defaults();
     config
         .credential_header_names
-        .push("X-Tenant-Secret".to_string());
+        .push(HeaderName::from_static("x-tenant-secret"));
     let target_policy = TargetPolicy::new(config.clone());
     let header_policy = HeaderPolicy::new(config.clone());
-    let redirect_policy = RedirectPolicy::new(config);
+    let redirect_policy = RedirectPolicy::new(&config);
     let current = target_policy.normalize("https://a.example/start").unwrap();
     let reviewed = header_policy
         .review(&raw_headers(&[
@@ -568,51 +522,17 @@ fn redirects_preserve_user_agent_while_stripping_credentials() {
             "https://b.example/next",
             reviewed,
             Method::GET,
-            BodyReplay::Empty,
+            false,
             0,
         )
         .unwrap();
-    assert!(!next.headers.contains("authorization"));
-    assert!(!next.headers.contains("x-tenant-secret"));
-    assert_eq!(
-        next.headers.headers.get("user-agent").unwrap(),
-        DEFAULT_USER_AGENT
-    );
-    assert!(!next.headers.is_sensitive("user-agent"));
+    assert!(!next.headers.contains_key("authorization"));
+    assert!(!next.headers.contains_key("x-tenant-secret"));
+    assert_eq!(next.headers.get("user-agent").unwrap(), DEFAULT_USER_AGENT);
 }
 
 #[test]
-fn redirect_policy_applies_its_own_admin_sensitive_names() {
-    let current = targets().normalize("https://a.example/start").unwrap();
-    let reviewed_headers = headers()
-        .review(&raw_headers(&[
-            ("X-Deployment-Credential", "secret"),
-            ("X-Application", "allowed"),
-        ]))
-        .unwrap();
-    assert!(!reviewed_headers.is_sensitive("x-deployment-credential"));
-
-    let mut config = defaults();
-    config
-        .credential_header_names
-        .push("X-Deployment-Credential".to_string());
-    let next = RedirectPolicy::new(config)
-        .review(
-            &current,
-            StatusCode::FOUND,
-            "https://b.example/next",
-            reviewed_headers,
-            Method::GET,
-            BodyReplay::Empty,
-            0,
-        )
-        .unwrap();
-    assert!(!next.headers.contains("x-deployment-credential"));
-    assert!(next.headers.contains("x-application"));
-}
-
-#[test]
-fn redirect_limits_downgrades_and_raw_location_ambiguities_are_rejected() {
+fn redirect_limits_downgrades_and_credentials_are_rejected() {
     let current = targets().normalize("https://a.example/start").unwrap();
     let call = |location: &str, hops: u8| {
         redirects().review(
@@ -621,7 +541,7 @@ fn redirect_limits_downgrades_and_raw_location_ambiguities_are_rejected() {
             location,
             headers().review(&[]).unwrap(),
             Method::GET,
-            BodyReplay::Empty,
+            false,
             hops,
         )
     };
@@ -633,62 +553,49 @@ fn redirect_limits_downgrades_and_raw_location_ambiguities_are_rejected() {
         call("https://b.example/sixth", 5).unwrap_err().code(),
         PolicyCode::TooManyRedirects
     );
-    for location in ["https://user@b.example/", "//b%2eexample/", "/%252e%252e"] {
-        assert!(call(location, 0).is_err(), "accepted redirect {location}");
-    }
+    assert_eq!(
+        call("https://user@b.example/", 0).unwrap_err().code(),
+        PolicyCode::AmbiguousAuthority
+    );
 }
 
 #[test]
-fn redirect_method_and_body_replay_semantics_are_explicit() {
+fn only_a_redirect_that_drops_the_body_is_followed_after_an_upload() {
     let current = targets().normalize("https://a.example/start").unwrap();
-    let review = |status, method, body| {
+    let review = |status, method, has_body| {
         redirects().review(
             &current,
             status,
             "/next",
             headers().review(&[]).unwrap(),
             method,
-            body,
+            has_body,
             0,
         )
     };
 
     for status in [StatusCode::MOVED_PERMANENTLY, StatusCode::FOUND] {
-        let next = review(
-            status,
-            Method::POST,
-            BodyReplay::NonReplayable { bytes: Some(12) },
-        )
-        .unwrap();
+        let next = review(status, Method::POST, true).unwrap();
         assert_eq!(next.method, Method::GET);
-        assert_eq!(next.body, BodyReplay::Empty);
+        assert_eq!(
+            review(status, Method::PUT, true).unwrap_err().code(),
+            PolicyCode::BodyNotReplayable
+        );
     }
-    let see_other = review(
-        StatusCode::SEE_OTHER,
-        Method::PUT,
-        BodyReplay::NonReplayable { bytes: Some(12) },
-    )
-    .unwrap();
-    assert_eq!(see_other.method, Method::GET);
-    assert_eq!(see_other.body, BodyReplay::Empty);
-
+    for (method, next) in [(Method::PUT, Method::GET), (Method::HEAD, Method::HEAD)] {
+        let see_other = review(StatusCode::SEE_OTHER, method, true).unwrap();
+        assert_eq!(see_other.method, next);
+    }
     for status in [
         StatusCode::TEMPORARY_REDIRECT,
         StatusCode::PERMANENT_REDIRECT,
     ] {
         assert_eq!(
-            review(
-                status,
-                Method::POST,
-                BodyReplay::NonReplayable { bytes: Some(12) },
-            )
-            .unwrap_err()
-            .code(),
+            review(status, Method::POST, true).unwrap_err().code(),
             PolicyCode::BodyNotReplayable
         );
-        let replayed = review(status, Method::POST, BodyReplay::Replayable { bytes: 12 }).unwrap();
-        assert_eq!(replayed.method, Method::POST);
-        assert_eq!(replayed.body, BodyReplay::Replayable { bytes: 12 });
+        let same = review(status, Method::POST, false).unwrap();
+        assert_eq!(same.method, Method::POST);
     }
 }
 
@@ -729,22 +636,5 @@ fn response_header_wire_budget_is_checked_per_header() {
             .unwrap_err()
             .code(),
         PolicyCode::BudgetExceeded
-    );
-}
-
-#[test]
-fn decompression_ratio_is_limited_and_needs_network_bytes() {
-    let mut ratio = BudgetTracker::new(defaults());
-    assert_eq!(
-        ratio.record_response_decoded_chunk(1).unwrap_err().code(),
-        PolicyCode::DecompressionRatioExceeded
-    );
-
-    let mut ratio = BudgetTracker::new(defaults());
-    ratio.record_response_network_chunk(1).unwrap();
-    ratio.record_response_decoded_chunk(20).unwrap();
-    assert_eq!(
-        ratio.record_response_decoded_chunk(1).unwrap_err().code(),
-        PolicyCode::DecompressionRatioExceeded
     );
 }

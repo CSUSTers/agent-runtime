@@ -1,14 +1,19 @@
 #[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    use agent_runtime::fetch_cli::{FetchCli, FetchExit, run_fetch};
+    use agent_runtime::fetch_cli::{FetchCli, FetchExit, run_fetch, run_proxy};
+
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "proxy") {
+        match run_proxy(args.collect()).await {
+            Ok(code) => std::process::exit(code),
+            Err(error) => fail("fetch proxy", &error),
+        }
+    }
 
     let cli = match FetchCli::parse(std::env::args()) {
         Ok(cli) => cli,
-        Err(error) => {
-            eprintln!("fetch: {error}");
-            std::process::exit(error.exit_code() as i32);
-        }
+        Err(error) => fail("fetch", &error),
     };
     match run_fetch(
         cli,
@@ -22,11 +27,17 @@ async fn main() {
         Err(error) if error.is_broken_pipe() => {
             std::process::exit(FetchExit::Success as i32);
         }
-        Err(error) => {
-            eprintln!("fetch: {error}");
-            std::process::exit(error.exit_code() as i32);
-        }
+        Err(error) => fail("fetch", &error),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn fail(program: &str, error: &agent_runtime::fetch_cli::FetchError) -> ! {
+    use std::io::Write as _;
+
+    // Unlike eprintln!, this does not panic if nobody reads the message any more.
+    let _ = writeln!(std::io::stderr(), "{program}: {error}");
+    std::process::exit(error.exit_code() as i32);
 }
 
 #[cfg(not(target_os = "linux"))]

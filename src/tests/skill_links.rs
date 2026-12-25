@@ -71,27 +71,13 @@ async fn dotenv_link_out_of_the_skills_is_an_error_that_names_the_link() {
 #[tokio::test]
 async fn proot_hides_the_targets_of_links() {
     if !proot_available() {
-        eprintln!("SKIP: proot is not available");
         return;
     }
     let (mut state, _) = skills_with_links();
     state.bash_sandbox.effective = BashSandboxMode::Proot;
-    let output = run_bash_for_test(
-        &state,
-        &BashRequest {
-            common: common("namespace", "run"),
-            command: "cat /skills/alpha/bin/tool; cat /skills/beta/config/other \
-                /skills/beta/config/.env /skills/beta/config/prod.env /skills/beta/.env/key 2>&1"
-                .into(),
-            timeout: String::new(),
-            timeout_ms: None,
-            bash_env_version: None,
-            env: Default::default(),
-            skill_env: Vec::new(),
-        },
-    )
-    .await
-    .unwrap();
+    let command = "cat /skills/alpha/bin/tool; cat /skills/beta/config/other \
+        /skills/beta/config/.env /skills/beta/config/prod.env /skills/beta/.env/key 2>&1";
+    let output = run_command(&state, command).await;
     assert!(output.stdout.starts_with("tool\n"), "{output:?}");
     assert!(!output.stdout.contains("secret"), "{output:?}");
 }

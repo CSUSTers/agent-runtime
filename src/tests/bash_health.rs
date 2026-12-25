@@ -14,12 +14,7 @@ async fn unavailable_bash_keeps_the_first_reason_and_the_file_endpoints() {
     assert_eq!(category, "enforcement");
 
     let app = app(state);
-    let response = app
-        .clone()
-        .oneshot(get_request("/v1/status"))
-        .await
-        .unwrap();
-    let status = error_body(response).await;
+    let (_, status) = get(&app, "/v1/status").await;
     assert_eq!(status["bash_failure"], "enforcement");
     let since = since.duration_since(std::time::UNIX_EPOCH).unwrap();
     assert_eq!(status["bash_failed_at"], since.as_secs());
@@ -38,17 +33,16 @@ async fn disabled_bash_does_not_affect_readiness() {
     state.command_supervisor = None;
     state.bash_health = BashHealth::disabled();
     let app = app(state);
-    let get = |path: &'static str| app.clone().oneshot(get_request(path));
 
-    assert_eq!(get("/readyz").await.unwrap().status(), StatusCode::OK);
-    let status = error_body(get("/v1/status").await.unwrap()).await;
+    assert_eq!(get(&app, "/readyz").await.0, StatusCode::OK);
+    let (_, status) = get(&app, "/v1/status").await;
     assert_eq!(status["ok"], true, "{status}");
     assert_eq!(status["bash_enabled"], false);
     assert_eq!(status["bash_ready"], false);
     assert_eq!(status["readiness_error"], "");
     assert!(status.get("bash_failure").is_none(), "{status}");
-    let metrics = get("/metrics").await.unwrap().into_body();
-    let metrics = to_bytes(metrics, usize::MAX).await.unwrap();
+    let metrics = app.clone().oneshot(get_request("/metrics")).await.unwrap();
+    let metrics = to_bytes(metrics.into_body(), usize::MAX).await.unwrap();
     assert!(!String::from_utf8_lossy(&metrics).contains("agent_runtime_bash_ready"));
 
     let (status, body) = call(&app, "/v1/bash", json!({"command": "true"})).await;

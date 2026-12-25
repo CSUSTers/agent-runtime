@@ -1,5 +1,8 @@
 #![cfg(target_os = "linux")]
 
+#[path = "support/sandbox.rs"]
+mod sandbox;
+
 use agent_runtime::{
     BashSandboxMode, SandboxProbeResult,
     config::{ConfiguredSandboxMode, LandlockPolicy},
@@ -17,7 +20,7 @@ use agent_runtime::{
 use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, Read},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
@@ -39,12 +42,12 @@ fn strict_namespace_syscalls() {
     if !in_jail {
         apply_untrusted_seccomp_with(SeccompProfile::StrictNamespace).unwrap();
     }
-    let denied = |number| {
+    let fails_with = |errno, number| {
         let result = unsafe { libc::syscall(number, 0, 0, 0, 0, 0, 0) };
         assert_eq!(result, -1, "syscall {number}");
         assert_eq!(
             io::Error::last_os_error().raw_os_error(),
-            Some(libc::EPERM),
+            Some(errno),
             "syscall {number}"
         );
     };
@@ -72,13 +75,12 @@ fn strict_namespace_syscalls() {
         libc::SYS_pidfd_send_signal,
         libc::SYS_rt_sigqueueinfo,
     ] {
-        denied(syscall);
-        #[cfg(target_arch = "x86_64")]
-        denied(syscall | 0x4000_0000);
+        fails_with(libc::EPERM, syscall);
     }
+    // The x32 ABI does not exist in the sandbox.
     #[cfg(target_arch = "x86_64")]
-    for compat in [521, 539, 540] {
-        denied(compat | 0x4000_0000);
+    for syscall in [libc::SYS_getpid, libc::SYS_mount] {
+        fails_with(libc::ENOSYS, syscall | 0x4000_0000);
     }
     for (family, allowed) in [
         (libc::AF_UNIX, true),
@@ -169,11 +171,8 @@ fn spec(root: &Path, id: &str, cwd: &str, command: &str, policy: LandlockPolicy)
 }
 
 fn check_control_and_seccomp(root: &Path, policy: LandlockPolicy) {
-    fs::copy(
-        std::env::current_exe().unwrap(),
-        root.join("workspace/check"),
-    )
-    .unwrap();
+    let program = std::env::current_exe().unwrap();
+    sandbox::copy_program(&program, &root.join("workspace/check"));
     let mut spec = spec(root, "control", "/workspace", "", policy);
     spec.program = "/workspace/check".into();
     spec.args = vec!["--exact".into(), "strict_namespace_syscalls".into()];
@@ -215,6 +214,9 @@ fn check_control_and_seccomp(root: &Path, policy: LandlockPolicy) {
 
 #[test]
 fn a_missing_system_call_is_named_as_the_reason() {
+    if !sandbox::namespace_available() {
+        return;
+    }
     // The filter applies only to this new thread and to the probe that it starts.
     let probe = std::thread::spawn(|| {
         let filter: BpfProgram = SeccompFilter::new(
@@ -232,26 +234,19 @@ fn a_missing_system_call_is_named_as_the_reason() {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(probe_sandbox(
-                root.path(),
-                Path::new(HELPER),
-                LandlockPolicy::Auto,
-            ))
+            .block_on(probe_sandbox(root.path(), Path::new(HELPER)))
     });
-    let reason = probe.join().unwrap().namespace_error.unwrap();
-    if reason.starts_with("NamespaceEnter: unshare:")
-        && std::env::var_os("AGENT_RUNTIME_TEST_REQUIRE_NAMESPACE").is_none()
-    {
-        let _ = writeln!(
-            io::stderr(),
-            "SKIP: unprivileged namespaces unavailable: {reason}"
-        );
-        return;
-    }
+    let probe = probe.join().unwrap();
+    let reason = probe.namespace_error.unwrap();
     assert!(
         reason.contains("mount_setattr: Function not implemented"),
         "{reason}"
     );
+    // Commands in proot use Landlock, too.
+    match landlock::probe_abi() {
+        Ok(abi) => assert_eq!(probe.landlock_abi, abi),
+        Err(error) => assert_eq!(probe.landlock_error, Some(format!("Landlock: {error}"))),
+    }
 
     let resolve = |configured| {
         let probe = SandboxProbeResult {
@@ -272,7 +267,7 @@ fn a_missing_system_call_is_named_as_the_reason() {
 async fn namespace_probe_and_real_commands() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
-    let probe = probe_sandbox(root, Path::new(HELPER), LandlockPolicy::Auto).await;
+    let probe = probe_sandbox(root, Path::new(HELPER)).await;
     eprintln!("probe={}", serde_json::to_string(&probe).unwrap());
     assert!(
         fs::read_dir(root.join(".runtime-jails"))
@@ -280,22 +275,13 @@ async fn namespace_probe_and_real_commands() {
             .next()
             .is_none()
     );
-    if let Some(reason) = probe.namespace_error.as_deref()
-        && reason.starts_with("NamespaceEnter: unshare:")
-        && std::env::var_os("AGENT_RUNTIME_TEST_REQUIRE_NAMESPACE").is_none()
-    {
-        // Unlike eprintln!, this is visible without --nocapture.
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIP: unprivileged namespaces unavailable: {reason}"
-        );
+    if !sandbox::namespace_available() {
         return;
     }
     assert!(probe.namespace_ok, "{:?}", probe.namespace_error);
     let policy = match landlock::probe_abi() {
         Ok(abi) => {
-            assert!(probe.landlock_ok && abi > 0, "{:?}", probe.landlock_error);
-            assert_eq!(probe.landlock_abi, abi);
+            assert_eq!(probe.landlock_abi, abi, "{:?}", probe.landlock_error);
             LandlockPolicy::Required
         }
         Err(error) => {
@@ -303,7 +289,8 @@ async fn namespace_probe_and_real_commands() {
                 error.raw_os_error(),
                 Some(libc::ENOSYS | libc::EOPNOTSUPP)
             ));
-            assert!(!probe.landlock_ok && probe.landlock_abi == 0);
+            assert_eq!(probe.landlock_abi, 0);
+            assert_eq!(probe.landlock_error, Some(format!("Landlock: {error}")));
             LandlockPolicy::Auto
         }
     };
@@ -371,7 +358,9 @@ async fn namespace_probe_and_real_commands() {
             command.args[1].push_str("for p in /skills/[0-9]*/.env; do test ! -s \"$p\"; done");
         }
         let started = Instant::now();
-        let mut spawned = spawn_exec_helper(Path::new(HELPER), &command).unwrap();
+        let mut spawned = spawn_exec_helper(Path::new(HELPER), &command)
+            .await
+            .unwrap();
         assert_eq!(
             spawned.wait_for_startup().await.unwrap(),
             ExecStartupOutcome::TargetExecSucceeded
@@ -389,20 +378,21 @@ async fn namespace_probe_and_real_commands() {
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), cwd);
     }
     check_control_and_seccomp(root, policy);
-    let start = |id: &str, script: &str| {
+    let start = async |id: &str, script: &str| {
         spawn_exec_helper(
             Path::new(HELPER),
             &spec(root, id, "/workspace", script, policy),
         )
+        .await
         .unwrap()
     };
-    let mut exit = start("exit", "exit 78");
+    let mut exit = start("exit", "exit 78").await;
     assert_eq!(
         exit.wait_for_startup().await.unwrap(),
         ExecStartupOutcome::TargetExecSucceeded
     );
     assert_eq!(exit.child.wait().await.unwrap().code(), Some(78));
-    let mut signaled = start("kill", "exec sleep 10");
+    let mut signaled = start("kill", "exec sleep 10").await;
     assert_eq!(
         signaled.wait_for_startup().await.unwrap(),
         ExecStartupOutcome::TargetExecSucceeded
@@ -420,7 +410,9 @@ async fn namespace_probe_and_real_commands() {
     let jail = root.join(".runtime-jails/workspace/replaced");
     fs::remove_dir(&jail).unwrap();
     symlink(root.join("other"), &jail).unwrap();
-    let mut failed = spawn_exec_helper(Path::new(HELPER), &replaced).unwrap();
+    let mut failed = spawn_exec_helper(Path::new(HELPER), &replaced)
+        .await
+        .unwrap();
     assert_eq!(
         failed.wait_for_startup().await.unwrap(),
         ExecStartupOutcome::HelperFailed(ExecStatusRecord {
@@ -445,10 +437,50 @@ async fn failed_probe_is_not_reported_as_missing_namespaces() {
         ),
         (fixture.path(), Path::new("/bin/false"), "exit status"),
     ] {
-        let probe = probe_sandbox(root, helper, LandlockPolicy::Auto).await;
+        let probe = probe_sandbox(root, helper).await;
         assert!(!probe.namespace_ok);
         assert!(probe.namespace_error.is_none());
         let error = probe.probe_error.unwrap();
         assert!(error.contains(expected), "{error}");
     }
+}
+
+/// It passes, so the runtime has to test the sandbox again.
+#[test]
+fn shortage_during_the_probe_is_not_reported_as_missing_namespaces() {
+    if !sandbox::namespace_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let probe = |program: &str, options: &[&str], prepare: &str| -> SandboxProbeResult {
+        let output = Command::new(program)
+            .args(options)
+            .args([
+                "-c",
+                &format!("{prepare} && exec \"$0\" --probe-sandbox \"$1\""),
+            ])
+            .args([Path::new(HELPER), root.path()])
+            .output()
+            .unwrap();
+        let probe: SandboxProbeResult = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {output:?}"));
+        assert_eq!(probe.namespace_error, None, "{prepare}");
+        probe
+    };
+
+    // With more and more space, later and later steps are the ones that fail.
+    let as_root = ["--user", "--map-root-user", "--mount", "bash"];
+    let enough = (2..200).step_by(3).find(|inodes| {
+        let mount = format!("mount -t tmpfs -o nr_inodes={inodes} tmpfs \"$1\"");
+        probe("unshare", &as_root, &mount).namespace_ok
+    });
+    assert!(enough.is_some_and(|inodes| inodes > 30), "{enough:?}");
+
+    // The limit has no effect for root.
+    let one_process = probe("bash", &[], "ulimit -u 1");
+    let error = one_process.probe_error.unwrap_or_default();
+    assert!(
+        one_process.namespace_ok || error.contains("fork"),
+        "{error}"
+    );
 }

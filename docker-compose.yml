@@ -1,0 +1,61 @@
+# The runtime alone. Commands cannot reach the network, see docker-compose.fetch.yml.
+# Variables with the prefix DEPLOY_ are only read here, see docs/deployment.md.
+name: agent-runtime
+
+services:
+  agent-runtime:
+    image: ${DEPLOY_RUNTIME_IMAGE:-agent-runtime}
+    build:
+      context: .
+      target: runtime
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 60s
+    env_file: ${DEPLOY_RUNTIME_ENV:-deploy/runtime.env}
+    environment:
+      # The runtime divides the cgroup of the container between itself and the commands.
+      AGENT_RUNTIME_CGROUP_MODE: delegated
+    # For the runtime and all commands together. The runtime needs all four limits.
+    pids_limit: ${DEPLOY_PIDS:-512}
+    cpus: ${DEPLOY_CPUS:-2}
+    mem_limit: ${DEPLOY_MEMORY:-1g}
+    memswap_limit: ${DEPLOY_MEMORY:-1g}
+    ulimits:
+      nofile: 4096
+    read_only: true
+    tmpfs:
+      # Only for the sandbox proot, which executes a file that it creates here.
+      - /tmp:exec,mode=1777,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      # The four options below are for the sandbox of the commands, see docs/deployment.md.
+      - writable-cgroups=true
+      - systempaths=unconfined
+      - seccomp:deploy/agent-runtime-seccomp.json
+      - apparmor=${DEPLOY_APPARMOR_PROFILE:-docker-default}
+    healthcheck:
+      # The rest comes from the image.
+      start_period: 30s
+      start_interval: 1s
+    ports:
+      - ${DEPLOY_LISTEN:-127.0.0.1:8080}:8080
+    volumes:
+      - ${DEPLOY_WORKSPACES:-workspaces}:/runtime/workspaces
+      - ${DEPLOY_LOGS:-logs}:/runtime/logs
+      - type: bind
+        source: ${DEPLOY_SKILLS:-./skills}
+        target: /runtime/skills
+        read_only: true
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+
+volumes:
+  workspaces:
+  logs:

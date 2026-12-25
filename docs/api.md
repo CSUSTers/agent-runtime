@@ -1,6 +1,6 @@
 # HTTP 接口
 
-每个接口的字段、请求头、限制和可能的错误码见 [openapi.yaml](openapi.yaml)，可以用它生成客户端。这里写 OpenAPI 不方便表达的内容。
+每个接口的字段、请求头、限制和可能的错误码见 [openapi.yaml](openapi.yaml)，可以用它生成客户端。这里写 OpenAPI 不方便表达的内容。变量的默认值和范围见[配置](configuration.md)。
 
 ## 信任模型
 
@@ -21,12 +21,17 @@ token 在读取请求体之前检查。这时 runtime 回答之后就关闭连�
 
 ## 例子
 
+读写文件和执行命令的请求都有这两个字段：
+
+- `namespace` 决定使用哪个工作区。工作区不用事先创建，`/v1/reset` 删除它。
+- `run_id` 是调用方自己定的标记，例如一次对话的编号，用来在日志和 [trace](configuration.md#trace) 里找到这些请求。那里只有散列值，用 `printf %s run-1 | sha256sum` 可以算出来。
+
 ```bash
 curl -s http://localhost:8080/v1/bash \
   -H "Authorization: Bearer $AGENT_RUNTIME_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"namespace": "user-1", "run_id": "run-1", "command": "echo hello > a.txt; ls", "timeout": "10s"}'
-# {"bash_env_version":1,"termination":"exited","exit_code":0,"stdout":"a.txt\n","stderr":"","duration_ms":21,"timeout_ms":10000,"truncated":false,"stdout_dropped_bytes":0,"stderr_dropped_bytes":0}
+# {"bash_env_version":1,"termination":"exited","exit_code":0,"stdout":"a.txt\n","stderr":"","duration_ms":21,"timeout_ms":10000,"truncated":false,"stdout_dropped_bytes":0,"stderr_dropped_bytes":0,"fetch_policy":"none"}
 
 curl -s http://localhost:8080/v1/read \
   -H "Authorization: Bearer $AGENT_RUNTIME_TOKEN" \
@@ -193,7 +198,7 @@ curl -sf http://localhost:8080/v1/workspaces/export \
 | `reset_in_progress` | 409 | 稍后重试：这个 namespace 的另一次 reset 还没有结束 |
 | `quota_exceeded` | 409 | 清理工作区，规则见下面的配额一节 |
 | `quota_check_failed` | 500 | 通知运维 |
-| `disk_full` | 507 | 通知运维 |
+| `disk_full` | 507 | 磁盘满了，命令也不能启动。用 `/v1/delete` 删除不用的文件，或者通知运维 |
 | `command_too_large` | 400 | 先把脚本写进文件，再执行它 |
 | `too_many_commands` | 429 | 同时运行的命令已经到上限，排队也没有等到。命令没有运行，稍后重试 |
 | `resources_exhausted` | 503 | 进程、内存或文件描述符暂时不够，命令没有运行。稍后重试 |
@@ -239,13 +244,13 @@ curl -sf http://localhost:8080/v1/workspaces/export \
 api() { curl -s "http://localhost:8080$1" -H "Authorization: Bearer $AGENT_RUNTIME_TOKEN" -H 'Content-Type: application/json' -d "$2"; }
 
 api /v1/exec '{"namespace": "user-1", "run_id": "run-1", "command": "make test", "timeout": "15m"}'
-# {"exec_id":"5f0c…","state":"running","duration_ms":12,"timeout_ms":900000}
+# {"exec_id":"5f0c…","state":"running","duration_ms":12,"timeout_ms":900000,"fetch_policy":"none"}
 
 api /v1/exec/output '{"namespace": "user-1", "run_id": "run-1", "exec_id": "5f0c…", "wait_ms": 20000}'
-# {"exec_id":"5f0c…","state":"running","duration_ms":840,"timeout_ms":900000,"chunks":[{"stream":"stdout","data":"ok  parser\n"}],"next_cursor":"11.0","dropped_bytes":0}
+# {"exec_id":"5f0c…","state":"running","duration_ms":840,"timeout_ms":900000,"fetch_policy":"none","chunks":[{"stream":"stdout","data":"ok  parser\n"}],"next_cursor":"11.0","dropped_bytes":0}
 
 api /v1/exec/output '{"namespace": "user-1", "run_id": "run-1", "exec_id": "5f0c…", "cursor": "11.0", "wait_ms": 20000}'
-# {"exec_id":"5f0c…","state":"exited","duration_ms":9210,"timeout_ms":900000,"termination":"exited","exit_code":0,"chunks":[],"next_cursor":"11.0","dropped_bytes":0}
+# {"exec_id":"5f0c…","state":"exited","duration_ms":9210,"timeout_ms":900000,"fetch_policy":"none","termination":"exited","exit_code":0,"chunks":[],"next_cursor":"11.0","dropped_bytes":0}
 ```
 
 ### 读输出
@@ -259,8 +264,9 @@ api /v1/exec/output '{"namespace": "user-1", "run_id": "run-1", "exec_id": "5f0c
 ### 写标准输入
 
 - 创建时写 `"stdin": true` 才能写。否则命令读到的是空的输入，和 `/v1/bash` 一样。
-- `{"data": "y\n"}` 写入内容，`{"eof": true}` 关闭输入，也可以放在同一个请求里。
+- `POST /v1/exec/stdin` 用 `"data": "y\n"` 写入内容，用 `"eof": true` 关闭输入。两个字段可以放在同一个请求里。
 - 命令没有及时读取时，只写入一部分。`bytes_written` 小于内容的长度时，从那里开始重发剩下的部分。没有全部写入时不会关闭输入。
+- 命令自己关闭标准输入时，runtime 在命令结束之前不知道。写入仍然返回成功，但是没有人读这些内容。管道写满之后，`bytes_written` 是 0。
 
 ### 会话
 
@@ -291,6 +297,15 @@ api /v1/exec/output '{"namespace": "user-1", "run_id": "run-1", "exec_id": "5f0c
 - 没有累计 CPU 时间的上限，只有时限和 CPU 速率的限制。
 - `fetch` 的次数和并发按一条后台命令计算，所以一个很长的会话可能用完次数。
 
+## 命令访问外网
+
+运维打开 fetch 之后（`/v1/status` 的 `fetch_enabled`），命令可以用 `fetch` 发送 HTTP 请求，用法和退出码见 [fetch](fetch.md#使用)。
+
+`/v1/bash` 和 `/v1/exec` 的 `fetch_policy` 选择一个由运维定义的[策略](fetch.md#策略)，它决定这条命令能访问哪些站点。`none` 表示不能访问网络。没有写时使用 `/v1/status` 里的 `fetch_default_policy`。响应里的 `fetch_policy` 是实际使用的策略，没有打开 fetch 时是 `none`。策略由宿主程序选择，不要让模型选择。
+
+- 名字的格式不对时返回 400，命令不运行。名字不存在时，命令照常运行，里面的 `fetch` 失败，退出码是 65，标准错误里有原因。
+- 旧版本忽略 `fetch_policy`。先检查 `/v1/status` 里有没有 `fetch_policy_supported`。
+
 ## 命令能用什么
 
 默认的 namespace 沙箱里，每条命令有自己的网络、进程编号和挂载。
@@ -298,7 +313,7 @@ api /v1/exec/output '{"namespace": "user-1", "run_id": "run-1", "exec_id": "5f0c
 - **文件**：可以写 `/workspace`、`/tmp` 和 `/dev/shm`。后两个是空的，命令结束后删除。`/dev/shm` 最多 64 MiB，计入这条命令的内存上限。`HOME` 是 `/tmp`，需要保留缓存时在命令里改到 `/workspace` 下面。内核早于 5.19 而且启用了 Landlock 时，不能把文件改名或硬链接到另一个目录，错误是 `Invalid cross-device link`。`mv` 不受影响，它会改为复制。
 - **系统目录**：`/bin`、`/usr`、`/lib`、`/lib64` 和 `/skills` 只读，可以执行。`/etc` 只有登录 shell、用户名、时区、动态库和证书需要的文件，没有 `shadow` 和私钥。
 - **更多目录**：由运维用 `AGENT_RUNTIME_SANDBOX_READONLY_PATHS` 添加，见下文。
-- **网络**：只有本机回环。同一条命令里可以启动服务，再通过 127.0.0.1、`::1` 或 Unix socket 访问它。宿主机、runtime 的端口和其他命令都连不上，访问外部地址会报 `Network is unreachable`。访问外网只能用 `fetch`。
+- **网络**：只有本机回环。同一条命令里可以启动服务，再通过 127.0.0.1、`::1` 或 Unix socket 访问它。宿主机、runtime 的端口和其他命令都连不上，访问外部地址会报 `Network is unreachable`。访问外网只能用 [`fetch`](#命令访问外网)。设置 `SO_LINGER` 没有效果，关闭 socket 从不等待。不能创建 netlink socket，所以列出网卡会失败，例如 `ip` 命令、`getifaddrs()` 和 Node 的 `os.networkInterfaces()`。
 - **Unix socket 文件**：留在工作区里的 socket 文件不会自动删除。再次监听同一个路径之前，要先删掉它，否则会报 `Address already in use`。
 - **进程**：可以使用会话、进程组和作业控制。后台进程在命令结束时全部结束，包括用 `setsid` 启动的。
 - **长度**：一条命令最长 131,071 字节，这是 Linux 对单个参数的限制。更长的脚本先用 `/v1/write` 写进工作区。
@@ -323,18 +338,26 @@ proot 只用来兼容不能创建 user namespace 的系统，而且只适合互�
 
 - 命令和 runtime 共用网络、用户和进程编号。内核 6.12 以上时，命令不能向自己以外的进程发信号；更旧的内核上，或者设置了 `AGENT_RUNTIME_BASH_LANDLOCK=off` 时，一条命令可以结束别的调用方的命令，也可以结束 runtime。
 - 不能创建网络 socket，不能使用会话和进程组，没有 `/dev/shm`。
+- runtime 的用户不能有 skills 目录的写权限，否则启动时会有一条警告。工作区和 skills 不要放在宿主机的 `/tmp` 下面，因为 proot 自己要用它。
+- `/v1/status` 的 `bash_sandbox_landlock_abi` 不是 0 时，命令使用 Landlock。它不可用时，`bash_sandbox_landlock_error` 说明原因。
+- runtime 被强杀时，正在运行的命令不会跟着结束，要到 runtime 下次启动时才会被清理。用容器或者仓库里的 systemd 单元运行时，它们和 runtime 一起结束。
 - 5.2 以前的 proot 会等所有后台进程结束，返回的是最后结束的进程的退出码。例如 `sleep 1 & exit 3` 返回 0。Debian 12 和 13 自带的 5.1.0 就是这样。
+- 命令的环境里多一个 `PROOT_NO_SECCOMP=1`。没有它，Debian 和 Ubuntu 打包的 proot 5.4 不转换路径，命令找不到 `/workspace`。
 
 ## 容易忽略的行为
+
 - 请求里不认识的字段会被忽略，不报错。
 - `/v1/read` 和 `/v1/grep` 返回的 `bytes` 总是 0。
 - 使用 `env` 或 `skill_env` 时，必须同时发送 `"bash_env_version": 1`。
 - `/v1/grep` 的正则表达式有语法错误时，把它当作普通文字搜索。
 - `/v1/grep` 的 `truncated` 为 true 时，没有结果不代表工作区里没有这个内容。`truncated_by` 说明原因，`output` 的末尾也有同样的说明。这时可以缩小 `path` 再搜索。
 - `/v1/grep` 按 UTF-8 编码的字节匹配，所以用中文搜索时找不到 GBK 等其他编码的文件里的同一个词。
-- `timeout` 可以写整数秒，或者带单位 `ms`、`s`、`m`、`h` 的数，例如 `1.5s`、`1m30s`。也可以用整数字段 `timeout_ms`，两者只能写一个。超过上限的值按上限执行，其他写法返回 400。旧版本的 runtime 会忽略 `timeout_ms`。
+- `timeout` 可以写秒数，或者带单位 `ms`、`s`、`m`、`h` 的数，例如 `1.5s`、`1m30s`。也可以用整数字段 `timeout_ms`，两者只能写一个。超过上限的值按上限执行，其他写法返回 400。旧版本的 runtime 会忽略 `timeout_ms`。
 - 同时运行的命令有上限，超出的先排队。排队的时间不计入命令的 `timeout`，客户端的超时要留出这段时间。
-- bash 不可用之后，runtime 会定时自检，通过之后自动恢复。多次不通过时进程退出，由外部重启。`/v1/status` 的 `bash_failure` 和 `bash_failed_at` 说明原因的类别和时间。
+- bash 不可用之后，runtime 自动重试，成功之后不用重启就恢复。间隔从 5 秒开始，每次加倍，最长 5 分钟。
+  - 启动以来还没有成功过：一直重试，进程不退出，文件接口照常使用。`/v1/status` 显示最近一次失败的原因。
+  - 成功过，后来出错：重试 `AGENT_RUNTIME_BASH_RECOVERY_ATTEMPTS` 次都失败时，进程退出，由外部重启。`/v1/status` 显示最初的原因。
+  - `bash_failure` 是原因的类别，`readiness_error` 里有具体的原因，`bash_failed_at` 是开始不可用的时间。
 - JSON 请求体的上限按 JSON 文本的长度计算。换行、引号和反斜杠编码之后各占两个字节。上限由 `AGENT_RUNTIME_MAX_JSON_BODY_BYTES` 设置，默认 2,097,152 字节。
 - 请求行和请求头合计最多 96 KiB，超过时返回 431。其中路径和查询参数最多 65,534 字节，超过时返回 414。请求不符合 HTTP 格式时，例如网址里有没有编码的空格，返回 400。这三种响应都没有 JSON 正文，之后连接会关闭。
 - 写入失败时，之前创建的上级目录会留下来。
@@ -342,7 +365,7 @@ proot 只用来兼容不能创建 user namespace 的系统，而且只适合互�
 ## 并行修改同一个文件
 
 - 写入、上传和编辑先登记目标文件，再读取它。同一个文件同时只能有一个这样的请求，后来的得到 `destination_busy`，稍等一下再原样重发就可以。不同的文件互不影响。
-- 读和写分成两个请求时，用 `expected_sha256` 防止覆盖别人的修改：把刚才读到的内容的 SHA-256 传进来，内容已经变了就返回 `content_changed`。写入、编辑和上传都会返回新内容的 `sha256`，连续修改时不用重新读取。旧版本会忽略这个字段，先看 `/v1/status` 里的 `version`。
+- 读和写分成两个请求时，用 `expected_sha256` 防止覆盖别人的修改：把刚才读到的内容的 SHA-256 传进来，内容已经变了就返回 `content_changed`。写入、编辑和上传都会返回新内容的 `sha256`，连续修改时不用重新读取。旧版本会忽略这个字段，先看 `/v1/status` 里有没有 `file_api_version`。
 - 命令不受登记的约束。编辑进行时，如果有命令修改同一个文件，命令的修改可能丢失。
 - 读取总是得到完整的旧内容或者完整的新内容。
 - 覆盖文件时保留它原来的读、写、执行权限，去掉 setuid、setgid 和 sticky。
@@ -363,7 +386,7 @@ proot 只用来兼容不能创建 user namespace 的系统，而且只适合互�
 - 收到停机信号后，上传马上中断，命令被结束，其他响应最多再等大约 5 秒。正在执行的 reset 会做完。
 - 启动时，runtime 先删除上一个进程被强杀时留下的命令目录和没有传完的文件，以及不存在的工作区的元数据，再接受请求，并在日志里写明数量和大小。
 - `.<文件名>.agent-runtime-<16 位十六进制>.tmp` 这种文件名是保留的。启动时会删掉所有这种名字的普通文件，包括命令自己创建的。
-- 两个 runtime 不能共用一个工作区根目录。后启动的会写一条警告，跳过上面的清理，也不会自动删除过期的工作区。
+- 两个 runtime 不能共用一个工作区根目录。后启动的会写一条警告，跳过上面的清理。在先启动的结束之前，它不会自动删除过期的工作区。
 
 ## 上传的参数
 

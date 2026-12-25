@@ -1,94 +1,128 @@
-use super::{outcome::Failure, outcome::protocol_io, reject, request::verify_auth};
+use super::{outcome::Failure, outcome::protocol_io, reject};
 use crate::{
-    audit::{AuditHealth, AuditSink},
-    fetch_auth::VerifiedClaims,
-    fetch_broker::{BrokerError, BrokerState, PeerCred},
-    fetch_protocol::{
-        BrokerFrame, ClientFrame, FETCH_PROTOCOL_VERSION, read_client_frame, write_broker_frame,
-    },
+    fetch_auth::{AuthError, AuthErrorKind, EffectiveLimits, VerifiedClaims},
+    fetch_broker::{BrokerError, BrokerState, PeerCred, log, stream::FrameWriter},
+    fetch_protocol::{BrokerFrame, ClientFrame, FETCH_PROTOCOL_VERSION, FrameReader, SecretString},
 };
+use std::{sync::atomic::Ordering, time::SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-pub(super) enum PreAuthOutcome {
-    Authenticated(Box<VerifiedClaims>),
-    Finished,
-}
+const WRONG_PEER: &str = "the runtime has another UID or GID than the broker expects";
 
-pub(super) async fn authenticate<Reader, Writer, R, C, A>(
-    reader: &mut Reader,
-    writer: &mut Writer,
+/// Returns `None` if no request follows, after a probe or a rejection.
+pub(super) async fn authenticate<Reader, Writer, R, C>(
+    reader: &mut FrameReader<Reader>,
+    writer: &mut FrameWriter<Writer>,
     peer: PeerCred,
-    state: &BrokerState<R, C, A>,
-) -> Result<PreAuthOutcome, BrokerError>
+    state: &BrokerState<R, C>,
+) -> Result<Option<Box<VerifiedClaims>>, BrokerError>
 where
     Reader: AsyncRead + Unpin,
     Writer: AsyncWrite + Unpin,
-    A: AuditSink,
 {
     if peer.uid != state.config.peer_uid || peer.gid != state.config.peer_gid {
-        reject(writer, Failure::Auth).await?;
-        return Ok(PreAuthOutcome::Finished);
+        log::event(
+            "authentication failed",
+            format_args!(
+                "a process with UID {} and GID {} connected, expected {} and {}",
+                peer.uid, peer.gid, state.config.peer_uid, state.config.peer_gid
+            ),
+        );
+        reject(writer, Failure::Auth(WRONG_PEER)).await?;
+        return Ok(None);
     }
-    match read_client_frame(reader).await {
+    match reader.client_frame().await {
         Ok(ClientFrame::Probe(probe)) => {
             serve_probe(writer, probe, state).await?;
-            return Ok(PreAuthOutcome::Finished);
+            return Ok(None);
         }
-        Ok(ClientFrame::Hello(hello)) if hello.protocol_version == FETCH_PROTOCOL_VERSION => {}
+        Ok(ClientFrame::Hello(_)) => {}
         _ => {
             reject(writer, Failure::Protocol).await?;
-            return Ok(PreAuthOutcome::Finished);
+            return Ok(None);
         }
     }
-    write_broker_frame(
-        writer,
-        &BrokerFrame::Hello(crate::fetch_protocol::BrokerHello {
+    writer
+        .send(&BrokerFrame::Hello(crate::fetch_protocol::BrokerHello {
             protocol_version: FETCH_PROTOCOL_VERSION,
-        }),
-    )
-    .await
-    .map_err(protocol_io)?;
-    let auth = match read_client_frame(reader).await {
+        }))
+        .await
+        .map_err(protocol_io)?;
+    let auth = match reader.client_frame().await {
         Ok(ClientFrame::Auth(auth)) => auth,
         _ => {
             reject(writer, Failure::Protocol).await?;
-            return Ok(PreAuthOutcome::Finished);
+            return Ok(None);
         }
     };
-    let claims = match verify_auth(state, &auth) {
+    let claims = match verify_token(state, &auth.token) {
         Ok(claims) => claims,
-        Err(failure) => {
-            reject(writer, failure).await?;
-            return Ok(PreAuthOutcome::Finished);
+        Err(error) => {
+            log::event("authentication failed", &error);
+            reject(writer, Failure::Auth(error.message())).await?;
+            return Ok(None);
         }
     };
-    write_broker_frame(writer, &BrokerFrame::Authenticated)
+    let lower = claims
+        .effective_limits
+        .lower_than(&EffectiveLimits::from(&claims.claims));
+    if !lower.is_empty() && !state.lower_limits_logged.swap(true, Ordering::Relaxed) {
+        log::line(format_args!("the lower limit applies: {lower}"));
+    }
+    writer
+        .send(&BrokerFrame::Authenticated)
         .await
         .map_err(protocol_io)?;
-    Ok(PreAuthOutcome::Authenticated(Box::new(claims)))
+    Ok(Some(Box::new(claims)))
 }
 
-async fn serve_probe<W, R, C, A>(
-    writer: &mut W,
+fn verify_token<R, C>(
+    state: &BrokerState<R, C>,
+    token: &SecretString,
+) -> Result<VerifiedClaims, AuthError> {
+    let now = SystemTime::now();
+    let mut result = Err(AuthError::new(AuthErrorKind::InvalidSignature));
+    for key in &state.keys {
+        result = key.verifier.verify(token, now);
+        if !matches!(&result, Err(error) if error.kind() == AuthErrorKind::InvalidSignature) {
+            break;
+        }
+    }
+    result
+}
+
+async fn serve_probe<W, R, C>(
+    writer: &mut FrameWriter<W>,
     probe: crate::fetch_protocol::FetchProbe,
-    state: &BrokerState<R, C, A>,
+    state: &BrokerState<R, C>,
 ) -> Result<(), BrokerError>
 where
     W: AsyncWrite + Unpin,
-    A: AuditSink,
 {
-    if probe.protocol_version != FETCH_PROTOCOL_VERSION
-        || probe.policy_version != state.config.policy_version
-    {
-        return reject(writer, Failure::Policy).await;
+    // Nobody without the key learns more than that.
+    let signed_with = state
+        .keys
+        .iter()
+        .find(|key| key.probe_authenticator.verify_probe(&probe).is_ok());
+    let Some(key) = signed_with else {
+        let error = AuthError::new(AuthErrorKind::InvalidSignature);
+        log::event("authentication failed", &error);
+        return reject(writer, Failure::Auth(error.message())).await;
+    };
+    if probe.policy_version != state.config.policy_version {
+        let error = AuthError::new(AuthErrorKind::PolicyVersionMismatch);
+        log::event("authentication failed", &error);
+        return reject(writer, Failure::Auth(error.message())).await;
     }
-    if state.probe_authenticator.verify_probe(&probe).is_err()
-        || state.audit.health() != AuditHealth::Healthy
-    {
-        return reject(writer, Failure::Auth).await;
+    if state.audit.check().await.is_err() {
+        return reject(writer, Failure::Audit).await;
     }
-    let ready = state.probe_authenticator.create_ready(&probe);
-    write_broker_frame(writer, &BrokerFrame::Ready(ready))
+    // The runtime only knows the key that it has signed the probe with.
+    let ready = key
+        .probe_authenticator
+        .create_ready(&probe, state.config.auth_caps().limits);
+    writer
+        .send(&BrokerFrame::Ready(ready))
         .await
         .map_err(protocol_io)
 }

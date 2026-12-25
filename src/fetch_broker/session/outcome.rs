@@ -1,156 +1,126 @@
 use super::super::{
-    BrokerError, UpstreamResponse,
+    BrokerError,
     stream::{ResponseProgress, StreamError},
 };
 use crate::{
     audit::{
-        AuditBodyDigest, AuditCancellationReason, AuditCompletion, AuditQuotaUse, AuditRedirect,
-        AuditRejectionReason,
+        AuditBodyDigest, AuditCancellationReason, AuditCompletion, AuditOrigin, AuditQuotaUse,
+        AuditRedirect, AuditRejectionReason,
     },
+    fetch_auth::QuotaLease,
+    fetch_policy::{ApprovedTarget, PolicyError},
     fetch_protocol::{ErrorCode, ProtocolError},
 };
+use http::{HeaderName, StatusCode};
 use std::{
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    net::IpAddr,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
-use tokio::time::timeout;
+use url::Url;
 
-#[derive(Clone)]
 pub(super) struct AuditProgress {
-    context: Arc<Mutex<AuditContext>>,
+    context: Mutex<AuditContext>,
     response_progress: Arc<ResponseProgress>,
 }
 
 #[derive(Default)]
 struct AuditContext {
-    status: Option<u16>,
-    approved_ip: Option<std::net::IpAddr>,
-    redirects: Vec<AuditRedirect>,
+    /// Only what is known before the end of the request.
+    completion: AuditCompletion,
+    connected: Arc<Mutex<Option<IpAddr>>>,
+}
+
+impl AuditContext {
+    fn connected_ip(&self) -> Option<IpAddr> {
+        *self
+            .connected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl AuditProgress {
     pub(super) fn new() -> Self {
         Self {
-            context: Arc::new(Mutex::new(AuditContext::default())),
+            context: Mutex::default(),
             response_progress: Arc::new(ResponseProgress::default()),
         }
     }
 
-    pub(super) fn record_approved_ip(&self, approved_ip: std::net::IpAddr) {
-        self.context
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .approved_ip = Some(approved_ip);
+    fn context(&self) -> MutexGuard<'_, AuditContext> {
+        self.context.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn record_head(&self, response: &UpstreamResponse, approved_ip: std::net::IpAddr) {
-        let mut context = self
-            .context
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        context.status = Some(response.status.as_u16());
-        context.approved_ip = Some(approved_ip);
+    pub(super) fn record_target(&self, url: &Url) {
+        self.context().completion.final_origin = Some(url.into());
     }
 
-    pub(super) fn record_redirect(&self, redirect: AuditRedirect) {
-        self.context
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .redirects
-            .push(redirect);
+    pub(super) fn record_approved(&self, target: &ApprovedTarget) {
+        let mut context = self.context();
+        context.completion.approved_ip = Some(target.addresses[0].ip());
+        context.connected = Arc::clone(&target.connected);
+    }
+
+    pub(super) fn record_added_header(&self, name: &HeaderName) {
+        let added = &mut self.context().completion.added_headers;
+        if !added.iter().any(|known| name == known.as_str()) {
+            added.push(name.to_string());
+        }
+    }
+
+    pub(super) fn record_status(&self, status: StatusCode) {
+        self.context().completion.status = Some(status.as_u16());
+    }
+
+    /// Comes before the review of the redirect, which may reject it.
+    pub(super) fn record_redirect(&self, from: &Url, location: &str) {
+        let mut context = self.context();
+        let connected_ip = context.connected_ip();
+        let completion = &mut context.completion;
+        completion.redirect_chain.push(AuditRedirect {
+            normalized_origin: from.into(),
+            approved_ip: completion.approved_ip.take(),
+            connected_ip,
+        });
+        completion.final_origin = from.join(location).ok().as_ref().map(AuditOrigin::from);
+        context.connected = Arc::default();
     }
 
     pub(super) fn response_progress(&self) -> Arc<ResponseProgress> {
         Arc::clone(&self.response_progress)
     }
-
-    fn snapshot(&self) -> AuditProgressSnapshot {
-        let context = self
-            .context
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (network_bytes, decoded_bytes) = self.response_progress.snapshot();
-        AuditProgressSnapshot {
-            status: context.status,
-            approved_ip: context.approved_ip,
-            redirects: context.redirects.clone(),
-            network_bytes,
-            decoded_bytes,
-        }
-    }
-}
-
-struct AuditProgressSnapshot {
-    status: Option<u16>,
-    approved_ip: Option<std::net::IpAddr>,
-    redirects: Vec<AuditRedirect>,
-    network_bytes: u64,
-    decoded_bytes: u64,
 }
 
 pub(super) struct CompletedRequest {
     pub(super) decoded_bytes: u64,
-    pub(super) request_bytes: u64,
 }
 
 pub(super) fn completion(
     result: &Result<CompletedRequest, Failure>,
     duration: Duration,
-    lease: &crate::fetch_auth::QuotaLease,
+    lease: Option<&QuotaLease>,
     audit_progress: &AuditProgress,
     request_body: AuditBodyDigest,
 ) -> AuditCompletion {
-    let snapshot = audit_progress.snapshot();
-    match result {
-        Ok(done) => AuditCompletion::new(
-            snapshot.status,
-            snapshot.approved_ip,
-            snapshot.redirects,
-            snapshot.network_bytes,
-            snapshot.decoded_bytes,
-            request_body,
-            duration,
-            AuditQuotaUse {
-                requests_used: u64::from(lease.requests_used()),
-                concurrent_requests: u64::from(lease.concurrent_requests()),
-                request_bytes_used: done.request_bytes,
-                response_bytes_used: done.decoded_bytes,
-            },
-        ),
-        Err(failure) => AuditCompletion {
-            status: snapshot.status,
-            approved_ip: snapshot.approved_ip,
-            redirect_chain: snapshot.redirects,
-            network_bytes: snapshot.network_bytes,
-            decoded_bytes: snapshot.decoded_bytes,
-            request_body_bytes: request_body.byte_len(),
-            request_body_sha256: request_body.sha256().to_string(),
-            duration,
-            quota: AuditQuotaUse {
-                requests_used: u64::from(lease.requests_used()),
-                concurrent_requests: u64::from(lease.concurrent_requests()),
-                request_bytes_used: request_body.byte_len(),
-                response_bytes_used: snapshot.decoded_bytes,
-            },
-            rejection_reason: failure.rejection_reason(),
-            cancellation_reason: failure.cancellation_reason(),
+    let mut context = audit_progress.context();
+    let (network_bytes, decoded_bytes) = audit_progress.response_progress.snapshot();
+    let failure = result.as_ref().err();
+    AuditCompletion {
+        connected_ip: context.connected_ip(),
+        network_bytes,
+        decoded_bytes,
+        duration_ms: duration.as_millis() as u64,
+        quota: AuditQuotaUse {
+            requests_used: lease.map_or(0, |lease| lease.requests_used().into()),
+            concurrent_requests: lease.map_or(0, |lease| lease.concurrent_requests().into()),
         },
+        request_body,
+        rejection_reason: failure.and_then(Failure::rejection_reason),
+        rejection_detail: failure.and_then(Failure::detail),
+        cancellation_reason: failure.and_then(Failure::cancellation_reason),
+        ..std::mem::take(&mut context.completion)
     }
-}
-
-pub(super) async fn timeout_remaining<T>(deadline: Instant, future: T) -> Result<T::Output, Failure>
-where
-    T: std::future::Future,
-{
-    timeout(remaining(deadline)?, future)
-        .await
-        .map_err(|_| Failure::Timeout)
-}
-
-pub(super) fn remaining(deadline: Instant) -> Result<Duration, Failure> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .ok_or(Failure::Timeout)
 }
 
 pub(super) fn protocol_io(error: ProtocolError) -> BrokerError {
@@ -165,7 +135,10 @@ pub(super) fn protocol_failure(error: ProtocolError) -> Failure {
         ProtocolError::Io(error) if response_pipe_closed(error.kind()) => {
             Failure::Canceled(AuditCancellationReason::BrokenPipe)
         }
-        _ => Failure::Network,
+        ProtocolError::MetadataTooLarge { .. } => {
+            Failure::Policy("response headers exceed the byte limit")
+        }
+        _ => Failure::Network("the response could not be sent to the runtime"),
     }
 }
 
@@ -182,18 +155,23 @@ fn response_pipe_closed(kind: std::io::ErrorKind) -> bool {
 
 pub(super) fn stream_failure(error: StreamError) -> Failure {
     match error {
-        StreamError::Policy => Failure::Policy,
-        StreamError::Upstream => Failure::Network,
+        StreamError::Policy(message) => Failure::Policy(message),
+        StreamError::Upstream => Failure::Network("the response was interrupted or is invalid"),
         StreamError::Output(error) => protocol_failure(error),
     }
 }
 
-#[derive(Clone)]
+/// The whole request has run out of time.
+pub(super) const DEADLINE: &str = "";
+
+/// The texts go to the command. They name the reason, but no address that the broker resolved.
 pub(super) enum Failure {
-    Auth,
-    Policy,
-    Timeout,
-    Network,
+    Auth(&'static str),
+    Quota(String),
+    Audit,
+    Policy(&'static str),
+    Timeout(&'static str),
+    Network(&'static str),
     Protocol,
     Canceled(AuditCancellationReason),
 }
@@ -201,31 +179,48 @@ pub(super) enum Failure {
 impl Failure {
     pub(super) fn code(&self) -> ErrorCode {
         match self {
-            Self::Auth => ErrorCode::Auth,
-            Self::Policy => ErrorCode::Policy,
-            Self::Timeout => ErrorCode::Timeout,
-            Self::Network | Self::Canceled(_) => ErrorCode::Network,
+            Self::Auth(_) | Self::Audit => ErrorCode::Auth,
+            Self::Quota(_) => ErrorCode::Quota,
+            Self::Policy(_) => ErrorCode::Policy,
+            Self::Timeout(_) => ErrorCode::Timeout,
+            Self::Network(_) | Self::Canceled(_) => ErrorCode::Network,
             Self::Protocol => ErrorCode::Protocol,
         }
     }
 
-    pub(super) fn message(&self) -> &'static str {
+    pub(super) fn message(&self) -> String {
         match self {
-            Self::Auth => "broker authentication or quota rejected the request",
-            Self::Policy => "broker policy rejected the request",
-            Self::Timeout => "broker request timed out",
-            Self::Network => "broker upstream request failed",
-            Self::Protocol => "broker protocol rejected the request",
-            Self::Canceled(_) => "broker request was canceled",
+            Self::Auth(reason) => format!("broker authentication rejected the request: {reason}"),
+            Self::Quota(reason) => format!("broker quota rejected the request: {reason}"),
+            Self::Audit => "broker cannot write its audit log".to_string(),
+            Self::Policy(reason) => format!("broker policy rejected the request: {reason}"),
+            Self::Timeout(DEADLINE) => "fetch timed out".to_string(),
+            Self::Timeout(reason) => format!("fetch timed out: {reason}"),
+            Self::Network(reason) => format!("broker upstream request failed: {reason}"),
+            Self::Protocol => "broker protocol rejected the request".to_string(),
+            Self::Canceled(_) => "broker request was canceled".to_string(),
+        }
+    }
+
+    fn detail(&self) -> Option<String> {
+        match self {
+            Self::Timeout(DEADLINE) | Self::Audit | Self::Protocol | Self::Canceled(_) => None,
+            Self::Auth(reason)
+            | Self::Policy(reason)
+            | Self::Timeout(reason)
+            | Self::Network(reason) => Some(reason.to_string()),
+            Self::Quota(reason) => Some(reason.clone()),
         }
     }
 
     fn rejection_reason(&self) -> Option<AuditRejectionReason> {
         match self {
-            Self::Auth => Some(AuditRejectionReason::Authentication),
-            Self::Policy => Some(AuditRejectionReason::Policy),
-            Self::Timeout => Some(AuditRejectionReason::Timeout),
-            Self::Network => Some(AuditRejectionReason::Upstream),
+            Self::Auth(_) => Some(AuditRejectionReason::Authentication),
+            Self::Quota(_) => Some(AuditRejectionReason::Quota),
+            Self::Audit => Some(AuditRejectionReason::AuditUnavailable),
+            Self::Policy(_) => Some(AuditRejectionReason::Policy),
+            Self::Timeout(_) => Some(AuditRejectionReason::Timeout),
+            Self::Network(_) => Some(AuditRejectionReason::Upstream),
             Self::Protocol => Some(AuditRejectionReason::Protocol),
             Self::Canceled(_) => None,
         }
@@ -234,8 +229,14 @@ impl Failure {
     fn cancellation_reason(&self) -> Option<AuditCancellationReason> {
         match self {
             Self::Canceled(reason) => Some(reason.clone()),
-            Self::Timeout => Some(AuditCancellationReason::Timeout),
+            Self::Timeout(_) => Some(AuditCancellationReason::Timeout),
             _ => None,
         }
+    }
+}
+
+impl From<PolicyError> for Failure {
+    fn from(error: PolicyError) -> Self {
+        Self::Policy(error.message())
     }
 }

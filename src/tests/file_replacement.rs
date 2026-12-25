@@ -1,44 +1,17 @@
 use super::*;
 
-const NAMESPACE: &str = "ns";
-
-async fn call(
+async fn write_bytes(
     app: &Router,
     path: &str,
-    extra: serde_json::Value,
-) -> (StatusCode, serde_json::Value) {
-    let mut body = json!({"namespace": NAMESPACE, "run_id": "run"});
-    body.as_object_mut()
-        .unwrap()
-        .extend(extra.as_object().unwrap().clone());
-    let response = app
-        .clone()
-        .oneshot(request_with_json(path, body))
-        .await
-        .unwrap();
-    (response.status(), error_body(response).await)
-}
-
-async fn upload(
-    app: &Router,
-    path: &str,
-    content: &str,
+    content: &'static str,
     expected_sha256: Option<&str>,
 ) -> (StatusCode, serde_json::Value) {
-    let mut request = Request::builder()
-        .method("POST")
-        .uri("/v1/write_bytes")
-        .header("x-runtime-namespace", NAMESPACE)
-        .header("x-runtime-run-id", "run")
-        .header("x-runtime-path", path.as_bytes());
+    let mut request = upload("ns", path, Body::from(content));
     if let Some(expected) = expected_sha256 {
-        request = request.header("x-runtime-expected-sha256", expected);
+        let headers = request.headers_mut();
+        headers.insert("x-runtime-expected-sha256", expected.parse().unwrap());
     }
-    let response = app
-        .clone()
-        .oneshot(request.body(Body::from(content.to_string())).unwrap())
-        .await
-        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
     (response.status(), error_body(response).await)
 }
 
@@ -50,7 +23,7 @@ async fn replace(
     expected_sha256: Option<&str>,
 ) -> (StatusCode, serde_json::Value) {
     match endpoint {
-        "/v1/write_bytes" => upload(app, path, "new\n", expected_sha256).await,
+        "/v1/write_bytes" => write_bytes(app, path, "new\n", expected_sha256).await,
         "/v1/write" => {
             let body =
                 json!({"path": path, "content": "new\n", "expected_sha256": expected_sha256});
@@ -68,7 +41,7 @@ async fn replace(
 const ENDPOINTS: [&str; 3] = ["/v1/write", "/v1/edit", "/v1/write_bytes"];
 
 fn workspace_with_old_file(state: &AppState) -> PathBuf {
-    let workspace = test_workspace(state, NAMESPACE);
+    let workspace = test_workspace(state, "ns");
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::write(workspace.join("a.txt"), b"old\n").unwrap();
     workspace
@@ -230,7 +203,7 @@ async fn expected_sha256_detects_a_changed_or_missing_file() {
         let (status, body) = replace(&app, endpoint, "a.txt", Some(&expected)).await;
         assert_eq!(status, StatusCode::OK, "{endpoint}: {body}");
         let next = body["sha256"].as_str().unwrap();
-        let (status, _) = upload(&app, "a.txt", "newer\n", Some(next)).await;
+        let (status, _) = write_bytes(&app, "a.txt", "newer\n", Some(next)).await;
         assert_eq!(status, StatusCode::OK, "{endpoint}");
     }
 }
@@ -238,7 +211,7 @@ async fn expected_sha256_detects_a_changed_or_missing_file() {
 #[cfg(unix)]
 #[tokio::test]
 async fn replacement_keeps_the_permissions_of_the_old_file() {
-    use crate::runtime_fetch_proxy::{CommandBindingPhase, OutputCommitGuard};
+    use crate::runtime_fetch_proxy::{CommandLifecycleLease, OutputCommitGuard};
     use std::os::unix::fs::PermissionsExt as _;
 
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
@@ -261,10 +234,10 @@ async fn replacement_keeps_the_permissions_of_the_old_file() {
             if endpoint == "fetch" {
                 let mut output = OutputCommitGuard::new(
                     &state.workspace_root,
-                    NAMESPACE,
+                    "ns",
                     "/workspace/a.txt",
                     &state.workspace_budget,
-                    std::sync::Arc::new(std::sync::Mutex::new(CommandBindingPhase::Active)),
+                    CommandLifecycleLease::default(),
                 )
                 .unwrap();
                 output.write_chunk(b"new\n").unwrap();
@@ -368,6 +341,7 @@ async fn file_names_can_have_255_bytes() {
     assert_eq!(names(&workspace), ["a.txt"]);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn unusable_destination_is_named_in_the_error() {
     let state = test_state();
@@ -423,7 +397,7 @@ async fn file_in_a_directory_without_read_permission_is_replaced() {
 
     for endpoint in ENDPOINTS {
         let state = test_state();
-        let directory = test_workspace(&state, NAMESPACE).join("directory");
+        let directory = test_workspace(&state, "ns").join("directory");
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join("a.txt"), b"old\n").unwrap();
         let set_mode = |mode| {
@@ -435,5 +409,41 @@ async fn file_in_a_directory_without_read_permission_is_replaced() {
         assert_eq!(status, StatusCode::OK, "{endpoint}: {body}");
         assert_eq!(std::fs::read(directory.join("a.txt")).unwrap(), b"new\n");
         assert_eq!(names(&directory), ["a.txt"], "{endpoint}");
+    }
+}
+
+/// Reading a huge file can take minutes, and the namespace is in use as long.
+#[cfg(unix)] // On Windows, the file would need the space on the disk.
+#[tokio::test]
+async fn canceled_write_does_not_read_the_old_content_to_the_end() {
+    for endpoint in ["/v1/write", "/v1/write_bytes"] {
+        let state = test_state();
+        let path = workspace_with_old_file(&state).join("a.txt");
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_len(1 << 40).unwrap();
+        let write = {
+            let app = app(state.clone());
+            tokio::spawn(
+                async move { replace(&app, endpoint, "a.txt", Some(&sha256("old\n"))).await },
+            )
+        };
+        let key = crate::identity::namespace_storage_key("ns");
+        wait_until("the write starts", || {
+            let change = state
+                .workspace_budget
+                .change_files(&key, &[&path], || Ok(0));
+            change.is_err()
+        })
+        .await;
+        write.abort();
+        let end = timeout(Duration::from_secs(5), async {
+            while state.namespace_gate.try_acquire_reset(&key).is_none() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        let has_ended = end.await.is_ok();
+        // Otherwise the end of a failed test would wait for the thread that reads the file.
+        file.set_len(0).unwrap();
+        assert!(has_ended, "{endpoint}");
     }
 }

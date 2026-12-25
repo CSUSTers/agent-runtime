@@ -2,20 +2,25 @@ use crate::{
     background::ExecLimits,
     cgroup::{CgroupMode, CgroupTopologyConfig, CommandLimits, ParentLimits},
     exec::{ReadonlyPath, RlimitSpec},
+    fetch_limits,
+    fetch_policy::{PUBLIC_POLICY, valid_policy_name},
     fetch_protocol::{FETCH_PROTOCOL_VERSION, SecretString},
 };
-use std::{fmt, io, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    cell::RefCell, collections::BTreeSet, fmt, io, net::SocketAddr, path::PathBuf, time::Duration,
+};
 
 mod parse;
 mod readonly_paths;
 
+pub use parse::load_signing_key;
 pub(crate) use parse::{
-    bounded_duration, bounded_number, load_signing_key, required_absolute_path, required_list,
-    required_positive_number, required_string,
+    bounded_duration, bounded_nonnegative_number, bounded_number, require_all,
+    required_absolute_path, required_list, required_positive_number, required_string,
 };
 use parse::{
-    bounded_nonnegative_number, optional_bool, optional_disableable_path, optional_path,
-    optional_string, optional_supplied_path,
+    optional_bool, optional_disableable_path, optional_path, optional_string,
+    optional_supplied_path,
 };
 
 const DEFAULT_WORKSPACE_ROOT: &str = "workspaces";
@@ -107,22 +112,46 @@ pub enum RuntimeFetchConfig {
         socket_path: PathBuf,
         hmac_key_file: PathBuf,
         limits: FetchClaimLimits,
+        default_policy: String,
         require_for_readiness: bool,
     },
 }
 
-impl RuntimeFetchConfig {
-    pub fn is_enabled(&self) -> bool {
-        matches!(self, Self::Enabled { .. })
+fn fetch_policy_name(get: &impl Fn(&str) -> Option<String>) -> Result<String, ConfigError> {
+    let variable = "AGENT_RUNTIME_FETCH_DEFAULT_POLICY";
+    let name = optional_string(get, variable, PUBLIC_POLICY)?;
+    if valid_policy_name(&name) {
+        return Ok(name);
+    }
+    Err(ConfigError::new(format!(
+        "{variable} must consist of at most 64 letters, digits, '-', '_' or '.'"
+    )))
+}
+
+/// Reads the environment and remembers which variables a program has asked for.
+#[derive(Default)]
+pub struct Environment {
+    read: RefCell<BTreeSet<String>>,
+}
+
+impl Environment {
+    pub fn get(&self, name: &str) -> Option<String> {
+        self.read.borrow_mut().insert(name.to_string());
+        std::env::var(name).ok()
     }
 
-    pub fn load_signing_key(&self) -> Result<Option<Vec<u8>>, ConfigError> {
-        match self {
-            Self::Disabled => Ok(None),
-            Self::Enabled { hmac_key_file, .. } => {
-                load_signing_key(hmac_key_file, "runtime").map(Some)
-            }
-        }
+    /// Variables that look like settings, but have no effect: the name is wrong, or it belongs to
+    /// something that is switched off. Kubernetes adds such names for a service, too, so this is
+    /// only worth a warning.
+    pub fn unused(&self) -> Vec<String> {
+        let read = self.read.borrow();
+        let mut unused = std::env::vars_os()
+            .filter_map(|(name, _)| name.into_string().ok())
+            .filter(|name| name.starts_with("AGENT_RUNTIME_") || name.starts_with("AGENT_FETCH_"))
+            .filter(|name| !read.contains(name))
+            .collect::<Vec<_>>();
+        unused.sort();
+        unused
     }
 }
 
@@ -189,7 +218,39 @@ impl RuntimeConfig {
         let trace_jsonl_path =
             optional_disableable_path(&get, "AGENT_RUNTIME_TRACE_JSONL", DEFAULT_TRACE_PATH)?;
         let bash_enabled = optional_bool(&get, "AGENT_RUNTIME_BASH_ENABLED", true)?;
-        let cgroup = bash_enabled.then(|| cgroup_mode(&get)).transpose()?;
+        let fetch_enabled = optional_bool(&get, "AGENT_RUNTIME_FETCH_ENABLED", false)?;
+        if fetch_enabled && !bash_enabled {
+            return Err(ConfigError::new(
+                "AGENT_RUNTIME_FETCH_ENABLED=true needs AGENT_RUNTIME_BASH_ENABLED=true, because only commands can use fetch",
+            ));
+        }
+        let delegated = bash_enabled && delegated_cgroup(&get)?;
+        let mut required = vec!["AGENT_RUNTIME_TOKEN", "AGENT_RUNTIME_WORKSPACE_MAX_BYTES"];
+        if bash_enabled && !delegated {
+            required.extend([
+                "AGENT_RUNTIME_CGROUP_AGGREGATE_ROOT",
+                "AGENT_RUNTIME_CGROUP_ROOT",
+            ]);
+        }
+        if fetch_enabled {
+            required.extend([
+                "AGENT_FETCH_SOCKET",
+                "AGENT_FETCH_HMAC_KEY_FILE",
+                "AGENT_FETCH_POLICY_VERSION",
+            ]);
+        }
+        require_all(&get, &required)?;
+        let cgroup = match (bash_enabled, delegated) {
+            (false, _) => None,
+            (true, true) => Some(CgroupMode::Delegated),
+            (true, false) => Some(CgroupMode::External(CgroupTopologyConfig {
+                aggregate_root: required_absolute_path(
+                    &get,
+                    "AGENT_RUNTIME_CGROUP_AGGREGATE_ROOT",
+                )?,
+                commands_root: required_absolute_path(&get, "AGENT_RUNTIME_CGROUP_ROOT")?,
+            })),
+        };
         let workspace_max_bytes =
             required_positive_number(&get, "AGENT_RUNTIME_WORKSPACE_MAX_BYTES")?;
         let namespace_max_bytes = bounded_number(
@@ -272,34 +333,40 @@ impl RuntimeConfig {
                 || command_limits.max_cpu_time(command_timeout),
                 Duration::from_secs,
             );
-        let fetch = if optional_bool(&get, "AGENT_RUNTIME_FETCH_ENABLED", false)? {
-            if !bash_enabled {
-                return Err(ConfigError::new(
-                    "AGENT_RUNTIME_FETCH_ENABLED=true needs AGENT_RUNTIME_BASH_ENABLED=true, because only commands can use fetch",
-                ));
-            }
+        let fetch = if fetch_enabled {
             let limits = FetchClaimLimits {
                 protocol_version: FETCH_PROTOCOL_VERSION,
                 policy_version: required_string(&get, "AGENT_FETCH_POLICY_VERSION")?,
-                max_concurrency: bounded_number(&get, "AGENT_RUNTIME_FETCH_MAX_CONCURRENCY", 2, 2)?,
-                max_requests: bounded_number(&get, "AGENT_RUNTIME_FETCH_MAX_REQUESTS", 20, 20)?,
+                max_concurrency: bounded_number(
+                    &get,
+                    "AGENT_RUNTIME_FETCH_MAX_CONCURRENCY",
+                    fetch_limits::DEFAULT_CONCURRENCY,
+                    fetch_limits::MAX_CONCURRENCY,
+                )?,
+                max_requests: bounded_number(
+                    &get,
+                    "AGENT_RUNTIME_FETCH_MAX_REQUESTS",
+                    fetch_limits::DEFAULT_REQUESTS,
+                    fetch_limits::MAX_REQUESTS,
+                )?,
                 max_request_bytes: bounded_number(
                     &get,
                     "AGENT_RUNTIME_FETCH_MAX_REQUEST_BYTES",
-                    8 * 1024 * 1024,
-                    8 * 1024 * 1024,
+                    fetch_limits::DEFAULT_REQUEST_BYTES,
+                    fetch_limits::MAX_REQUEST_BYTES,
                 )?,
                 max_response_bytes: bounded_number(
                     &get,
                     "AGENT_RUNTIME_FETCH_MAX_RESPONSE_BYTES",
-                    32 * 1024 * 1024,
-                    32 * 1024 * 1024,
+                    fetch_limits::DEFAULT_RESPONSE_BYTES,
+                    fetch_limits::MAX_RESPONSE_BYTES,
                 )?,
             };
             RuntimeFetchConfig::Enabled {
                 socket_path: required_absolute_path(&get, "AGENT_FETCH_SOCKET")?,
                 hmac_key_file: required_absolute_path(&get, "AGENT_FETCH_HMAC_KEY_FILE")?,
                 limits,
+                default_policy: fetch_policy_name(&get)?,
                 require_for_readiness: optional_bool(
                     &get,
                     "AGENT_RUNTIME_REQUIRE_FETCH_FOR_READINESS",
@@ -475,14 +542,11 @@ impl RuntimeConfig {
     }
 }
 
-fn cgroup_mode(get: &impl Fn(&str) -> Option<String>) -> Result<CgroupMode, ConfigError> {
+fn delegated_cgroup(get: &impl Fn(&str) -> Option<String>) -> Result<bool, ConfigError> {
     let name = "AGENT_RUNTIME_CGROUP_MODE";
     match optional_string(get, name, "external")?.as_str() {
-        "external" => Ok(CgroupMode::External(CgroupTopologyConfig {
-            aggregate_root: required_absolute_path(get, "AGENT_RUNTIME_CGROUP_AGGREGATE_ROOT")?,
-            commands_root: required_absolute_path(get, "AGENT_RUNTIME_CGROUP_ROOT")?,
-        })),
-        "delegated" => Ok(CgroupMode::Delegated),
+        "external" => Ok(false),
+        "delegated" => Ok(true),
         _ => Err(ConfigError::new(format!(
             "{name} must be external or delegated"
         ))),

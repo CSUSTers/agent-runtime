@@ -11,7 +11,8 @@ use crate::{
     error::ErrorCode,
     identity::RuntimeIdentity,
     namespace_gate::{NamespaceLease, spawn_leased_blocking},
-    workspace_budget::{Reservation, WorkspaceBudget},
+    scan::spawn_cancellable_blocking,
+    workspace_budget::{ReplaceReservation, WorkspaceBudget},
 };
 use axum::body::Body;
 use cap_std::fs::Dir;
@@ -65,7 +66,7 @@ impl WriteTarget {
 
     /// The destination has to be registered before anything is opened or compared: until then
     /// another request can replace the file.
-    fn register(&self) -> Result<Reservation, RuntimeError> {
+    fn register(&self) -> Result<ReplaceReservation, RuntimeError> {
         Ok(self.budget.begin_replace(&self.path)?)
     }
 
@@ -80,15 +81,19 @@ impl WriteTarget {
     }
 
     /// Registers the destination, compares it with the expected content and prepares its
-    /// replacement.
-    fn open(&self, context: &'static str) -> Result<AtomicReplace, RuntimeError> {
+    /// replacement. `cancel` ends the comparison.
+    fn open(
+        &self,
+        context: &'static str,
+        cancel: &AtomicBool,
+    ) -> Result<AtomicReplace, RuntimeError> {
         let reservation = self.register()?;
         let (parent, file_name) = self.open_parent(self.expected_sha256.is_none())?;
         // Reports a directory or a link as such, and not as content that has changed.
         check_safe_write_destination(&parent, &file_name, context)?;
         if self.expected_sha256.is_some() {
             let actual = open_regular_file_nofollow(&parent, &file_name)
-                .and_then(|file| hash_file(file, &AtomicBool::new(false)))
+                .and_then(|file| hash_file(file, cancel))
                 .map_err(|error| self.missing_is_changed(io_error(context, error)))?;
             self.check_content(&actual)?;
         }
@@ -130,7 +135,7 @@ struct AtomicReplace {
     file: cap_std::fs::File,
     total: u64,
     committed: bool,
-    reservation: Reservation,
+    reservation: ReplaceReservation,
 }
 
 impl AtomicReplace {
@@ -138,7 +143,7 @@ impl AtomicReplace {
         context: &'static str,
         parent: Dir,
         file_name: OsString,
-        reservation: Reservation,
+        reservation: ReplaceReservation,
     ) -> Result<Self, RuntimeError> {
         let old = check_safe_write_destination(&parent, &file_name, context)?;
         let temporary = reservation.temporary_name().to_os_string();
@@ -222,8 +227,8 @@ pub(crate) async fn write_file(
         req.expected_sha256,
     )?;
     let content = req.content;
-    spawn_leased_blocking(use_lease, move |_| {
-        let mut replace = target.open("write failed")?;
+    spawn_leased_blocking(use_lease, move |cancel| {
+        let mut replace = target.open("write failed", &cancel)?;
         replace.write(content.as_bytes())?;
         replace.commit()?;
         Ok(written_response(
@@ -448,9 +453,9 @@ pub(crate) async fn write_workspace_bytes_stream(
 ) -> Result<WriteBytesResponse, RuntimeError> {
     let target = WriteTarget::new(state, common, &identity, raw_path, expected_sha256)?;
     let path = join_virtual_path("/workspace", &workspace_relative_path(&target.components));
-    let upload = tokio::task::spawn_blocking(move || {
+    let upload = spawn_cancellable_blocking(move |cancel| {
         Ok::<_, RuntimeError>(Upload {
-            replace: target.open("write_bytes failed")?,
+            replace: target.open("write_bytes failed", &cancel)?,
             use_lease,
         })
     })

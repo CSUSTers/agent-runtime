@@ -29,23 +29,15 @@ async fn bash_recovers_when_the_self_check_passes() {
     wait_until("bash is available again", || state.bash_health.is_ready()).await;
 
     assert!(state.bash_health.failure().is_none());
-    let request = BashRequest {
-        common: common("ns", "run"),
-        command: "echo works".into(),
-        timeout: String::new(),
-        timeout_ms: None,
-        bash_env_version: None,
-        env: Default::default(),
-        skill_env: Vec::new(),
-    };
-    let output = run_bash_for_test(&state, &request).await.unwrap();
+    let output = run_command(&state, "echo works").await;
     assert_eq!(output.stdout, "works\n");
     assert!(!maintenance.is_finished());
     maintenance.abort();
-    // The checks leave nothing in the workspace.
+    // The checks leave nothing in the workspace, and they are no operations of a client.
     let jails = state.workspace_root.join(".runtime-jails");
     let left = std::fs::read_dir(jails).unwrap().count();
     assert_eq!(left, 0);
+    assert!(!state.trace_sink.path().exists());
 }
 
 #[tokio::test]

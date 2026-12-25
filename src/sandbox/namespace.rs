@@ -31,6 +31,13 @@ const DIR_FLAGS: OFlags = OFlags::PATH
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+/// The seccomp profile for containers in deploy/ allows exactly this argument of `unshare`.
+const NAMESPACES: libc::c_int = libc::CLONE_NEWUSER
+    | libc::CLONE_NEWNS
+    | libc::CLONE_NEWPID
+    | libc::CLONE_NEWNET
+    | libc::CLONE_NEWIPC;
+
 /// The pages also count for the memory limit of the command. Without a size, the limit of a tmpfs
 /// is half of the memory of the machine.
 const SHM_OPTIONS: &CStr = c"mode=1777,size=64m";
@@ -89,12 +96,7 @@ pub(crate) fn fd_path(file: &File) -> PathBuf {
 pub(crate) fn enter_namespaces_and_fork(parent_close: &[i32]) -> anyhow::Result<()> {
     let uid = rustix::process::geteuid().as_raw();
     let gid = rustix::process::getegid().as_raw();
-    let flags = libc::CLONE_NEWUSER
-        | libc::CLONE_NEWNS
-        | libc::CLONE_NEWPID
-        | libc::CLONE_NEWNET
-        | libc::CLONE_NEWIPC;
-    if unsafe { libc::unshare(flags) } != 0 {
+    if unsafe { libc::unshare(NAMESPACES) } != 0 {
         return Err(io::Error::last_os_error()).context("unshare");
     }
     fs::write("/proc/self/setgroups", "deny").context("setgroups")?;
@@ -422,9 +424,27 @@ pub fn probe_namespace_in_helper(probe_root: &Path) -> SandboxProbeResult {
             return result;
         }
     };
-    match run_probe(&spec, &mut result) {
+    let entered = enter_namespaces_and_fork(&[]).context("NamespaceEnter");
+    let is_inside = entered.is_ok();
+    match entered.and_then(|()| run_probe(&spec, &mut result)) {
         Ok(()) => result.namespace_ok = true,
-        Err(error) => result.namespace_error = Some(format!("{error:#}")),
+        Err(error) => {
+            let cause = error.root_cause().downcast_ref::<io::Error>();
+            let is_temporary = cause.is_some_and(|cause| {
+                if exec::is_disk_full(cause) {
+                    // Outside, it is the limit for namespaces, which can be 0.
+                    is_inside
+                } else {
+                    exec::is_shortage(cause)
+                }
+            });
+            let reason = Some(format!("{error:#}"));
+            if is_temporary {
+                result.probe_error = reason;
+            } else {
+                result.namespace_error = reason;
+            }
+        }
     }
     result
 }
@@ -469,16 +489,11 @@ fn prepare_probe(root: &Path) -> anyhow::Result<NamespaceSandboxSpec> {
 }
 
 fn run_probe(spec: &NamespaceSandboxSpec, result: &mut SandboxProbeResult) -> anyhow::Result<()> {
-    enter_namespaces_and_fork(&[]).context("NamespaceEnter")?;
     result.loopback_error = enable_loopback().err().map(|error| error.to_string());
     setup_pivot_root(spec).context("MountRoot")?;
     set_no_new_privs().context("NoNewPrivs")?;
     match landlock::apply_for_namespace(spec.landlock, &spec.readonly_paths) {
-        Ok(0) => result.landlock_error = Some("Landlock unavailable (ENOSYS or EOPNOTSUPP)".into()),
-        Ok(abi) => {
-            result.landlock_ok = true;
-            result.landlock_abi = abi;
-        }
+        Ok(abi) => result.landlock_abi = abi,
         Err(error) => result.landlock_error = Some(format!("Landlock: {error}")),
     }
     File::create("/dev/null").context("open /dev/null")?;
@@ -501,11 +516,7 @@ fn run_probe(spec: &NamespaceSandboxSpec, result: &mut SandboxProbeResult) -> an
     Ok(())
 }
 
-pub async fn probe_sandbox(
-    workspace_root: &Path,
-    exec_helper: &Path,
-    policy: LandlockPolicy,
-) -> SandboxProbeResult {
+pub async fn probe_sandbox(workspace_root: &Path, exec_helper: &Path) -> SandboxProbeResult {
     let mut result = match probe_in_workspace(workspace_root, exec_helper).await {
         Ok(result) => result,
         Err(error) => SandboxProbeResult {
@@ -513,10 +524,12 @@ pub async fn probe_sandbox(
             ..Default::default()
         },
     };
-    if policy == LandlockPolicy::Off {
-        result.landlock_ok = false;
-        result.landlock_abi = 0;
-        result.landlock_error = None;
+    // There is no Landlock, or the probe has failed before. Commands in proot use it, too.
+    if result.landlock_abi == 0 && result.landlock_error.is_none() {
+        match landlock::probe_abi() {
+            Ok(abi) => result.landlock_abi = abi,
+            Err(error) => result.landlock_error = Some(format!("Landlock: {error}")),
+        }
     }
     match probe_proot(SHELL_PATH).await {
         Ok(kill_on_exit) => {
@@ -614,6 +627,26 @@ async fn run_probe_helper(helper: &Path, path: &Path) -> anyhow::Result<SandboxP
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::sandbox_support::write_script;
+
+    #[test]
+    fn the_seccomp_profile_for_containers_allows_these_namespaces() {
+        let profile = include_str!("../../deploy/agent-runtime-seccomp.json");
+        let profile: serde_json::Value = serde_json::from_str(profile).unwrap();
+        let rules = profile["syscalls"].as_array().unwrap().iter();
+        let unshare = rules
+            .filter(|rule| {
+                let names = rule["names"].as_array().unwrap();
+                names.contains(&"unshare".into())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(unshare.len(), 1);
+        assert_eq!(unshare[0]["action"], "SCMP_ACT_ALLOW");
+        assert_eq!(
+            unshare[0]["args"],
+            serde_json::json!([{"index": 0, "op": "SCMP_CMP_EQ", "value": NAMESPACES}])
+        );
+    }
 
     #[tokio::test]
     async fn proot_must_run_and_tells_its_options() {
@@ -627,8 +660,7 @@ mod tests {
         ] {
             let directory = tempfile::tempdir().unwrap();
             let program = directory.path().join("proot");
-            fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
-            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            write_script(&program, &format!("#!/bin/sh\n{script}\n"));
 
             let result = probe_proot(directory.path().to_str().unwrap()).await;
 

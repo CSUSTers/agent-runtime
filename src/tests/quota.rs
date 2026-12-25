@@ -1,6 +1,6 @@
 use super::*;
-use crate::runtime_fetch_proxy::{CommandBindingPhase, OutputCommitGuard};
-use std::sync::{Arc, Mutex};
+use crate::runtime_fetch_proxy::{CommandLifecycleLease, OutputCommitGuard};
+use std::sync::Arc;
 
 async fn write(app: &Router, namespace: &str, path: &str, bytes: usize) -> StatusCode {
     let body = json!({"namespace": namespace, "path": path, "content": "x".repeat(bytes)});
@@ -310,9 +310,9 @@ fn fetch_output_can_use_the_free_space_of_the_disk() {
     let budget =
         WorkspaceBudget::with_capacity_probe(root.path(), 10_000, Arc::new(disk_with(300)))
             .unwrap();
-    let phase = Arc::new(Mutex::new(CommandBindingPhase::Active));
+    let lifecycle = CommandLifecycleLease::default();
     let mut output =
-        OutputCommitGuard::new(root.path(), "ns", "/workspace/file", &budget, phase).unwrap();
+        OutputCommitGuard::new(root.path(), "ns", "/workspace/file", &budget, lifecycle).unwrap();
     for _ in 0..20 {
         output.write_chunk(&[0; 10]).unwrap();
     }
@@ -320,7 +320,6 @@ fn fetch_output_can_use_the_free_space_of_the_disk() {
     assert_eq!(budget.used_bytes(), 200);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn unreadable_directory_does_not_prevent_writes() {
     use std::os::unix::fs::PermissionsExt as _;

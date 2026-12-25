@@ -1,13 +1,12 @@
 use agent_runtime::{
     fetch_protocol::{FETCH_PROTOCOL_VERSION, FetchRequestHead},
     runtime_fetch_proxy::{
-        CommandBindingPhase, CommandControlPacket, LocalRequestState, LocalResponseState,
-        MAX_COMMAND_CONTROL_PACKET_BYTES, OutputCommitGuard,
+        CommandControlPacket, CommandLifecycleLease, MAX_COMMAND_CONTROL_PACKET_BYTES,
+        OutputCommitGuard,
     },
     workspace_budget::WorkspaceBudget,
 };
 use sha2::{Digest as _, Sha256};
-use std::sync::{Arc, Mutex};
 
 fn storage_key(namespace: &str) -> String {
     Sha256::digest(namespace.as_bytes())
@@ -22,11 +21,10 @@ mod linux_proxy {
     use agent_runtime::{
         audit::JsonlAuditSink,
         config::FetchClaimLimits,
-        exec::BashHealth,
-        fetch_auth::{BrokerAuthCaps, TokenVerifier},
+        fetch_auth::{BrokerAuthCaps, EffectiveLimits, TokenVerifier},
         fetch_broker::{
             BodyStream, BrokerConfig, ConnectError, FetchBroker, PeerCred, PinnedConnector,
-            ResolveError, Resolver, ReviewedRequest, UpstreamResponse,
+            ResolveError, Resolver, ReviewedRequest, UpstreamResponse, serve_connection,
         },
         fetch_policy::ApprovedTarget,
         fetch_protocol::{
@@ -35,22 +33,18 @@ mod linux_proxy {
             read_client_frame, read_local_runtime_frame, write_broker_frame,
             write_local_client_frame,
         },
-        runtime_fetch_proxy::{
-            ControlReaderOutcome, MAX_ACTIVE_LOCAL_SESSIONS, MAX_COMMAND_CONTROL_PACKETS,
-            SESSION_JOB_CHANNEL_CAPACITY,
-        },
         runtime_security::RuntimeFetchSecurity,
     };
     use http::{HeaderMap, StatusCode};
     use std::{
         io,
         mem::{MaybeUninit, size_of_val},
-        net::{IpAddr, Ipv4Addr, SocketAddr},
+        net::{IpAddr, Ipv4Addr},
         os::fd::{AsRawFd, FromRawFd, OwnedFd},
         path::PathBuf,
         process::Stdio,
         sync::{
-            Mutex,
+            Arc,
             atomic::{AtomicUsize, Ordering},
         },
         time::{Duration, SystemTime},
@@ -83,31 +77,19 @@ mod linux_proxy {
         }
     }
 
-    fn identity_broker_config(socket_path: PathBuf, audit_path: PathBuf) -> BrokerConfig {
+    fn identity_broker_config(socket_path: PathBuf) -> BrokerConfig {
+        let environment = std::collections::HashMap::from([
+            ("AGENT_FETCH_SOCKET", "/unused.sock"),
+            ("AGENT_FETCH_PEER_UID", "1"),
+            ("AGENT_FETCH_PEER_GID", "2"),
+            ("AGENT_FETCH_HMAC_KEY_FILE", "/unused.key"),
+            ("AGENT_FETCH_DNS_SERVERS", "8.8.8.8:53"),
+            ("AGENT_FETCH_AUDIT_PATH", "/unused.jsonl"),
+            ("AGENT_FETCH_POLICY_VERSION", "policy-v1"),
+        ]);
         BrokerConfig {
             socket_path,
-            peer_uid: 1,
-            peer_gid: 2,
-            hmac_key_file: PathBuf::from("unused-key"),
-            deny_cidrs: Vec::new(),
-            dns_servers: vec![SocketAddr::from(([8, 8, 8, 8], 53))],
-            request_header_max_bytes: 32 * 1024,
-            request_body_max_bytes: 8 * 1024 * 1024,
-            response_header_max_bytes: 32 * 1024,
-            response_network_max_bytes: 16 * 1024 * 1024,
-            response_decoded_max_bytes: 32 * 1024 * 1024,
-            max_decompression_ratio: 20,
-            dns_timeout: Duration::from_millis(100),
-            connect_timeout: Duration::from_millis(100),
-            first_byte_timeout: Duration::from_millis(100),
-            total_timeout: Duration::from_millis(500),
-            pre_auth_connections: 1,
-            handshake_timeout: Duration::from_secs(2),
-            max_concurrency: 2,
-            max_requests: 20,
-            max_redirects: 5,
-            audit_path,
-            policy_version: "policy-v1".to_string(),
+            ..BrokerConfig::from_env(|name| environment.get(name).map(ToString::to_string)).unwrap()
         }
     }
 
@@ -181,16 +163,14 @@ mod linux_proxy {
             .unwrap();
         });
         let proxy = enabled_proxy(&socket, &workspace);
-        let binding = proxy
+        let launch = proxy
             .bind_command(
                 "receiver-b",
                 "run-b",
                 "command-b".to_string(),
                 Duration::from_secs(5),
-                BashHealth::ready(),
             )
             .unwrap();
-        let launch = binding.into_launch(proxy.shell_environment()).unwrap();
         let (mut local, transferred) = local_session_pair();
         send_control_packet(
             launch.control_source.as_raw_fd(),
@@ -217,7 +197,6 @@ mod linux_proxy {
         ));
         broker.await.unwrap();
         launch.lifecycle.revoke_and_wait().await.unwrap();
-        assert_eq!(proxy.active_binding_count().unwrap(), 0);
     }
 
     #[tokio::test]
@@ -228,20 +207,25 @@ mod linux_proxy {
         let socket = fixture.path().join("broker.sock");
         let audit_path = fixture.path().join("audit.jsonl");
         let broker = FetchBroker::with_components(
-            identity_broker_config(socket.clone(), audit_path.clone()),
-            KEY,
+            identity_broker_config(socket.clone()),
+            &[KEY],
             IdentityResolver,
             IdentityConnector,
-            JsonlAuditSink::open(&audit_path).await.unwrap(),
+            JsonlAuditSink::open(&audit_path, 0, 5).unwrap(),
         )
         .unwrap();
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let broker_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            broker
-                .serve_connection(stream, PeerCred { uid: 1, gid: 2 })
-                .await
-                .unwrap();
+            let peer = PeerCred { uid: 1, gid: 2 };
+            serve_connection(
+                stream,
+                peer,
+                Arc::clone(broker.state()),
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
         });
         let namespace = "tenant/a:b";
         let namespace_key = sha256_hex(namespace);
@@ -252,10 +236,7 @@ mod linux_proxy {
                 "original-run",
                 "identity-output".to_string(),
                 Duration::from_secs(5),
-                BashHealth::ready(),
             )
-            .unwrap()
-            .into_launch(proxy.shell_environment())
             .unwrap();
         let (mut local, transferred) = local_session_pair();
         let mut control = packet();
@@ -335,10 +316,7 @@ mod linux_proxy {
                 "run",
                 "owner-exit".to_string(),
                 Duration::from_secs(5),
-                BashHealth::ready(),
             )
-            .unwrap()
-            .into_launch(proxy.shell_environment())
             .unwrap();
         let copied_raw =
             unsafe { libc::fcntl(launch.control_source.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 8) };
@@ -346,11 +324,6 @@ mod linux_proxy {
         let copied = unsafe { OwnedFd::from_raw_fd(copied_raw) };
 
         launch.lifecycle.revoke_and_wait().await.unwrap();
-        assert_eq!(
-            launch.lifecycle.phase().unwrap(),
-            Some(CommandBindingPhase::Drained)
-        );
-        assert_eq!(proxy.active_binding_count().unwrap(), 0);
         let (mut local, transferred) = local_session_pair();
         if send_control_packet(
             copied.as_raw_fd(),
@@ -408,12 +381,9 @@ mod linux_proxy {
                 "run",
                 "packet-limit".to_string(),
                 Duration::from_secs(5),
-                BashHealth::ready(),
             )
-            .unwrap()
-            .into_launch(proxy.shell_environment())
             .unwrap();
-        for _ in 0..(MAX_COMMAND_CONTROL_PACKETS - 3) {
+        for _ in 0..17 {
             send_control_packet(launch.control_source.as_raw_fd(), b"{}", &[]).unwrap();
         }
         let (_first, first_right) = local_session_pair();
@@ -481,13 +451,10 @@ mod linux_proxy {
                 "run",
                 "session-limit".to_string(),
                 Duration::from_secs(5),
-                BashHealth::ready(),
             )
-            .unwrap()
-            .into_launch(proxy.shell_environment())
             .unwrap();
         let mut peers = Vec::new();
-        for _ in 0..MAX_ACTIVE_LOCAL_SESSIONS {
+        for _ in 0..2 {
             let (local, transferred) = local_session_pair();
             send_control_packet(
                 launch.control_source.as_raw_fd(),
@@ -513,7 +480,7 @@ mod linux_proxy {
         );
         launch.lifecycle.revoke_and_wait().await.unwrap();
         broker.await.unwrap();
-        assert_eq!(connects.load(Ordering::SeqCst), MAX_ACTIVE_LOCAL_SESSIONS);
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -523,10 +490,12 @@ mod linux_proxy {
         std::fs::create_dir(&workspace).unwrap();
         let socket = fixture.path().join("broker.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (first_started_tx, first_started_rx) = tokio::sync::oneshot::channel();
         let (first_done_tx, first_done_rx) = tokio::sync::oneshot::channel();
         let broker = tokio::spawn(async move {
             let (mut before_continue, _) = listener.accept().await.unwrap();
             broker_handshake_to_request(&mut before_continue).await;
+            first_started_tx.send(()).unwrap();
             assert!(matches!(
                 read_client_frame(&mut before_continue).await.unwrap(),
                 ClientFrame::Cancel
@@ -555,10 +524,7 @@ mod linux_proxy {
                 "run",
                 "before-continue".to_string(),
                 Duration::from_secs(5),
-                BashHealth::ready(),
             )
-            .unwrap()
-            .into_launch(proxy.shell_environment())
             .unwrap();
         let (mut first_local, first_right) = local_session_pair();
         send_control_packet(
@@ -567,6 +533,7 @@ mod linux_proxy {
             &[first_right.as_raw_fd()],
         )
         .unwrap();
+        first_started_rx.await.unwrap();
         write_local_client_frame(
             &mut first_local,
             &LocalClientFrame::BodyChunk(bytes::Bytes::from_static(b"forbidden")),
@@ -582,10 +549,7 @@ mod linux_proxy {
                 "run",
                 "after-end".to_string(),
                 Duration::from_secs(5),
-                BashHealth::ready(),
             )
-            .unwrap()
-            .into_launch(proxy.shell_environment())
             .unwrap();
         let (mut second_local, second_right) = local_session_pair();
         send_control_packet(
@@ -609,7 +573,6 @@ mod linux_proxy {
         .unwrap();
         broker.await.unwrap();
         second.lifecycle.revoke_and_wait().await.unwrap();
-        assert_eq!(proxy.active_binding_count().unwrap(), 0);
     }
 
     #[tokio::test]
@@ -666,10 +629,7 @@ mod linux_proxy {
                 "run",
                 "check-status-output".to_string(),
                 Duration::from_secs(5),
-                BashHealth::ready(),
             )
-            .unwrap()
-            .into_launch(proxy.shell_environment())
             .unwrap();
         let (mut local, transferred) = local_session_pair();
         let mut control = packet();
@@ -739,10 +699,7 @@ mod linux_proxy {
                 "run",
                 "quota-output".to_string(),
                 Duration::from_secs(5),
-                BashHealth::ready(),
             )
-            .unwrap()
-            .into_launch(proxy.shell_environment())
             .unwrap();
         let child = spawn_fetch(
             &launch.control_source,
@@ -823,10 +780,7 @@ mod linux_proxy {
                 "run",
                 "io-output".to_string(),
                 Duration::from_secs(5),
-                BashHealth::ready(),
             )
-            .unwrap()
-            .into_launch(proxy.shell_environment())
             .unwrap();
         let child = spawn_fetch(
             &launch.control_source,
@@ -839,45 +793,6 @@ mod linux_proxy {
         assert_eq!(output.status.code(), Some(70));
         assert_eq!(std::fs::read(destination).unwrap(), b"old");
         assert_no_output_temporary(&namespace);
-    }
-
-    #[tokio::test]
-    async fn runtime_shutdown_uses_owned_revoke_and_join_for_every_binding() {
-        let fixture = tempfile::tempdir().unwrap();
-        let workspace = fixture.path().join("workspaces");
-        std::fs::create_dir(&workspace).unwrap();
-        let proxy = agent_runtime::runtime_fetch_proxy::RuntimeFetchProxy::disabled(
-            WorkspaceBudget::new(&workspace, 1024).unwrap(),
-        );
-        let first = proxy
-            .bind_command(
-                "namespace",
-                "run",
-                "shutdown-a".to_string(),
-                Duration::from_secs(5),
-                BashHealth::ready(),
-            )
-            .unwrap();
-        let second = proxy
-            .bind_command(
-                "namespace",
-                "run",
-                "shutdown-b".to_string(),
-                Duration::from_secs(5),
-                BashHealth::ready(),
-            )
-            .unwrap();
-        assert_eq!(proxy.active_binding_count().unwrap(), 2);
-        proxy.shutdown().await.unwrap();
-        assert_eq!(
-            first.lifecycle().phase().unwrap(),
-            Some(CommandBindingPhase::Drained)
-        );
-        assert_eq!(
-            second.lifecycle().phase().unwrap(),
-            Some(CommandBindingPhase::Drained)
-        );
-        assert_eq!(proxy.active_binding_count().unwrap(), 0);
     }
 
     pub(super) async fn scenario_revoke_phase_blocks_admission_before_guardian_drain() {
@@ -903,10 +818,7 @@ mod linux_proxy {
                 "run",
                 "revoke-order".to_string(),
                 Duration::from_secs(5),
-                BashHealth::ready(),
             )
-            .unwrap()
-            .into_launch(proxy.shell_environment())
             .unwrap();
         let (_first_local, first_right) = local_session_pair();
         send_control_packet(
@@ -918,10 +830,6 @@ mod linux_proxy {
         accepted_rx.recv().await.unwrap();
 
         launch.lifecycle.request_revoke();
-        assert_eq!(
-            launch.lifecycle.phase().unwrap(),
-            Some(CommandBindingPhase::Revoked)
-        );
         let (_new_local, new_right) = local_session_pair();
         let _ = send_control_packet(
             launch.control_source.as_raw_fd(),
@@ -929,11 +837,6 @@ mod linux_proxy {
             &[new_right.as_raw_fd()],
         );
         launch.lifecycle.revoke_and_wait().await.unwrap();
-        assert_eq!(
-            launch.lifecycle.phase().unwrap(),
-            Some(CommandBindingPhase::Drained)
-        );
-        assert_eq!(proxy.active_binding_count().unwrap(), 0);
         assert!(
             tokio::time::timeout(Duration::from_millis(100), accepted_rx.recv())
                 .await
@@ -955,22 +858,13 @@ mod linux_proxy {
                 "run",
                 "control-error".to_string(),
                 Duration::from_secs(1),
-                BashHealth::ready(),
             )
-            .unwrap()
-            .into_launch(proxy.shell_environment())
             .unwrap();
         let lifecycle = launch.lifecycle.clone();
         drop(launch.control_source);
         tokio::time::sleep(Duration::from_millis(20)).await;
 
-        let receipt = lifecycle.revoke_and_wait().await.unwrap();
-
-        assert_eq!(receipt.control_reader, ControlReaderOutcome::Error);
-        assert_eq!(receipt.guardian.spawned_sessions, 0);
-        assert_eq!(receipt.guardian.joined_sessions, 0);
-        assert!(receipt.guardian.joinset_empty);
-        assert!(receipt.guardian.job_channel_closed);
+        lifecycle.revoke_and_wait().await.unwrap();
     }
 
     pub(super) async fn scenario_runtime_error_is_not_silent_eof_and_terminal_is_never_duplicated()
@@ -986,10 +880,7 @@ mod linux_proxy {
                 "run",
                 "terminal-error".to_string(),
                 Duration::from_secs(1),
-                BashHealth::ready(),
             )
-            .unwrap()
-            .into_launch(proxy.shell_environment())
             .unwrap();
         let (mut local, transferred) = local_session_pair();
         send_control_packet(
@@ -1020,9 +911,7 @@ mod linux_proxy {
             .unwrap()
             .is_err()
         );
-        let receipt = launch.lifecycle.revoke_and_wait().await.unwrap();
-        assert_eq!(receipt.guardian.spawned_sessions, 1);
-        assert_eq!(receipt.guardian.joined_sessions, 1);
+        launch.lifecycle.revoke_and_wait().await.unwrap();
         relay_failure_after_response_start_is_one_terminal().await;
         broker_error_then_late_bad_frame_is_one_terminal().await;
     }
@@ -1071,10 +960,7 @@ mod linux_proxy {
                 "run",
                 "relay-terminal".to_string(),
                 Duration::from_secs(1),
-                BashHealth::ready(),
             )
-            .unwrap()
-            .into_launch(proxy.shell_environment())
             .unwrap();
         let (mut local, transferred) = local_session_pair();
         send_control_packet(
@@ -1100,9 +986,7 @@ mod linux_proxy {
             LocalRuntimeFrame::Error(error) if error.code == ErrorCode::Protocol
         ));
         assert!(read_local_runtime_frame(&mut local).await.is_err());
-        let receipt = launch.lifecycle.revoke_and_wait().await.unwrap();
-        assert_eq!(receipt.guardian.spawned_sessions, 1);
-        assert_eq!(receipt.guardian.joined_sessions, 1);
+        launch.lifecycle.revoke_and_wait().await.unwrap();
         broker.await.unwrap();
     }
 
@@ -1142,10 +1026,7 @@ mod linux_proxy {
                 "run",
                 "broker-terminal".to_string(),
                 Duration::from_secs(1),
-                BashHealth::ready(),
             )
-            .unwrap()
-            .into_launch(proxy.shell_environment())
             .unwrap();
         let (mut local, transferred) = local_session_pair();
         send_control_packet(
@@ -1167,15 +1048,11 @@ mod linux_proxy {
             LocalRuntimeFrame::Error(error) if error.code == ErrorCode::Policy
         ));
         assert!(read_local_runtime_frame(&mut local).await.is_err());
-        let receipt = launch.lifecycle.revoke_and_wait().await.unwrap();
-        assert_eq!(receipt.guardian.spawned_sessions, 1);
-        assert_eq!(receipt.guardian.joined_sessions, 1);
+        launch.lifecycle.revoke_and_wait().await.unwrap();
         broker.await.unwrap();
     }
 
-    pub(super) async fn scenario_two_active_sessions_reject_third_immediately_and_release_permits_after_join()
-     {
-        assert_eq!(SESSION_JOB_CHANNEL_CAPACITY, 2);
+    pub(super) async fn scenario_third_session_waits_and_is_canceled_with_the_command() {
         let fixture = tempfile::tempdir().unwrap();
         let workspace = fixture.path().join("workspaces");
         std::fs::create_dir(&workspace).unwrap();
@@ -1201,13 +1078,10 @@ mod linux_proxy {
                 "run",
                 "session-permits".to_string(),
                 Duration::from_secs(2),
-                BashHealth::ready(),
             )
-            .unwrap()
-            .into_launch(proxy.shell_environment())
             .unwrap();
         let mut peers = Vec::new();
-        for _ in 0..MAX_ACTIVE_LOCAL_SESSIONS {
+        for _ in 0..2 {
             let (local, transferred) = local_session_pair();
             send_control_packet(
                 launch.control_source.as_raw_fd(),
@@ -1219,7 +1093,7 @@ mod linux_proxy {
             peers.push(local);
             accepted_rx.recv().await.unwrap();
         }
-        let (mut rejected, transferred) = local_session_pair();
+        let (mut waiting, transferred) = local_session_pair();
         send_control_packet(
             launch.control_source.as_raw_fd(),
             &serde_json::to_vec(&packet()).unwrap(),
@@ -1230,20 +1104,13 @@ mod linux_proxy {
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(100),
-                read_local_runtime_frame(&mut rejected),
+                read_local_runtime_frame(&mut waiting),
             )
             .await
-            .unwrap()
             .is_err()
         );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), accepted_rx.recv())
-                .await
-                .is_err()
-        );
-        let receipt = launch.lifecycle.revoke_and_wait().await.unwrap();
-        assert_eq!(receipt.guardian.spawned_sessions, 2);
-        assert_eq!(receipt.guardian.joined_sessions, 2);
+        assert!(accepted_rx.try_recv().is_err());
+        launch.lifecycle.revoke_and_wait().await.unwrap();
         broker.await.unwrap();
         assert_eq!(connects.load(Ordering::SeqCst), 2);
         drop(peers);
@@ -1263,14 +1130,14 @@ mod linux_proxy {
         symlink(&outside, namespace.join("escape")).unwrap();
         symlink(outside.join("victim"), namespace.join("target")).unwrap();
         let budget = WorkspaceBudget::new(&workspace, 1024).unwrap();
-        let phase = || Arc::new(Mutex::new(CommandBindingPhase::Active));
+        let active = CommandLifecycleLease::default;
 
         assert!(
-            OutputCommitGuard::new(&workspace, "ns", "/workspace/escape/new", &budget, phase(),)
+            OutputCommitGuard::new(&workspace, "ns", "/workspace/escape/new", &budget, active())
                 .is_err()
         );
         assert!(
-            OutputCommitGuard::new(&workspace, "ns", "/workspace/target", &budget, phase(),)
+            OutputCommitGuard::new(&workspace, "ns", "/workspace/target", &budget, active())
                 .is_err()
         );
         assert_eq!(std::fs::read(outside.join("victim")).unwrap(), b"outside");
@@ -1314,12 +1181,13 @@ mod linux_proxy {
         TokenVerifier::new(
             KEY,
             BrokerAuthCaps {
-                protocol_version: FETCH_PROTOCOL_VERSION,
                 policy_version: "policy-v1".to_string(),
-                max_concurrency: 2,
-                max_requests: 20,
-                max_request_bytes: 8 * 1024 * 1024,
-                max_response_bytes: 32 * 1024 * 1024,
+                limits: EffectiveLimits {
+                    max_concurrency: 2,
+                    max_requests: 20,
+                    max_request_bytes: 8 * 1024 * 1024,
+                    max_response_bytes: 32 * 1024 * 1024,
+                },
                 max_future_iat: Duration::from_secs(5),
             },
         )
@@ -1503,8 +1371,8 @@ async fn c7_runtime_error_is_not_silent_eof_and_terminal_is_never_duplicated() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn c7_two_active_sessions_reject_third_immediately_and_release_permits_after_join() {
-    linux_proxy::scenario_two_active_sessions_reject_third_immediately_and_release_permits_after_join().await;
+async fn c7_third_session_waits_and_is_canceled_with_the_command() {
+    linux_proxy::scenario_third_session_waits_and_is_canceled_with_the_command().await;
 }
 
 fn request() -> FetchRequestHead {
@@ -1521,23 +1389,23 @@ fn request() -> FetchRequestHead {
 }
 
 #[test]
-fn output_commit_and_revoke_are_linearized_by_the_binding_phase() {
+fn output_is_only_committed_before_the_command_is_revoked() {
     let root = tempfile::tempdir().unwrap();
     let namespace_root = root.path().join(storage_key("ns"));
     std::fs::create_dir(&namespace_root).unwrap();
     let budget = WorkspaceBudget::new(root.path(), 32).unwrap();
 
-    let revoked_phase = Arc::new(Mutex::new(CommandBindingPhase::Active));
+    let revoked_command = CommandLifecycleLease::default();
     let mut revoked = OutputCommitGuard::new(
         root.path(),
         "ns",
         "/workspace/revoked.txt",
         &budget,
-        Arc::clone(&revoked_phase),
+        revoked_command.clone(),
     )
     .unwrap();
     revoked.write_chunk(b"never-commit").unwrap();
-    *revoked_phase.lock().unwrap() = CommandBindingPhase::Revoked;
+    revoked_command.request_revoke();
     assert!(revoked.commit_if_active().is_err());
     assert!(!namespace_root.join("revoked.txt").exists());
     assert!(std::fs::read_dir(&namespace_root).unwrap().all(|entry| {
@@ -1548,18 +1416,18 @@ fn output_commit_and_revoke_are_linearized_by_the_binding_phase() {
             .contains(".tmp")
     }));
 
-    let committed_phase = Arc::new(Mutex::new(CommandBindingPhase::Active));
+    let active_command = CommandLifecycleLease::default();
     let mut committed = OutputCommitGuard::new(
         root.path(),
         "ns",
         "/workspace/committed.txt",
         &budget,
-        Arc::clone(&committed_phase),
+        active_command.clone(),
     )
     .unwrap();
     committed.write_chunk(b"stable").unwrap();
     committed.commit_if_active().unwrap();
-    *committed_phase.lock().unwrap() = CommandBindingPhase::Revoked;
+    active_command.request_revoke();
     assert_eq!(
         std::fs::read(namespace_root.join("committed.txt")).unwrap(),
         b"stable"
@@ -1574,9 +1442,15 @@ fn output_budget_failure_preserves_old_file_and_removes_temporary() {
     let destination = namespace_root.join("result.txt");
     std::fs::write(&destination, b"old").unwrap();
     let budget = WorkspaceBudget::new(root.path(), 4).unwrap();
-    let phase = Arc::new(Mutex::new(CommandBindingPhase::Active));
-    let mut output =
-        OutputCommitGuard::new(root.path(), "ns", "/workspace/result.txt", &budget, phase).unwrap();
+    let lifecycle = CommandLifecycleLease::default();
+    let mut output = OutputCommitGuard::new(
+        root.path(),
+        "ns",
+        "/workspace/result.txt",
+        &budget,
+        lifecycle,
+    )
+    .unwrap();
     assert!(output.write_chunk(b"too-large").is_err());
     drop(output);
 
@@ -1607,7 +1481,7 @@ fn output_path_must_be_a_literal_path_in_the_bound_workspace() {
                 "ns",
                 path,
                 &budget,
-                Arc::new(Mutex::new(CommandBindingPhase::Active)),
+                CommandLifecycleLease::default(),
             )
             .is_err(),
             "{path}"
@@ -1628,24 +1502,4 @@ fn command_packet_is_identity_free_bounded_metadata() {
     for forbidden in ["token", "namespace", "run_id", "command_id", "socket"] {
         assert!(!text.contains(forbidden));
     }
-}
-
-#[test]
-fn strict_local_request_and_response_states_reject_duplicates_and_reordering() {
-    let mut request = LocalRequestState::default();
-    assert!(request.body_chunk(1).is_err());
-    request.continued().unwrap();
-    request.body_chunk(65_536).unwrap();
-    assert!(request.body_chunk(65_537).is_err());
-    request.body_end().unwrap();
-    assert!(request.body_end().is_err());
-    assert!(request.body_chunk(1).is_err());
-
-    let mut response = LocalResponseState::default();
-    assert!(response.response_chunk(1).is_err());
-    response.response_head().unwrap();
-    assert!(response.response_head().is_err());
-    response.response_chunk(1).unwrap();
-    response.response_end().unwrap();
-    assert!(response.response_chunk(1).is_err());
 }

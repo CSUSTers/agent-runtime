@@ -1,10 +1,14 @@
-// Some test helpers are used only by tests that need Linux.
-#![cfg_attr(all(test, not(target_os = "linux")), allow(dead_code))]
+// Commands only run on Linux. Elsewhere, much of the code has no caller.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use axum::Router;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub mod audit;
@@ -19,11 +23,13 @@ pub mod exec;
 pub mod fetch_auth;
 pub mod fetch_broker;
 pub mod fetch_cli;
+mod fetch_limits;
 pub mod fetch_policy;
 pub mod fetch_protocol;
 pub mod healthcheck;
 mod http;
 pub mod identity;
+mod jsonl_file;
 pub mod metrics;
 pub mod namespace_gate;
 mod remove_tree;
@@ -74,6 +80,8 @@ pub struct AppState {
     pub metrics: Arc<Metrics>,
     pub bash_sandbox: ResolvedSandbox,
     pub command_supervisor: Option<CommandSupervisor>,
+    /// Takes the place of these two when bash could only be set up after the start.
+    pub late_bash: Arc<OnceLock<(ResolvedSandbox, CommandSupervisor)>>,
     pub bash_health: BashHealth,
     pub fetch_proxy: RuntimeFetchProxy,
     pub require_fetch_for_readiness: bool,
@@ -90,6 +98,19 @@ pub struct AppState {
     /// Work that goes on after the client has disconnected. Wait for it before the process ends.
     pub background_tasks: TaskTracker,
     pub execs: BackgroundExecs,
+}
+
+impl AppState {
+    pub fn sandbox(&self) -> &ResolvedSandbox {
+        let late = self.late_bash.get();
+        late.map_or(&self.bash_sandbox, |(sandbox, _)| sandbox)
+    }
+
+    /// `None` as long as bash could not be set up.
+    pub fn supervisor(&self) -> Option<&CommandSupervisor> {
+        let late = || self.late_bash.get().map(|(_, supervisor)| supervisor);
+        self.command_supervisor.as_ref().or_else(late)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -137,7 +158,6 @@ pub struct SandboxProbeResult {
     /// The probe itself did not work, so it is unknown whether namespaces do.
     pub probe_error: Option<String>,
     pub landlock_abi: u32,
-    pub landlock_ok: bool,
     pub landlock_error: Option<String>,
     pub loopback_error: Option<String>,
     pub proot_ok: bool,
@@ -155,25 +175,21 @@ pub fn resolve_sandbox(
         landlock_policy,
         ..Default::default()
     };
+    if landlock_policy != LandlockPolicy::Off {
+        resolved.landlock_abi = probe.landlock_abi;
+        resolved.landlock_error = probe.landlock_error;
+    }
     match configured {
-        ConfiguredSandboxMode::Proot if landlock_policy == LandlockPolicy::Required => {
-            return Err("proot cannot enforce required Landlock".into());
-        }
         ConfiguredSandboxMode::Proot => {}
         _ if probe.namespace_ok => {
+            if landlock_policy == LandlockPolicy::Required && resolved.landlock_abi == 0 {
+                return Err(resolved
+                    .landlock_error
+                    .unwrap_or_else(|| "Landlock unavailable".into()));
+            }
             resolved.effective = BashSandboxMode::Namespace;
             resolved.ptrace_blocked = true;
             resolved.loopback_error = probe.loopback_error;
-            match landlock_policy {
-                LandlockPolicy::Off => {}
-                _ if probe.landlock_ok => resolved.landlock_abi = probe.landlock_abi,
-                LandlockPolicy::Required => {
-                    return Err(probe
-                        .landlock_error
-                        .unwrap_or_else(|| "Landlock unavailable".into()));
-                }
-                LandlockPolicy::Auto => resolved.landlock_error = probe.landlock_error,
-            }
             return Ok(resolved);
         }
         _ if probe.probe_error.is_some() => return Err(probe.probe_error.unwrap_or_default()),
@@ -337,6 +353,9 @@ pub struct BashRequest {
     pub env: runtime_env::ApplicationEnv,
     #[serde(default, deserialize_with = "runtime_env::deserialize_skill_layers")]
     pub skill_env: Vec<runtime_env::SkillEnvLayer>,
+    /// Which sites the command can reach with `fetch`. `none` means no site at all.
+    #[serde(default)]
+    pub fetch_policy: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -465,6 +484,9 @@ pub struct BashResponse {
     pub truncated: bool,
     pub stdout_dropped_bytes: u64,
     pub stderr_dropped_bytes: u64,
+    /// The policy that really applied, `none` if fetch is disabled.
+    #[serde(default)]
+    pub fetch_policy: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -501,6 +523,11 @@ pub struct StatusResponse {
     pub bash_failed_at: Option<u64>,
     pub fetch_enabled: bool,
     pub fetch_ready: bool,
+    /// Limits of the broker that are lower than those of the runtime.
+    pub fetch_warning: String,
+    /// Older runtimes ignore `fetch_policy` in `/v1/bash` and lack this field.
+    pub fetch_policy_supported: bool,
+    pub fetch_default_policy: String,
     pub supervisor_dumpable: bool,
     pub policy_version: String,
     /// Trace records that were lost. They do not affect `ok`.

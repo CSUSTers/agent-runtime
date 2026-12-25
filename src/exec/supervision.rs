@@ -23,7 +23,7 @@ pub(super) struct SuperviseCommand {
     pub(super) wall_timeout: Duration,
     /// Only enforced for commands in a cgroup, because it is read from `cpu.stat`.
     pub(super) cpu_budget: Option<Duration>,
-    pub(super) startup_status: ExecStartupStatusReader,
+    pub(super) startup_status: StartupStatus,
     pub(super) output: OutputMode,
     pub(super) health: BashHealth,
 }
@@ -67,10 +67,9 @@ pub(super) async fn supervise_command(
     let mut cpu_poll = tokio::time::interval_at(started + CPU_POLL_INTERVAL, CPU_POLL_INTERVAL);
     cpu_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    let startup_timeout = startup_status.startup_timeout();
-    let startup = startup_status
-        .wait_for_startup(wall_timeout.min(startup_timeout))
-        .await;
+    let startup_timeout = startup_status.timeout;
+    let startup =
+        await_exec_status(&mut startup_status.pipe, wall_timeout.min(startup_timeout)).await;
     let has_started = matches!(startup, Ok(ExecStartupOutcome::TargetExecSucceeded));
     let end = if wall_timeout < startup_timeout
         && matches!(startup, Err(ExecStartupChannelError::Timeout))
@@ -86,10 +85,8 @@ pub(super) async fn supervise_command(
             tokio::select! {
                 biased;
                 status = &mut child_wait => break CommandEnd::Exited(status),
-                changed = cancel.changed() => {
-                    if changed.is_err() || *cancel.borrow() {
-                        break CommandEnd::Stopped(Termination::Canceled);
-                    }
+                _ = cancel.wait_for(|canceled| *canceled) => {
+                    break CommandEnd::Stopped(Termination::Canceled);
                 }
                 _ = tokio::time::sleep_until(wall_deadline) => {
                     break CommandEnd::Stopped(Termination::Timeout);
@@ -182,7 +179,7 @@ fn signal(_status: ExitStatus) -> Option<i32> {
 }
 
 /// Decides what a failed start means. Only a failed isolation makes bash unavailable: a problem
-/// with the request or a temporary shortage says nothing about the next command.
+/// with the request, a full disk or a temporary shortage says nothing about the next command.
 fn startup_failure(
     startup: Result<ExecStartupOutcome, ExecStartupChannelError>,
     cgroup: Option<&CommandCgroup>,
@@ -193,6 +190,10 @@ fn startup_failure(
         Ok(ExecStartupOutcome::HelperFailed(record)) => {
             let error = record.io_error();
             match (record.stage, error) {
+                // The sandbox is built in a directory on the disk of the workspaces.
+                (ExecInitStage::MountRoot, Some(error)) if is_disk_full(&error) => {
+                    return Some(SupervisorError::DiskFull(record.to_string()));
+                }
                 (_, Some(error)) if is_shortage(&error) => {
                     return Some(SupervisorError::Busy(record.to_string()));
                 }

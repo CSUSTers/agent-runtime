@@ -158,18 +158,11 @@ fn add_content_type(
         }
         BodySource::RawFile(_) | BodySource::RawStdin => "application/octet-stream",
     };
-    if let Some((_, value)) = headers
+    if headers
         .iter()
-        .find(|(name, _)| name == http::header::CONTENT_TYPE)
+        .any(|(name, _)| name == http::header::CONTENT_TYPE)
     {
-        if matches!(body, BodySource::RawFile(_) | BodySource::RawStdin)
-            || value.as_bytes() == generated.as_bytes()
-        {
-            return Ok(());
-        }
-        return Err(usage(
-            "Content-Type conflicts with the generated structured request body",
-        ));
+        return Ok(());
     }
     headers.push((
         http::header::CONTENT_TYPE,
@@ -225,7 +218,8 @@ fn parse_header(name: &str, value: &str) -> Result<(HeaderName, HeaderValue), Fe
             "transport-control header is not supported: {name}"
         )));
     }
-    let value = HeaderValue::from_str(value.trim()).map_err(|_| usage("invalid header value"))?;
+    let value = HeaderValue::from_bytes(value.trim().as_bytes())
+        .map_err(|_| usage("invalid header value"))?;
     Ok((name, value))
 }
 
