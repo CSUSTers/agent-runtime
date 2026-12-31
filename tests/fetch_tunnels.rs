@@ -104,8 +104,14 @@ async fn only_port_443_of_listed_hosts_is_reachable_and_only_if_the_policy_says_
         if policy != "public" {
             broker = broker.with_policy(policy);
         }
-        let result = broker.fetch(connect(target)).await;
-        assert_eq!(result.unwrap_err(), ErrorCode::Policy, "{policy} {target}");
+        let (mut client, session) = broker.send(connect(target), 1024 * 1024).await;
+        // DNS can reject a CONNECT after Continue, before the client sends any tunnel data.
+        session.await.unwrap();
+        let mut frame = read_broker_frame(&mut client).await.unwrap();
+        if frame == BrokerFrame::Continue {
+            frame = read_broker_frame(&mut client).await.unwrap();
+        }
+        assert_eq!(error_code(frame), ErrorCode::Policy, "{policy} {target}");
         let audit = broker.audit.lock().unwrap();
         let reason = audit[1]["rejection_detail"].as_str().unwrap();
         assert!(reason.contains(detail), "{policy} {target}: {reason}");
