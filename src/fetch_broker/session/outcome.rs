@@ -142,7 +142,7 @@ pub(super) fn protocol_failure(error: ProtocolError) -> Failure {
     }
 }
 
-fn response_pipe_closed(kind: std::io::ErrorKind) -> bool {
+pub(super) fn response_pipe_closed(kind: std::io::ErrorKind) -> bool {
     matches!(
         kind,
         std::io::ErrorKind::BrokenPipe

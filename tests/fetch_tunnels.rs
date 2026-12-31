@@ -250,14 +250,19 @@ async fn traffic_keeps_a_tunnel_open_beyond_the_idle_timeout() {
 async fn run(command: &Command, broker: &Broker, mut program: tokio::process::Command) -> Output {
     let child = program.spawn().unwrap().wait_with_output();
     tokio::pin!(child);
-    loop {
+    let mut sessions = Vec::new();
+    let output = loop {
         tokio::select! {
-            output = &mut child => return output.unwrap(),
+            output = &mut child => break output.unwrap(),
             session = command.broker.accept() => {
-                broker.serve(session.unwrap().0);
+                sessions.push(broker.serve(session.unwrap().0));
             }
         }
+    };
+    for session in sessions {
+        session.await.unwrap();
     }
+    output
 }
 
 fn text(output: &Output) -> String {

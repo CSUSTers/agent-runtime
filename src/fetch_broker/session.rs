@@ -14,7 +14,7 @@ use crate::{
     audit::AuditCancellationReason,
     fetch_protocol::{
         BrokerFrame, ClientFrame, FETCH_PROTOCOL_VERSION, FetchProtocolErrorFrame,
-        FetchResponseEnd, FrameReader,
+        FetchResponseEnd, FrameReader, ProtocolError,
     },
 };
 use outcome::{
@@ -151,6 +151,12 @@ where
                 body_bytes: done.decoded_bytes,
             });
             match timeout_at(deadline, writer.send(&end)).await {
+                // The peer can leave while the completed request is being audited.
+                Ok(Err(ProtocolError::Io(error)))
+                    if outcome::response_pipe_closed(error.kind()) =>
+                {
+                    Ok(())
+                }
                 Ok(sent) => sent.map_err(protocol_io),
                 Err(_) => reject(&mut writer, Failure::Timeout(DEADLINE)).await,
             }
